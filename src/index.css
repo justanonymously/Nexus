@@ -1,0 +1,141 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --nexus-accent: #38bdf8;
+  --nexus-accent-strong: #2563eb;
+  --nexus-accent-glow: rgba(56, 189, 248, 0.22);
+  --nexus-surface-alpha: 0.72;
+}
+
+html,
+body {
+  font-family: var(--font-sans);
+  background-color: #060b16;
+  color: #e2e8f0;
+  overscroll-behavior-y: contain;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle glass panel surface controlled by theme preferences */
+.nexus-panel {
+  background-color: rgba(11, 20, 38, var(--nexus-surface-alpha));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.nexus-panel-interactive {
+  background-color: rgba(11, 20, 38, var(--nexus-surface-alpha));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.nexus-panel-interactive:hover {
+  border-color: rgba(56, 189, 248, 0.36);
+  background-color: rgba(15, 27, 51, 0.84);
+}
+
+/* Core Orb compositor-only animations */
+@keyframes nexus-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nexus-spin-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes nexus-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.78;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+@keyframes nexus-pulse-fast {
+  0%,
+  100% {
+    transform: scale(0.96);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+.animate-nexus-ring-slow {
+  animation: nexus-spin-slow 24s linear infinite;
+}
+
+.animate-nexus-ring-reverse {
+  animation: nexus-spin-reverse 16s linear infinite;
+}
+
+.animate-nexus-ring-fast {
+  animation: nexus-spin-slow 5s linear infinite;
+}
+
+.animate-nexus-breathe {
+  animation: nexus-breathe 4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-nexus-pulse-fast {
+  animation: nexus-pulse-fast 1.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Respect both OS reduced-motion and in-app reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  .animate-nexus-ring-slow,
+  .animate-nexus-ring-reverse,
+  .animate-nexus-ring-fast,
+  .animate-nexus-breathe,
+  .animate-nexus-pulse-fast {
+    animation: none !important;
+  }
+}
+
+.reduced-motion .animate-nexus-ring-slow,
+.reduced-motion .animate-nexus-ring-reverse,
+.reduced-motion .animate-nexus-ring-fast,
+.reduced-motion .animate-nexus-breathe,
+.reduced-motion .animate-nexus-pulse-fast {
+  animation: none !important;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

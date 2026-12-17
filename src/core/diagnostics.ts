@@ -1,0 +1,182 @@
+import type {
+  DeviceTelemetry,
+  DiagnosticLogEntry,
+  PermissionCheckState,
+  PermissionSnapshot,
+  SystemStatusResponse,
+} from './types';
+
+interface BatteryManagerLike {
+  level: number;
+  charging: boolean;
+}
+
+interface NavigatorWithExtras extends Navigator {
+  getBattery?: () => Promise<BatteryManagerLike>;
+  connection?: { effectiveType?: string; type?: string };
+  standalone?: boolean;
+}
+
+interface WindowWithSpeech extends Window {
+  SpeechRecognition?: unknown;
+  webkitSpeechRecognition?: unknown;
+}
+
+export function createLogEntry(
+  level: DiagnosticLogEntry['level'],
+  source: string,
+  message: string
+): DiagnosticLogEntry {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }),
+    level,
+    source,
+    message,
+  };
+}
+
+export async function probeDeviceTelemetry(): Promise<DeviceTelemetry> {
+  const nav = navigator as NavigatorWithExtras;
+  const win = window as WindowWithSpeech;
+
+  let batteryLevel: number | null = null;
+  let batteryCharging: boolean | null = null;
+  if (typeof nav.getBattery === 'function') {
+    try {
+      const bat = await nav.getBattery();
+      batteryLevel = Math.round(bat.level * 100);
+      batteryCharging = bat.charging;
+    } catch {
+      // Battery API blocked or unavailable
+    }
+  }
+
+  const standaloneMode =
+    window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true;
+
+  const isAndroid = /android/i.test(navigator.userAgent);
+  const platformLabel = isAndroid
+    ? standaloneMode
+      ? 'Android PWA (Standalone)'
+      : 'Android Browser'
+    : standaloneMode
+      ? 'Desktop PWA (Standalone)'
+      : 'Web Browser';
+
+  return {
+    online: navigator.onLine,
+    standaloneMode,
+    platformLabel,
+    speechRecognitionSupported: Boolean(
+      win.SpeechRecognition || win.webkitSpeechRecognition
+    ),
+    speechSynthesisSupported: 'speechSynthesis' in window,
+    notificationsSupported: 'Notification' in window,
+    cameraSupported: Boolean(navigator.mediaDevices?.getUserMedia),
+    batteryLevel,
+    batteryCharging,
+    connectionType:
+      nav.connection?.effectiveType ?? nav.connection?.type ?? null,
+    indexedDbSupported: 'indexedDB' in window,
+  };
+}
+
+async function queryBrowserPermission(name: string): Promise<PermissionCheckState> {
+  if (!('permissions' in navigator) || !navigator.permissions?.query) {
+    return 'unsupported';
+  }
+  try {
+    const result = await navigator.permissions.query({
+      name: name as PermissionName,
+    });
+    if (result.state === 'granted' || result.state === 'denied' || result.state === 'prompt') {
+      return result.state;
+    }
+    return 'unsupported';
+  } catch {
+    return 'unsupported';
+  }
+}
+
+export async function probePermissions(): Promise<PermissionSnapshot[]> {
+  const micState = await queryBrowserPermission('microphone');
+  const camState = await queryBrowserPermission('camera');
+
+  let notifState: PermissionCheckState = 'unsupported';
+  if ('Notification' in window) {
+    if (Notification.permission === 'granted') notifState = 'granted';
+    else if (Notification.permission === 'denied') notifState = 'denied';
+    else notifState = 'prompt';
+  }
+
+  return [
+    {
+      id: 'microphone',
+      label: 'Microphone Access',
+      androidEquivalent: 'android.permission.RECORD_AUDIO',
+      state: micState,
+      requiredFor: 'Stage 3 push-to-talk voice commands',
+      canTestInBrowser: true,
+    },
+    {
+      id: 'camera',
+      label: 'Camera Access',
+      androidEquivalent: 'android.permission.CAMERA',
+      state: camState,
+      requiredFor: 'Stage 5 live camera vision capture',
+      canTestInBrowser: true,
+    },
+    {
+      id: 'notifications',
+      label: 'Notifications',
+      androidEquivalent: 'android.permission.POST_NOTIFICATIONS',
+      state: notifState,
+      requiredFor: 'Stage 6 scheduled reminders & alerts',
+      canTestInBrowser: true,
+    },
+    {
+      id: 'query_all_packages',
+      label: 'Installed App Discovery',
+      androidEquivalent: 'QUERY_ALL_PACKAGES (Native Android SDK)',
+      state: 'native-only',
+      requiredFor: 'Stage 4 native app list & launcher',
+      canTestInBrowser: false,
+    },
+    {
+      id: 'background_work',
+      label: 'Background Alarms & Autostart',
+      androidEquivalent: 'WorkManager / ColorOS Battery Exemption',
+      state: 'native-only',
+      requiredFor: 'Stage 6 reliable background routines',
+      canTestInBrowser: false,
+    },
+  ];
+}
+
+export async function fetchServerStatus(): Promise<{
+  data: SystemStatusResponse | null;
+  error: string | null;
+}> {
+  try {
+    const res = await fetch('/api/system/status', { cache: 'no-store' });
+    if (!res.ok) {
+      return {
+        data: null,
+        error: `Server returned HTTP ${res.status}`,
+      };
+    }
+    const data = (await res.json()) as SystemStatusResponse;
+    return { data, error: null };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : 'Network request failed',
+    };
+  }
+}

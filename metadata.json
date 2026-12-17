@@ -1,0 +1,6 @@
+{
+  "name": "NEXUS Personal Assistant",
+  "description": "NEXUS modular JARVIS-inspired personal AI assistant PWA (Stages 1-6: AI, Voice, Phone Control, Memory, Vision, Schedules & Automation).",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
