@@ -193,6 +193,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<AssistantState>(state);
   const voicePropRef = useRef<number>(voiceLevel);
+  const redrawRef = useRef<(() => void) | null>(null);
   stateRef.current = state;
   voicePropRef.current = voiceLevel;
 
@@ -412,13 +413,29 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       }
     };
 
+    redrawRef.current = () => {
+      cancelAnimationFrame(rafId);
+      drawFrame(performance.now());
+    };
+
     rafId = requestAnimationFrame(drawFrame);
 
     return () => {
+      redrawRef.current = null;
       cancelAnimationFrame(rafId);
       ro.disconnect();
     };
   }, [density]);
+
+  // Ensure reduced-motion mode still updates canvas colors immediately when state changes
+  useEffect(() => {
+    const reduced =
+      document.documentElement.classList.contains('reduced-motion') ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced && redrawRef.current) {
+      redrawRef.current();
+    }
+  }, [state]);
 
   return (
     <section
@@ -455,7 +472,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         >
           {/* SVG Animated Telemetry Rings */}
           <svg
-            className="pointer-events-none absolute inset-0 h-full w-full"
+            className="nexus-orb-rings pointer-events-none absolute inset-0 h-full w-full"
             viewBox="0 0 320 320"
             aria-hidden="true"
           >

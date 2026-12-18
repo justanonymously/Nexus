@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Cpu,
   Download,
   ExternalLink,
+  Image as ImageIcon,
+  ImagePlus,
   KeyRound,
   Lock,
   Mic,
@@ -15,7 +17,16 @@ import {
   Trash2,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
+import {
+  addBackgroundPhoto,
+  clearAllBackgroundPhotos,
+  deleteBackgroundPhoto,
+  loadSavedBackgrounds,
+  subscribeBackgroundsUpdated,
+  type SavedBackgroundPhoto,
+} from '../core/backgroundStore';
 import { fetchServerStatus } from '../core/diagnostics';
 import {
   clearRecentBridgeErrors,
@@ -110,13 +121,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const { isInstallable, isInstalled, install } = usePWAInstall();
   const [backendUrl, setBackendUrl] = useState(
-    () => getApiBaseUrl() || DEFAULT_HOSTED_SERVER_URL
+    () => getApiBaseUrl() || (isNativeAndroidApk() ? DEFAULT_HOSTED_SERVER_URL : '')
   );
   const [urlSaved, setUrlSaved] = useState(false);
   const [testingServer, setTestingServer] = useState(false);
   const [serverTestNote, setServerTestNote] = useState<string | null>(null);
   const [voiceTestNote, setVoiceTestNote] = useState<string | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => getAvailableVoices());
+
+  // Custom gallery background photos
+  const [backgrounds, setBackgrounds] = useState<SavedBackgroundPhoto[]>([]);
+  const [uploadingBg, setUploadingBg] = useState(false);
+  const [bgStatus, setBgStatus] = useState<string | null>(null);
+  const bgInputRef = useRef<HTMLInputElement | null>(null);
 
   // App Lock state
   const [appLock, setAppLock] = useState<AppLockSettings>(() => loadAppLockSettings());
@@ -130,20 +147,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     setVoices(getAvailableVoices());
+    void loadSavedBackgrounds().then(setBackgrounds);
     const unsubVoices = subscribeVoicesChanged(() => setVoices(getAvailableVoices()));
     const unsubErrors = subscribeBridgeErrors(() => setBridgeErrors(getRecentBridgeErrors()));
     const unsubAudit = subscribeAuditLogs(setAuditLogs);
+    const unsubBg = subscribeBackgroundsUpdated(() => {
+      void loadSavedBackgrounds().then(setBackgrounds);
+    });
     return () => {
       unsubVoices();
       unsubErrors();
       unsubAudit();
+      unsubBg();
     };
   }, []);
+
+  const handleGalleryUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+    setUploadingBg(true);
+    setBgStatus(null);
+    let lastAdded: SavedBackgroundPhoto | null = null;
+    try {
+      for (const file of Array.from(files).slice(0, 6)) {
+        lastAdded = await addBackgroundPhoto(file);
+      }
+      if (lastAdded) {
+        onUpdateSettings({ backgroundEnabled: true, backgroundId: lastAdded.id });
+        setBgStatus(
+          files.length > 1
+            ? `Added ${Math.min(files.length, 6)} gallery photos as backgrounds.`
+            : `Set "${lastAdded.name}" as your background.`
+        );
+      }
+    } catch (err) {
+      setBgStatus(err instanceof Error ? err.message : 'Could not add photo from gallery.');
+    } finally {
+      setUploadingBg(false);
+      if (bgInputRef.current) bgInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteBackground = async (id: string) => {
+    await deleteBackgroundPhoto(id);
+    const remaining = await loadSavedBackgrounds();
+    setBackgrounds(remaining);
+    if (settings.backgroundId === id) {
+      onUpdateSettings({ backgroundId: remaining[0]?.id ?? null });
+    }
+    setBgStatus('Removed background photo.');
+  };
+
+  const handleClearBackgrounds = async () => {
+    await clearAllBackgroundPhotos();
+    setBackgrounds([]);
+    onUpdateSettings({ backgroundId: null });
+    setBgStatus('Cleared all custom background photos.');
+  };
 
   const handleSaveBackendUrl = () => {
     setApiBaseUrl(backendUrl);
     setUrlSaved(true);
-    setServerTestNote('Saved backend URL.');
+    setServerTestNote(backendUrl.trim() ? 'Saved backend URL.' : 'Using built-in same-origin server.');
     onRefreshServer?.();
   };
 
@@ -242,7 +307,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <h3 className="font-display text-sm font-bold text-white">Appearance</h3>
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {(Object.keys(ACCENT_PRESETS) as AccentPresetId[]).map((presetId) => {
             const preset = ACCENT_PRESETS[presetId];
             const active = settings.accentPreset === presetId;
@@ -258,8 +323,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }`}
               >
                 <span
-                  className="h-4 w-4 shrink-0 rounded-full border border-white/20"
-                  style={{ background: `linear-gradient(135deg, ${preset.primary} 55%, ${preset.amber} 55%)` }}
+                  className="h-4 w-4 shrink-0 rounded-full border border-white/25"
+                  style={{
+                    background:
+                      presetId === 'grayscale'
+                        ? 'linear-gradient(135deg, #ffffff 0%, #737373 52%, #000000 100%)'
+                        : presetId === 'smoked-glass'
+                          ? 'linear-gradient(135deg, #2AF5E4 0%, #334155 50%, #FFB347 100%)'
+                          : `linear-gradient(135deg, ${preset.primary} 55%, ${preset.amber} 55%)`,
+                  }}
                 />
                 <span className="truncate">{preset.name}</span>
               </button>
@@ -271,7 +343,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <p className="mb-1.5 text-xs text-[#8995A3]">Animation Intensity</p>
             <div className="flex gap-1 rounded-2xl border border-white/10 bg-[#0B0F14] p-1">
-              {(['subtle', 'balanced', 'high'] as AnimationIntensity[]).map((lvl) => (
+              {(['low', 'balanced', 'high'] as AnimationIntensity[]).map((lvl) => (
                 <button
                   key={lvl}
                   type="button"
@@ -317,6 +389,171 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="h-5 w-5 accent-[#19E6D4]"
           />
         </label>
+
+        {/* Custom Gallery Background Photo */}
+        <div className="space-y-3 border-t border-white/10 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ImageIcon className="h-4 w-4 text-[#19E6D4]" />
+              <div>
+                <p className="text-xs font-semibold text-white">Custom Background Photo</p>
+                <p className="text-[11px] text-[#8995A3]">
+                  Pick photos from your gallery to display behind frosted glass
+                </p>
+              </div>
+            </div>
+            <label className="flex items-center gap-1.5 text-[11px] text-[#8995A3]">
+              <span>Show</span>
+              <input
+                type="checkbox"
+                checked={settings.backgroundEnabled}
+                onChange={(e) => onUpdateSettings({ backgroundEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#19E6D4]"
+              />
+            </label>
+          </div>
+
+          <input
+            ref={bgInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={(e) => void handleGalleryUpload(e)}
+            className="sr-only"
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={uploadingBg}
+              onClick={() => bgInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-2xl border border-[#19E6D4]/45 bg-[#19E6D4]/15 px-3.5 py-2 text-xs font-semibold text-[#19E6D4] transition-colors hover:bg-[#19E6D4]/25 disabled:opacity-50"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
+              {uploadingBg ? 'Adding...' : 'Add from Gallery'}
+            </button>
+
+            {settings.backgroundId && (
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ backgroundId: null })}
+                className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-300 hover:border-white/25 hover:text-white"
+              >
+                Use Default Theme
+              </button>
+            )}
+
+            {backgrounds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleClearBackgrounds()}
+                className="ml-auto flex items-center gap-1 rounded-2xl border border-white/10 px-3 py-2 text-[11px] text-[#8995A3] hover:border-rose-500/40 hover:text-rose-400"
+              >
+                <Trash2 className="h-3 w-3" />
+                Clear All
+              </button>
+            )}
+          </div>
+
+          {backgrounds.length > 0 && (
+            <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+              {backgrounds.map((bg) => {
+                const isSelected = settings.backgroundEnabled && settings.backgroundId === bg.id;
+                return (
+                  <div
+                    key={bg.id}
+                    className={`group relative aspect-[3/4] overflow-hidden rounded-2xl border transition-all ${
+                      isSelected
+                        ? 'border-[#19E6D4] ring-2 ring-[#19E6D4]/40'
+                        : 'border-white/15 hover:border-white/40'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSettings({ backgroundEnabled: true, backgroundId: bg.id })
+                      }
+                      aria-label={`Use ${bg.name} as background`}
+                      className="h-full w-full"
+                    >
+                      <img
+                        src={bg.dataUrl}
+                        alt={bg.name}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteBackground(bg.id)}
+                      aria-label={`Remove ${bg.name}`}
+                      className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white/85 hover:bg-rose-500 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {backgrounds.length > 0 && (
+            <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-[#8995A3]">Background Blur</span>
+                  <span className="font-mono text-white">{settings.backgroundBlur}px</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="24"
+                  step="1"
+                  value={settings.backgroundBlur}
+                  onChange={(e) => onUpdateSettings({ backgroundBlur: Number(e.target.value) })}
+                  className="w-full accent-[#19E6D4]"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1 flex justify-between text-[11px]">
+                  <span className="text-[#8995A3]">Dark Tint Overlay</span>
+                  <span className="font-mono text-white">{settings.backgroundDim}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="85"
+                  step="2"
+                  value={settings.backgroundDim}
+                  onChange={(e) => onUpdateSettings({ backgroundDim: Number(e.target.value) })}
+                  className="w-full accent-[#19E6D4]"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <p className="mb-1.5 text-[11px] text-[#8995A3]">Photo Framing</p>
+                <div className="flex gap-1 rounded-2xl border border-white/10 bg-[#0B0F14] p-1">
+                  {(['cover', 'contain'] as const).map((fit) => (
+                    <button
+                      key={fit}
+                      type="button"
+                      onClick={() => onUpdateSettings({ backgroundFit: fit })}
+                      className={`flex-1 rounded-xl py-1.5 text-[11px] font-medium capitalize ${
+                        settings.backgroundFit === fit
+                          ? 'bg-[#19E6D4]/20 text-[#19E6D4]'
+                          : 'text-[#8995A3]'
+                      }`}
+                    >
+                      {fit === 'cover' ? 'Fill Screen (Cover)' : 'Fit Full Photo'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {bgStatus && <p className="font-mono text-[11px] text-[#19E6D4]">{bgStatus}</p>}
+        </div>
       </div>
 
       {/* 2. AI & BACKEND */}
@@ -355,7 +592,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               setUrlSaved(false);
               setServerTestNote(null);
             }}
-            placeholder={DEFAULT_HOSTED_SERVER_URL}
+            placeholder={
+              isNativeAndroidApk()
+                ? DEFAULT_HOSTED_SERVER_URL
+                : 'Leave empty for built-in same-origin server'
+            }
             className="w-full rounded-2xl border border-white/10 bg-[#0B0F14] px-3.5 py-2.5 font-mono text-xs text-white focus:border-[#19E6D4]/50 focus:outline-none"
           />
           <div className="mt-2 flex flex-wrap gap-2">
@@ -488,7 +729,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             type="button"
             onClick={() => {
               unlockAudioPlayback();
-              handleSelectVoiceProfile(settings.voiceProfile);
               const ok = speakText({
                 text: 'NEXUS voice calibration online.',
                 language: settings.speechLanguage,

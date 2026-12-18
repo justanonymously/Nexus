@@ -122,12 +122,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const handleScrollerScroll = () => {
     const el = scrollerRef.current;
-    if (!el) return;
-    const cardWidth = el.clientWidth * 0.88;
-    if (cardWidth > 0) {
-      const idx = Math.round(el.scrollLeft / cardWidth);
-      setActiveCardIndex(Math.min(CARD_LABELS.length - 1, Math.max(0, idx)));
+    if (!el || el.children.length === 0) return;
+    const viewportCenter = el.scrollLeft + el.clientWidth / 2;
+    let closestIdx = 0;
+    let closestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < el.children.length; i++) {
+      const child = el.children[i] as HTMLElement;
+      const childCenter = child.offsetLeft + child.offsetWidth / 2;
+      const dist = Math.abs(childCenter - viewportCenter);
+      if (dist < closestDist) {
+        closestDist = dist;
+        closestIdx = i;
+      }
     }
+    setActiveCardIndex(Math.min(CARD_LABELS.length - 1, Math.max(0, closestIdx)));
   };
 
   // Compute SVG line chart points strictly from real activityStats

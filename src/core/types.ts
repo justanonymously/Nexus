@@ -27,7 +27,7 @@ export type ModuleId =
   | 'automation'
   | 'schedules';
 
-export type AccentPresetId = 'cyan-arc' | 'electric-blue' | 'ice-cobalt';
+export type AccentPresetId = 'cyan-arc' | 'electric-blue' | 'ice-cobalt' | 'grayscale' | 'smoked-glass';
 export type AnimationIntensity = 'low' | 'balanced' | 'high';
 
 export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
@@ -42,6 +42,11 @@ export interface NexusSettings {
   animationIntensity: AnimationIntensity;
   coreDensity: 'minimal' | 'standard' | 'detailed';
   panelOpacity: number; // 0.55 to 0.90
+  backgroundEnabled: boolean;
+  backgroundId: string | null;
+  backgroundBlur: number; // 0 to 24 px
+  backgroundDim: number; // 0 to 85 %
+  backgroundFit: 'cover' | 'contain';
   selectedModel: GeminiModelId;
   thinkingLevel: ThinkingLevelPreset;
   ttsEngine: TtsEngineMode;

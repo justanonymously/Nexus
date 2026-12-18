@@ -66,6 +66,11 @@ import {
   resetSettings,
   saveSettings,
 } from './core/settingsStore';
+import {
+  loadSavedBackgrounds,
+  subscribeBackgroundsUpdated,
+  type SavedBackgroundPhoto,
+} from './core/backgroundStore';
 import type {
   AirGestureEventData,
   AssistantState,
@@ -217,6 +222,7 @@ export default function App() {
   const [secondaryView, setSecondaryView] = useState<SecondaryView>(null);
   const [coreState, setCoreState] = useState<AssistantState>('idle');
   const [settings, setSettings] = useState<NexusSettings>(() => loadSettings());
+  const [savedBackgrounds, setSavedBackgrounds] = useState<SavedBackgroundPhoto[]>([]);
 
   // App Lock on open
   const [isUnlocked, setIsUnlocked] = useState<boolean>(() => {
@@ -356,6 +362,21 @@ export default function App() {
     applyThemeVariables(settings);
     saveSettings(settings);
   }, [settings]);
+
+  useEffect(() => {
+    let active = true;
+    const sync = () => {
+      void loadSavedBackgrounds().then((list) => {
+        if (active) setSavedBackgrounds(list);
+      });
+    };
+    sync();
+    const unsub = subscribeBackgroundsUpdated(sync);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   useEffect(() => {
     liveMonitorConfigRef.current = liveMonitorConfig;
@@ -1119,6 +1140,7 @@ export default function App() {
           }
           const stripped = clean.toLowerCase().replace(phrase, '').trim();
           if (stripped) handleQuickCommand(stripped);
+          else setCoreState('idle');
           return;
         }
         handleQuickCommand(clean);
@@ -1214,15 +1236,50 @@ export default function App() {
   };
 
   const activeReminderCount = reminders.filter((r) => !r.completed).length;
+  const activeWallpaper = useMemo(() => {
+    if (!settings.backgroundEnabled || !settings.backgroundId) return null;
+    return savedBackgrounds.find((bg) => bg.id === settings.backgroundId) ?? null;
+  }, [savedBackgrounds, settings.backgroundEnabled, settings.backgroundId]);
 
   return (
-    <div className="hud-grid-backdrop min-h-screen bg-[#0B0F14] text-white flex flex-col">
+    <div
+      className={`hud-grid-backdrop min-h-screen bg-[#0B0F14] text-white flex flex-col ${
+        activeWallpaper ? 'has-custom-wallpaper' : ''
+      }`}
+    >
+      {/* Custom Gallery Background Photo Layer */}
+      {activeWallpaper && (
+        <div
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-[#070a0e]"
+          aria-hidden="true"
+        >
+          <img
+            src={activeWallpaper.dataUrl}
+            alt=""
+            className={`h-full w-full ${
+              settings.backgroundFit === 'contain' ? 'object-contain' : 'object-cover'
+            } transition-all duration-300`}
+            style={{
+              filter: settings.backgroundBlur > 0 ? `blur(${settings.backgroundBlur}px)` : undefined,
+              transform: settings.backgroundBlur > 0 ? 'scale(1.06)' : undefined,
+            }}
+          />
+          <div
+            className="absolute inset-0"
+            style={{
+              backgroundColor: `rgba(7, 10, 14, ${Math.min(0.85, Math.max(0, settings.backgroundDim / 100))})`,
+            }}
+          />
+        </div>
+      )}
+
       {/* Subtle Slate / Teal / Amber atmosphere */}
       <div
         className="pointer-events-none fixed inset-0 z-0"
         style={{
-          background:
-            'radial-gradient(circle at 22% 8%, rgba(25, 230, 212, 0.08) 0%, rgba(255, 159, 28, 0.03) 34%, rgba(11, 15, 20, 0) 64%)',
+          background: activeWallpaper
+            ? 'radial-gradient(circle at 22% 8%, rgba(25, 230, 212, 0.05) 0%, rgba(255, 159, 28, 0.025) 36%, rgba(11, 15, 20, 0) 68%)'
+            : 'radial-gradient(circle at 22% 8%, rgba(25, 230, 212, 0.08) 0%, rgba(255, 159, 28, 0.03) 34%, rgba(11, 15, 20, 0) 64%)',
         }}
         aria-hidden="true"
       />

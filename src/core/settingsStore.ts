@@ -37,6 +37,22 @@ export const ACCENT_PRESETS: Record<AccentPresetId, AccentPreset> = {
     amber: '#19E6D4',
     glow: 'rgba(255, 159, 28, 0.24)',
   },
+  grayscale: {
+    id: 'grayscale',
+    name: 'Black · White · Grey',
+    primary: '#F5F5F5',
+    secondary: '#737373',
+    amber: '#A3A3A3',
+    glow: 'rgba(255, 255, 255, 0.18)',
+  },
+  'smoked-glass': {
+    id: 'smoked-glass',
+    name: 'Smoked Glass · Aqua & Gold',
+    primary: '#2AF5E4',
+    secondary: '#0EA5A0',
+    amber: '#FFB347',
+    glow: 'rgba(42, 245, 228, 0.28)',
+  },
 };
 
 export const DEFAULT_SETTINGS: NexusSettings = {
@@ -45,6 +61,11 @@ export const DEFAULT_SETTINGS: NexusSettings = {
   animationIntensity: 'balanced',
   coreDensity: 'standard',
   panelOpacity: 0.65,
+  backgroundEnabled: true,
+  backgroundId: null,
+  backgroundBlur: 2,
+  backgroundDim: 42,
+  backgroundFit: 'cover',
   selectedModel: 'gemini-3.5-flash-lite',
   thinkingLevel: 'low',
   ttsEngine: 'device-tts',
@@ -130,6 +151,18 @@ export function applyThemeVariables(settings: NexusSettings): void {
   root.style.setProperty('--nexus-hud-amber', preset.amber);
   root.style.setProperty('--nexus-accent-glow', preset.glow);
   root.style.setProperty('--nexus-surface-alpha', String(settings.panelOpacity));
+
+  if (settings.accentPreset === 'grayscale') {
+    root.classList.add('theme-grayscale');
+  } else {
+    root.classList.remove('theme-grayscale');
+  }
+
+  if (settings.accentPreset === 'smoked-glass') {
+    root.classList.add('theme-smoked-glass');
+  } else {
+    root.classList.remove('theme-smoked-glass');
+  }
 
   if (settings.reducedMotion) {
     root.classList.add('reduced-motion');
