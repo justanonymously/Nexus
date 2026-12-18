@@ -234,19 +234,64 @@ export interface ScreenDump {
   packageName?: string;
   screenWidth?: number;
   screenHeight?: number;
+  screenHash?: string;
+  timestamp?: number;
   error?: string;
   nodes: ScreenNodeInfo[];
 }
 
 export interface AgentStepDecision {
   thought: string;
-  action: 'click' | 'type' | 'scroll' | 'press_key' | 'wait' | 'done' | 'fail';
+  action:
+    | 'launch_app'
+    | 'open_url'
+    | 'click'
+    | 'type'
+    | 'scroll'
+    | 'press_key'
+    | 'clear_recents'
+    | 'wait'
+    | 'done'
+    | 'fail';
+  appName?: string;
+  url?: string;
   x?: number;
   y?: number;
   text?: string;
+  submit?: boolean;
   direction?: 'up' | 'down' | 'left' | 'right';
   key?: 'home' | 'back' | 'recents' | 'notifications';
   summary: string;
+}
+
+export interface LiveMonitorDecision {
+  action: 'none' | 'click' | 'type' | 'scroll' | 'press_key' | 'launch_app' | 'open_url' | 'speak';
+  x?: number;
+  y?: number;
+  text?: string;
+  submit?: boolean;
+  direction?: 'up' | 'down' | 'left' | 'right';
+  key?: 'home' | 'back' | 'recents' | 'notifications';
+  appName?: string;
+  url?: string;
+  reason: string;
+}
+
+export interface LiveMonitorConfig {
+  enabled: boolean;
+  directive: string;
+  autoSkipAds: boolean;
+  autoDismissPopups: boolean;
+  speakAlerts: boolean;
+}
+
+export interface LiveMonitorLogEntry {
+  id: string;
+  timestamp: string;
+  packageName: string;
+  action: string;
+  reason: string;
+  mode: 'reflex' | 'ai' | 'info';
 }
 
 export interface MacroRecordedStep {

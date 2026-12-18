@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Brain,
   ExternalLink,
+  Eye,
   Hand,
   Loader2,
   Mic,
@@ -39,6 +40,7 @@ import {
   adjustNativeVolume,
   canDrawNativeOverlays,
   canWriteNativeSettings,
+  clearBackgroundTasksNative,
   controlNativeMedia,
   dialOrCallNative,
   getApiBaseUrl,
@@ -108,6 +110,7 @@ import {
   matchQuickReminderCommand,
 } from '../modules/schedules/scheduleService';
 import {
+  createStreamingSpeechController,
   isSpeechRecognitionSupported,
   isSpeechSynthesisSupported,
   speakText,
@@ -116,6 +119,13 @@ import {
   unlockAudioPlayback,
   type PushToTalkSession,
 } from '../modules/voice/voiceService';
+
+function stripMarkdownArtifacts(text: string): string {
+  return text
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/^\s*\*\s+/gm, '• ')
+    .replace(/^#{1,6}\s+/gm, '');
+}
 
 export interface CommandEntry {
   id: string;
@@ -153,6 +163,11 @@ interface CommandDockProps {
   onSaveMemory: (title: string, content: string, category: MemoryCategory) => void;
   onAddQuickReminder: (title: string, dueAt: string, repeat: RepeatRule) => void;
   onUpdateNexusProfile: (profile: NexusProfile) => void;
+  liveMonitorEnabled: boolean;
+  onToggleLiveMonitor: (
+    enabled: boolean,
+    customDirective?: string
+  ) => { ok: boolean; message: string };
   onOpenBrainDump: (initialText?: string) => void;
   onTriggerCodeBlack: () => void;
   onNavigate: (section: NavSection, moduleId?: ModuleId) => void;
@@ -193,6 +208,8 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   onSaveMemory,
   onAddQuickReminder,
   onUpdateNexusProfile,
+  liveMonitorEnabled,
+  onToggleLiveMonitor,
   onOpenBrainDump,
   onTriggerCodeBlack,
   onNavigate,
@@ -817,9 +834,52 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         return;
       }
 
+      if (matchedPhoneCmd.type === 'clear-recents') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: 'Clearing background apps automatically requires the installed Android APK.',
+          });
+          return;
+        }
+        if (!isNativeAccessibilityEnabled()) {
+          openNativeAccessibilitySettings();
+          const reply =
+            'Opened Android Accessibility Settings. Enable NEXUS Assistant Control so NEXUS can automatically close all background tasks.';
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'Recents');
+          return;
+        }
+        const ok = clearBackgroundTasksNative();
+        const reply = ok
+          ? 'Opened Recent Apps and cleared all background tasks.'
+          : 'Could not trigger Recent Apps cleanup.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'Recents');
+        onLogEvent(ok ? 'info' : 'warn', 'Accessibility', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'live-monitor') {
+        const res = onToggleLiveMonitor(matchedPhoneCmd.enabled, matchedPhoneCmd.directive);
+        appendMessage({ role: 'nexus', text: res.message });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+          speakResponse(res.message, 'LiveMonitor');
+        }
+        return;
+      }
+
       if (matchedPhoneCmd.type === 'agent-goal') {
         if (!isNativeAndroidApk()) {
-          appendMessage({ role: 'nexus', text: 'Autonomous Screen Agent requires the installed Android APK.' });
+          appendMessage({ role: 'nexus', text: 'Autonomous multi-step automation requires the installed Android APK.' });
+          return;
+        }
+        if (!isNativeAccessibilityEnabled()) {
+          openNativeAccessibilitySettings();
+          const reply =
+            'Opened Android Accessibility Settings. Enable NEXUS Assistant Control so the Autonomous Agent can navigate apps and complete multi-step tasks.';
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'ScreenAgent');
           return;
         }
         const controller = new AbortController();
@@ -832,7 +892,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           {
             id: agentMsgId,
             role: 'nexus',
-            text: `Starting Autonomous Screen Agent for: "${matchedPhoneCmd.goal}"...`,
+            text: `Running Autonomous Screen Agent: "${matchedPhoneCmd.goal}"...`,
             timestamp: nowTime(),
           },
         ]);
@@ -840,6 +900,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           const outcome = await runAutonomousScreenAgent({
             goal: matchedPhoneCmd.goal,
             model: selectedModel,
+            maxSteps: 16,
             signal: controller.signal,
             onStep: (st) => {
               onSetHistory((prev) =>
@@ -1513,6 +1574,26 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       .slice(-8)
       .map((item) => ({ role: item.role, text: item.text }));
 
+    const streamSpeech =
+      shouldSpeakReply && autoSpeakResponses && ttsAvailable
+        ? createStreamingSpeechController({
+            language: speechLanguage,
+            rate: ttsRate,
+            pitch: ttsPitch,
+            ttsEngine,
+            geminiVoice,
+            voiceProfile,
+            selectedVoiceURI,
+            preferMale: voiceProfile !== 'custom' || !selectedVoiceURI,
+            onStart: () => onSetCoreState('speaking'),
+            onEnd: () => onSetCoreState('idle'),
+            onError: (errMsg) => {
+              onSetCoreState('idle');
+              onLogEvent('warn', 'StreamTTS', errMsg);
+            },
+          })
+        : null;
+
     try {
       const result = await streamGeminiChat({
         message: trimmed,
@@ -1523,18 +1604,20 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         personaContext: buildProfileContextString(nexusProfile),
         signal: controller.signal,
         onDelta: (chunk) => {
+          streamSpeech?.pushDelta(chunk);
           onSetHistory((prev) =>
             prev.map((entry) =>
               entry.id === replyId
-                ? { ...entry, text: entry.text + chunk }
+                ? { ...entry, text: stripMarkdownArtifacts(entry.text + chunk) }
                 : entry
             )
           );
         },
       });
 
-      const finalReply = result.fullText.trim();
+      const finalReply = stripMarkdownArtifacts(result.fullText.trim());
       if (!finalReply) {
+        streamSpeech?.cancel();
         onSetHistory((prev) =>
           prev.map((entry) =>
             entry.id === replyId
@@ -1546,14 +1629,22 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           )
         );
         onSetCoreState('idle');
-      } else if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
-        speakResponse(finalReply, 'VoiceReply');
       } else {
-        onSetCoreState('idle');
+        onSetHistory((prev) =>
+          prev.map((entry) =>
+            entry.id === replyId ? { ...entry, text: finalReply } : entry
+          )
+        );
+        if (streamSpeech) {
+          streamSpeech.finish(finalReply);
+        } else {
+          onSetCoreState('idle');
+        }
       }
 
       onLogEvent('info', 'GeminiAI', `Completed response using ${selectedModel}.`);
     } catch (err) {
+      streamSpeech?.cancel();
       if (err instanceof DOMException && err.name === 'AbortError') {
         onSetHistory((prev) =>
           prev.map((entry) =>
@@ -1671,12 +1762,14 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   return (
     <section
       aria-label="Command Interaction"
-      className="nexus-panel flex h-full flex-col rounded-xl p-4 sm:p-5"
+      className="nexus-panel flex h-full flex-col rounded-3xl p-4 sm:p-6"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/20 pb-3">
-        <div className="flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-cyan-300" aria-hidden="true" />
-          <h2 className="font-display text-sm font-semibold tracking-wider text-slate-50">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3.5">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-teal-300">
+            <Terminal className="h-4 w-4" aria-hidden="true" />
+          </span>
+          <h2 className="font-display text-sm font-semibold tracking-tight text-slate-50">
             AI & Voice Interface
           </h2>
         </div>
@@ -1701,10 +1794,10 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                   : 'Auto-speak replies: Off'
                 : 'Text-to-speech unavailable'
             }
-            className={`flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition-colors ${
               autoSpeakResponses && ttsAvailable
-                ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
-                : 'border-slate-700/80 text-slate-400 hover:text-slate-200'
+                ? 'border-teal-300/40 bg-teal-400/15 text-teal-100'
+                : 'border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200'
             }`}
           >
             {autoSpeakResponses && ttsAvailable ? (
@@ -1719,7 +1812,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             type="button"
             onClick={handleNewConversation}
             title="Start new conversation"
-            className="flex min-h-[34px] items-center gap-1 rounded-lg border border-cyan-400/25 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-amber-400/55 hover:text-amber-200 transition-colors"
+            className="flex min-h-[34px] items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] font-medium text-slate-300 hover:border-white/20 hover:bg-white/[0.08] hover:text-white transition-colors"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
             <span>New</span>
@@ -1728,8 +1821,8 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       </div>
 
       {geminiReady === false && (
-        <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+        <div className="mt-3 flex items-start gap-2 rounded-2xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-100">
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" aria-hidden="true" />
           <span>
             Server <strong className="font-medium">GEMINI_API_KEY</strong> is not configured yet. Add it in AI Studio <strong className="font-medium">Settings &gt; Secrets</strong> to enable Gemini responses.
           </span>
@@ -1737,7 +1830,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       )}
 
       {voiceError && (
-        <div className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-red-400/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+        <div className="mt-3 flex items-start justify-between gap-2 rounded-2xl border border-red-400/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
           <div className="flex items-start gap-2">
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{voiceError}</span>
@@ -1756,9 +1849,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       )}
 
       {isListening && (
-        <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-cyan-400/40 bg-cyan-500/12 px-3.5 py-2.5 text-xs text-cyan-100">
+        <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-teal-300/35 bg-teal-400/12 px-3.5 py-2.5 text-xs text-teal-100">
           <div className="min-w-0 flex items-center gap-2">
-            <Mic className="h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
+            <Mic className="h-4 w-4 shrink-0 text-teal-300" aria-hidden="true" />
             <span className="truncate">
               {interimTranscript
                 ? `Heard: "${interimTranscript}"`
@@ -1768,7 +1861,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           <button
             type="button"
             onClick={handleTogglePushToTalk}
-            className="shrink-0 rounded-lg border border-cyan-300/40 bg-cyan-500/20 px-2.5 py-1 text-[11px] font-medium text-cyan-100 hover:bg-cyan-500/30"
+            className="shrink-0 rounded-full border border-teal-300/35 bg-teal-400/20 px-3 py-1 text-[11px] font-medium text-teal-100 hover:bg-teal-400/30"
           >
             Stop
           </button>
@@ -1783,12 +1876,12 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         {history.map((item) => (
           <div
             key={item.id}
-            className={`rounded-lg px-3.5 py-2.5 text-sm leading-relaxed ${
+            className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${
               item.isError
-                ? 'mr-4 border border-red-400/40 bg-red-500/10 text-red-200'
+                ? 'mr-4 border border-red-400/30 bg-red-500/10 text-red-200'
                 : item.role === 'user'
-                  ? 'ml-6 bg-cyan-500/12 border border-cyan-400/35 text-cyan-50'
-                  : 'mr-4 bg-[#030916]/85 border border-cyan-400/20 text-slate-200'
+                  ? 'ml-6 bg-teal-400/12 border border-teal-300/25 text-slate-50'
+                  : 'mr-4 bg-white/[0.04] border border-white/[0.08] text-slate-200'
             }`}
           >
             <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
@@ -1803,7 +1896,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                       unlockAudioPlayback();
                       speakResponse(item.text, 'ManualReplay');
                     }}
-                    className="flex items-center gap-1 text-[11px] text-sky-300 hover:text-sky-200"
+                    className="flex items-center gap-1 text-[11px] text-teal-300 hover:text-teal-200"
                     aria-label="Speak this reply aloud"
                     title="Speak aloud"
                   >
@@ -1817,7 +1910,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             {item.text ? (
               <p className="whitespace-pre-wrap break-words">{item.text}</p>
             ) : (
-              <div className="flex items-center gap-2 text-xs text-sky-300">
+              <div className="flex items-center gap-2 text-xs text-teal-300">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 <span>Thinking...</span>
               </div>
@@ -1828,7 +1921,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                 <button
                   type="button"
                   onClick={() => onNavigate('settings')}
-                  className="min-h-[36px] rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+                  className="min-h-[36px] rounded-xl border border-teal-300/35 bg-teal-400/15 px-3 text-xs font-medium text-teal-100 hover:bg-teal-400/25"
                 >
                   Open Server Settings
                 </button>
@@ -1836,9 +1929,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             )}
 
             {item.pendingAction && (
-              <div className="mt-2.5 rounded-xl border border-slate-700/80 bg-[#060B16]/85 p-3 text-xs space-y-2">
-                <div className="flex items-center gap-1.5 font-medium text-sky-200">
-                  <ShieldCheck className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+              <div className="mt-2.5 rounded-2xl border border-white/10 bg-black/25 p-3 text-xs space-y-2">
+                <div className="flex items-center gap-1.5 font-medium text-teal-200">
+                  <ShieldCheck className="h-3.5 w-3.5 text-teal-300 shrink-0" aria-hidden="true" />
                   <span>{item.pendingAction.title}</span>
                 </div>
                 <p className="text-slate-400 break-all">
@@ -1862,7 +1955,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                         onClick={() =>
                           void handleConfirmChatAction(item.id, item.pendingAction!)
                         }
-                        className="flex min-h-[40px] items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                        className="flex min-h-[40px] items-center gap-1.5 rounded-xl bg-teal-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-teal-300"
                       >
                         <span>Approve & Open</span>
                         <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1873,7 +1966,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                         onClick={() =>
                           void handleConfirmChatAction(item.id, item.pendingAction!)
                         }
-                        className="min-h-[40px] rounded-lg bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                        className="min-h-[40px] rounded-xl bg-teal-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-teal-300"
                       >
                         Approve & Execute
                       </button>
@@ -1883,7 +1976,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                       onClick={() =>
                         handleCancelChatAction(item.id, item.pendingAction!.title)
                       }
-                      className="min-h-[40px] rounded-lg border border-slate-700 px-3.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+                      className="min-h-[40px] rounded-xl border border-white/10 px-3.5 text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
                     >
                       Cancel
                     </button>
@@ -1892,7 +1985,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                   <p
                     className={`pt-1 text-[11px] font-medium ${
                       item.actionStatus === 'approved'
-                        ? 'text-sky-300'
+                        ? 'text-teal-300'
                         : 'text-slate-400'
                     }`}
                   >
@@ -1913,7 +2006,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             <button
               type="button"
               onClick={handleCancelRequest}
-              className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-400/40 bg-red-500/15 px-3.5 py-2 text-xs font-medium text-red-200 hover:bg-red-500/25 transition-colors"
+              className="flex min-h-[40px] items-center gap-1.5 rounded-full border border-red-400/35 bg-red-500/15 px-3.5 py-2 text-xs font-medium text-red-200 hover:bg-red-500/25 transition-colors"
             >
               <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Cancel Request</span>
@@ -1923,7 +2016,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             <button
               type="button"
               onClick={handleStopSpeaking}
-              className="flex min-h-[40px] items-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 transition-colors"
+              className="flex min-h-[40px] items-center gap-2 rounded-full border border-amber-400/35 bg-amber-400/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/25 transition-colors"
             >
               <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
               <span>Stop Speaking</span>
@@ -1932,12 +2025,12 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         </div>
       )}
 
-      {/* Quick NEXUS Command HUD Bar */}
-      <div className="mt-3 flex flex-wrap gap-1.5 border-t border-cyan-400/15 pt-3">
+      {/* Quick NEXUS Action Bar */}
+      <div className="mt-3 flex flex-wrap gap-1.5 border-t border-white/[0.08] pt-3">
         <button
           type="button"
           onClick={() => onOpenBrainDump()}
-          className="flex min-h-[34px] items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
+          className="flex min-h-[34px] items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-400/15 px-3 text-[11px] font-medium text-amber-100 hover:bg-amber-400/25 transition-colors"
         >
           <Zap className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
           <span>Brain Dump</span>
@@ -1945,10 +2038,27 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         <button
           type="button"
           onClick={() => onNavigate('modules', 'automation')}
-          className="flex min-h-[34px] items-center gap-1.5 rounded-md border border-cyan-400/30 bg-[#030814]/85 px-2.5 text-[11px] font-medium text-cyan-100 hover:border-cyan-400/60"
+          className="flex min-h-[34px] items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 text-[11px] font-medium text-slate-200 hover:border-teal-300/40 hover:bg-white/[0.08] transition-colors"
         >
-          <Brain className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+          <Brain className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
           <span>Screen Agent</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const res = onToggleLiveMonitor(!liveMonitorEnabled);
+            if (!res.ok) {
+              appendMessage({ role: 'nexus', text: res.message });
+            }
+          }}
+          className={`flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors ${
+            liveMonitorEnabled
+              ? 'border-teal-300/50 bg-teal-400/20 text-teal-50 shadow-[0_0_14px_rgba(34,227,212,0.22)]'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-teal-300/40 hover:bg-white/[0.08]'
+          }`}
+        >
+          <Eye className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
+          <span>{liveMonitorEnabled ? 'Live Monitor: ON' : 'Live Monitor'}</span>
         </button>
         <button
           type="button"
@@ -1961,13 +2071,13 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             setAirArmed(isAirGesturesArmedNative());
             onLogEvent(ok ? 'info' : 'warn', 'AirGestures', airArmed ? 'Disarmed.' : 'Armed.');
           }}
-          className={`flex min-h-[34px] items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+          className={`flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors ${
             airArmed
-              ? 'border-cyan-400/65 bg-cyan-500/20 text-cyan-50'
-              : 'border-cyan-400/25 bg-[#030814]/85 text-slate-300 hover:border-cyan-400/50'
+              ? 'border-teal-300/50 bg-teal-400/20 text-teal-50'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-teal-300/40 hover:bg-white/[0.08]'
           }`}
         >
-          <Hand className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+          <Hand className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
           <span>{airArmed ? 'Air Gestures: ON' : 'Air Gestures'}</span>
         </button>
         <button
@@ -1981,10 +2091,10 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             setSentryArmed(isSentryArmedNative());
             onLogEvent(ok ? 'info' : 'warn', 'Sentry', sentryArmed ? 'Disarmed.' : 'Armed.');
           }}
-          className={`flex min-h-[34px] items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+          className={`flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors ${
             sentryArmed
-              ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
-              : 'border-cyan-400/25 bg-[#030814]/85 text-slate-300 hover:border-amber-400/45'
+              ? 'border-amber-400/50 bg-amber-400/20 text-amber-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/40 hover:bg-white/[0.08]'
           }`}
         >
           <Smartphone className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
@@ -1993,7 +2103,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         <button
           type="button"
           onClick={onTriggerCodeBlack}
-          className="flex min-h-[34px] items-center gap-1.5 rounded-md border border-red-400/40 bg-red-500/12 px-2.5 text-[11px] font-medium text-red-200 hover:bg-red-500/22"
+          className="flex min-h-[34px] items-center gap-1.5 rounded-full border border-red-400/30 bg-red-500/10 px-3 text-[11px] font-medium text-red-200 hover:bg-red-500/20 transition-colors"
         >
           <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Code Black</span>
@@ -2001,17 +2111,17 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       </div>
 
       {/* Input & Controls */}
-      <form onSubmit={handleSubmit} className="mt-2.5 flex items-center gap-2">
+      <form onSubmit={handleSubmit} className="mt-3 flex items-center gap-2.5">
         <button
           type="button"
           onClick={handleTogglePushToTalk}
           disabled={isStreaming}
-          className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+          className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full border transition-all focus-visible:outline-2 focus-visible:outline-teal-400 ${
             isListening
-              ? 'border-amber-300 bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(245,158,11,0.45)]'
+              ? 'border-amber-300 bg-amber-400 text-slate-950 shadow-[0_0_20px_rgba(245,166,35,0.45)]'
               : speechRecAvailable
-                ? 'border-cyan-400/50 bg-cyan-500/12 text-cyan-300 hover:border-amber-400/60 hover:text-amber-200'
-                : 'border-slate-700 bg-slate-800/70 text-slate-400'
+                ? 'border-white/15 bg-white/[0.06] text-teal-300 hover:border-teal-300/50 hover:bg-teal-400/15'
+                : 'border-white/10 bg-white/[0.03] text-slate-500'
           }`}
           aria-label={isListening ? 'Stop listening' : 'Start push-to-talk voice input'}
           title={
@@ -2040,13 +2150,13 @@ export const CommandDock: React.FC<CommandDockProps> = ({
               : 'Tap mic to speak, or type a message...'
           }
           aria-label="Command or AI prompt input"
-          className="h-12 min-w-0 flex-1 rounded-lg border border-cyan-400/30 bg-[#030712]/92 px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-400/75 focus:outline-none disabled:opacity-60"
+          className="h-12 min-w-0 flex-1 rounded-2xl border border-white/10 bg-black/30 px-4 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/55 focus:outline-none disabled:opacity-60"
         />
 
         <button
           type="submit"
           disabled={!input.trim() || isStreaming}
-          className="hud-chamfer-btn flex h-11 min-w-[54px] shrink-0 items-center justify-center gap-2 bg-amber-500 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+          className="hud-chamfer-btn flex h-12 min-w-[54px] shrink-0 items-center justify-center gap-2 bg-gradient-to-r from-teal-400 to-teal-300 px-5 text-sm font-semibold text-slate-950 transition-all hover:brightness-105 disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:from-white/[0.06] disabled:to-white/[0.06] disabled:text-slate-500 disabled:shadow-none"
           aria-label="Send message"
         >
           <Send className="h-4 w-4" aria-hidden="true" />

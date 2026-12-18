@@ -4,22 +4,38 @@ import {
   accessibilityScrollNative,
   accessibilityTypeTextNative,
   apiUrl,
+  clearBackgroundTasksNative,
   dumpScreenNative,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
+  launchNativeAppByName,
+  openNativeUrl,
   performNativeGlobalAction,
 } from '../../core/nativeBridge';
 import type {
   AgentStepDecision,
   DecoupledTask,
   GeminiModelId,
+  LiveMonitorConfig,
+  LiveMonitorDecision,
   NexusMacro,
   NexusProfile,
   ScreenDump,
+  ScreenNodeInfo,
 } from '../../core/types';
 
 const MACROS_STORAGE_KEY = 'nexus_recorded_macros_v1';
 const PROFILE_STORAGE_KEY = 'nexus_evolving_profile_v1';
+const LIVE_MONITOR_CONFIG_KEY = 'nexus_live_monitor_config_v1';
+
+export const DEFAULT_LIVE_MONITOR_CONFIG: LiveMonitorConfig = {
+  enabled: false,
+  directive:
+    'Auto-skip ads, dismiss annoying popups or permission prompts, and alert or assist if stuck.',
+  autoSkipAds: true,
+  autoDismissPopups: true,
+  speakAlerts: true,
+};
 
 const DEFAULT_NEXUS_PROFILE: NexusProfile = {
   coreIdentity:
@@ -29,6 +45,32 @@ const DEFAULT_NEXUS_PROFILE: NexusProfile = {
   agentProtocols:
     '1. Execute unambiguous phone & hardware requests immediately.\n2. Confirm irreversible actions only when safety mode is enabled.\n3. Keep voice and chat briefings succinct and high-signal.',
 };
+
+export function loadLiveMonitorConfig(): LiveMonitorConfig {
+  if (typeof window === 'undefined') return DEFAULT_LIVE_MONITOR_CONFIG;
+  try {
+    const raw = window.localStorage.getItem(LIVE_MONITOR_CONFIG_KEY);
+    if (!raw) return DEFAULT_LIVE_MONITOR_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<LiveMonitorConfig>;
+    return {
+      ...DEFAULT_LIVE_MONITOR_CONFIG,
+      ...parsed,
+      enabled: false, // always start safe on fresh boot until user arms or toggles
+      directive: parsed.directive?.trim() || DEFAULT_LIVE_MONITOR_CONFIG.directive,
+    };
+  } catch {
+    return DEFAULT_LIVE_MONITOR_CONFIG;
+  }
+}
+
+export function saveLiveMonitorConfig(config: LiveMonitorConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LIVE_MONITOR_CONFIG_KEY, JSON.stringify(config));
+  } catch {
+    // Ignore quota errors
+  }
+}
 
 export function loadNexusProfile(): NexusProfile {
   if (typeof window === 'undefined') return DEFAULT_NEXUS_PROFILE;
@@ -132,6 +174,130 @@ export async function requestAgentNextStep(params: {
   return (await res.json()) as AgentStepDecision;
 }
 
+export async function requestMonitorStep(params: {
+  directive: string;
+  recentActions: string[];
+  screenState: ScreenDump;
+}): Promise<LiveMonitorDecision> {
+  const res = await fetch(apiUrl('/api/ai/monitor-step'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { message?: string };
+    throw new Error(err.message || `Live monitor failed (HTTP ${res.status}).`);
+  }
+
+  return (await res.json()) as LiveMonitorDecision;
+}
+
+export function runLocalFastMonitorRules(
+  screen: ScreenDump,
+  autoSkipAds: boolean,
+  autoDismissPopups: boolean
+): { matched: boolean; action: string; reason: string } | null {
+  const nodes: ScreenNodeInfo[] = Array.isArray(screen.nodes) ? screen.nodes : [];
+  if (nodes.length === 0) return null;
+
+  if (autoSkipAds) {
+    const adBtn = nodes.find((n) => {
+      const label = `${n.text} ${n.contentDescription}`.trim().toLowerCase();
+      return (
+        n.isClickable &&
+        (label === 'skip' ||
+          label === 'skip ad' ||
+          label === 'skip ads' ||
+          label === 'skip trial' ||
+          label.startsWith('skip ad '))
+      );
+    });
+    if (adBtn) {
+      const clicked =
+        accessibilityClickAtNative(adBtn.centerX, adBtn.centerY) ||
+        accessibilityClickTextNative(adBtn.text || adBtn.contentDescription || 'Skip');
+      if (clicked) {
+        return {
+          matched: true,
+          action: 'click',
+          reason: `Auto-skipped video ad ("${adBtn.text || adBtn.contentDescription}")`,
+        };
+      }
+    }
+  }
+
+  if (autoDismissPopups) {
+    const dismissBtn = nodes.find((n) => {
+      const label = `${n.text} ${n.contentDescription}`.trim().toLowerCase();
+      return (
+        n.isClickable &&
+        (label === 'no thanks' ||
+          label === 'not now' ||
+          label === 'dismiss' ||
+          label === 'reject all')
+      );
+    });
+    if (dismissBtn) {
+      const clicked =
+        accessibilityClickAtNative(dismissBtn.centerX, dismissBtn.centerY) ||
+        accessibilityClickTextNative(dismissBtn.text || dismissBtn.contentDescription);
+      if (clicked) {
+        return {
+          matched: true,
+          action: 'click',
+          reason: `Auto-dismissed popup ("${dismissBtn.text || dismissBtn.contentDescription}")`,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function executeMonitorDecision(decision: LiveMonitorDecision): {
+  executed: boolean;
+  label: string;
+} {
+  if (decision.action === 'none' || decision.action === 'speak') {
+    return { executed: decision.action === 'speak', label: decision.reason };
+  }
+  if (decision.action === 'launch_app' && decision.appName) {
+    const launched = launchNativeAppByName(decision.appName);
+    return { executed: Boolean(launched), label: `Opened ${launched || decision.appName}` };
+  }
+  if (decision.action === 'open_url' && decision.url) {
+    return { executed: openNativeUrl(decision.url), label: `Opened ${decision.url}` };
+  }
+  if (decision.action === 'click') {
+    const ok =
+      (typeof decision.x === 'number' &&
+        typeof decision.y === 'number' &&
+        accessibilityClickAtNative(decision.x, decision.y)) ||
+      (decision.text ? accessibilityClickTextNative(decision.text) : false);
+    return { executed: ok, label: decision.reason };
+  }
+  if (decision.action === 'type' && decision.text) {
+    return {
+      executed: accessibilityTypeTextNative(decision.text, decision.submit !== false),
+      label: `Typed "${decision.text}"`,
+    };
+  }
+  if (decision.action === 'scroll') {
+    return {
+      executed: accessibilityScrollNative(decision.direction ?? 'down'),
+      label: `Scrolled ${decision.direction ?? 'down'}`,
+    };
+  }
+  if (decision.action === 'press_key') {
+    return {
+      executed: performNativeGlobalAction(decision.key ?? 'back'),
+      label: `Pressed ${decision.key ?? 'back'}`,
+    };
+  }
+  return { executed: false, label: decision.reason };
+}
+
 export async function evolveNexusProfile(params: {
   currentProfile: NexusProfile;
   memories: string[];
@@ -185,7 +351,7 @@ export async function runAutonomousScreenAgent(params: {
     };
   }
 
-  const maxSteps = params.maxSteps ?? 12;
+  const maxSteps = params.maxSteps ?? 16;
   const history: string[] = [];
 
   for (let i = 1; i <= maxSteps; i++) {
@@ -214,6 +380,8 @@ export async function runAutonomousScreenAgent(params: {
     }
 
     let ok = true;
+    let waitMs = 1150;
+
     if (decision.action === 'done') {
       params.onStep({
         step: i,
@@ -236,26 +404,42 @@ export async function runAutonomousScreenAgent(params: {
       return { completed: false, finalSummary: decision.summary || 'Goal could not be completed.' };
     }
 
-    if (decision.action === 'click') {
-      if (typeof decision.x === 'number' && typeof decision.y === 'number') {
+    if (decision.action === 'launch_app') {
+      const target = decision.appName || decision.text || '';
+      const launched = target ? launchNativeAppByName(target) : '';
+      ok = Boolean(launched);
+      waitMs = 1750;
+    } else if (decision.action === 'open_url') {
+      ok = decision.url ? openNativeUrl(decision.url) : false;
+      waitMs = 1850;
+    } else if (decision.action === 'clear_recents') {
+      ok = clearBackgroundTasksNative();
+      waitMs = 1600;
+    } else if (decision.action === 'click') {
+      if (typeof decision.x === 'number' && typeof decision.y === 'number' && decision.x > 0 && decision.y > 0) {
         ok = accessibilityClickAtNative(decision.x, decision.y);
       } else if (decision.text) {
         ok = accessibilityClickTextNative(decision.text);
       } else {
         ok = false;
       }
+      waitMs = 1350;
     } else if (decision.action === 'type') {
-      ok = decision.text ? accessibilityTypeTextNative(decision.text, true) : false;
+      ok = decision.text
+        ? accessibilityTypeTextNative(decision.text, decision.submit !== false)
+        : false;
+      waitMs = decision.submit !== false ? 1850 : 1000;
     } else if (decision.action === 'scroll') {
       ok = accessibilityScrollNative(decision.direction ?? 'down');
     } else if (decision.action === 'press_key') {
       ok = performNativeGlobalAction(decision.key ?? 'back');
     } else if (decision.action === 'wait') {
       ok = true;
+      waitMs = 1750;
     }
 
     history.push(
-      `Action=${decision.action} (${decision.summary}) -> ${ok ? 'OK' : 'FAILED'}`
+      `Step ${i} [${screenDump.packageName || 'unknown'}]: Action=${decision.action} (${decision.summary}) -> ${ok ? 'OK' : 'FAILED'}`
     );
     params.onStep({
       step: i,
@@ -265,7 +449,7 @@ export async function runAutonomousScreenAgent(params: {
       ok,
     });
 
-    await sleep(decision.action === 'wait' ? 1600 : 1150);
+    await sleep(waitMs);
   }
 
   return {

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CircleDot,
   ExternalLink,
+  Eye,
   Info,
   Loader2,
   Play,
@@ -26,6 +27,8 @@ import type {
   AutomationRoutine,
   GeminiMaleVoice,
   GeminiModelId,
+  LiveMonitorConfig,
+  LiveMonitorLogEntry,
   NexusMacro,
   RoutineExecutionLog,
   RoutineStep,
@@ -62,6 +65,15 @@ interface AutomationViewProps {
   speechLanguage: string;
   ttsRate: number;
   ttsPitch: number;
+  liveMonitorConfig: LiveMonitorConfig;
+  liveMonitorLogs: LiveMonitorLogEntry[];
+  liveMonitorLastApp: string;
+  onToggleLiveMonitor: (
+    enabled: boolean,
+    customDirective?: string
+  ) => { ok: boolean; message: string };
+  onUpdateLiveMonitorConfig: (partial: Partial<LiveMonitorConfig>) => void;
+  onClearLiveMonitorLogs: () => void;
   onAddRoutine: (routine: AutomationRoutine) => void;
   onDeleteRoutine: (id: string) => void;
   onRecordRun: (routineId: string, log: RoutineExecutionLog) => void;
@@ -91,6 +103,12 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
   speechLanguage,
   ttsRate,
   ttsPitch,
+  liveMonitorConfig,
+  liveMonitorLogs,
+  liveMonitorLastApp,
+  onToggleLiveMonitor,
+  onUpdateLiveMonitorConfig,
+  onClearLiveMonitorLogs,
   onAddRoutine,
   onDeleteRoutine,
   onRecordRun,
@@ -387,7 +405,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
             value={agentGoal}
             onChange={(e) => setAgentGoal(e.target.value)}
             placeholder='Describe multi-step UI goal (e.g. "Open Settings and check Wi-Fi")...'
-            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="h-11 flex-1 rounded-xl border border-white/12 bg-[#141A22] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
           {agentRunning ? (
             <button
@@ -411,7 +429,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
         </form>
 
         {(agentSteps.length > 0 || agentResult) && (
-          <div className="space-y-1.5 rounded-xl border border-slate-800 bg-[#060B16]/80 p-3 text-xs">
+          <div className="space-y-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-3 text-xs">
             {agentSteps.map((st) => (
               <div key={st.step} className="flex items-start gap-2">
                 {st.ok ? (
@@ -428,10 +446,159 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
               </div>
             ))}
             {agentResult && (
-              <p className="pt-1 font-medium text-sky-200 border-t border-slate-800/80">
+              <p className="pt-1 font-medium text-sky-200 border-t border-white/[0.08]">
                 Final Status: {agentResult}
               </p>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* Live Screen Monitor & Autonomous Auto-Pilot */}
+      <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Eye className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                Live Screen Monitor &amp; Autonomous Action
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Continuously observes foreground apps via Accessibility and acts automatically
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const res = onToggleLiveMonitor(!liveMonitorConfig.enabled);
+              if (!res.ok) {
+                setMacroStatus(res.message);
+              }
+            }}
+            className={`flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition-colors ${
+              liveMonitorConfig.enabled
+                ? 'border border-amber-400/60 bg-amber-500/20 text-amber-100'
+                : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+            }`}
+          >
+            {liveMonitorConfig.enabled ? (
+              <>
+                <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                <span>Stop Monitoring</span>
+              </>
+            ) : (
+              <>
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Start Live Monitor</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-400/20 bg-black/25 px-3 py-2 text-xs">
+          <span className="text-slate-300">
+            Status:{' '}
+            <strong className={liveMonitorConfig.enabled ? 'text-cyan-300' : 'text-slate-400'}>
+              {liveMonitorConfig.enabled ? 'ACTIVE · Watching Live Screen' : 'Standby'}
+            </strong>
+          </span>
+          {liveMonitorLastApp && (
+            <span className="font-mono-tabular text-[11px] text-amber-200">
+              App: {liveMonitorLastApp}
+            </span>
+          )}
+        </div>
+
+        <div>
+          <label
+            htmlFor="live-monitor-directive"
+            className="block text-[11px] text-slate-400 mb-1"
+          >
+            Active Watch Rule / Directive
+          </label>
+          <input
+            id="live-monitor-directive"
+            type="text"
+            value={liveMonitorConfig.directive}
+            onChange={(e) => onUpdateLiveMonitorConfig({ directive: e.target.value })}
+            placeholder='e.g. "Skip ads automatically, dismiss popups, and play next video"'
+            className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+          />
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {[
+              'Skip ads automatically and dismiss annoying popups.',
+              'If YouTube search results are visible, tap the top video automatically.',
+              'Read any urgent notification or error dialog on screen aloud.',
+            ].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => onUpdateLiveMonitorConfig({ directive: preset })}
+                className="rounded-lg border border-cyan-400/25 bg-cyan-500/8 px-2.5 py-1 text-[11px] text-cyan-200 hover:border-cyan-400/60 text-left"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs pt-1">
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/25 px-3 py-2 cursor-pointer">
+            <span className="text-slate-200">Instant Ad-Skip</span>
+            <input
+              type="checkbox"
+              checked={liveMonitorConfig.autoSkipAds}
+              onChange={(e) => onUpdateLiveMonitorConfig({ autoSkipAds: e.target.checked })}
+              className="h-4 w-4 accent-cyan-400"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/25 px-3 py-2 cursor-pointer">
+            <span className="text-slate-200">Dismiss Popups</span>
+            <input
+              type="checkbox"
+              checked={liveMonitorConfig.autoDismissPopups}
+              onChange={(e) => onUpdateLiveMonitorConfig({ autoDismissPopups: e.target.checked })}
+              className="h-4 w-4 accent-cyan-400"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/25 px-3 py-2 cursor-pointer">
+            <span className="text-slate-200">Speak Actions</span>
+            <input
+              type="checkbox"
+              checked={liveMonitorConfig.speakAlerts}
+              onChange={(e) => onUpdateLiveMonitorConfig({ speakAlerts: e.target.checked })}
+              className="h-4 w-4 accent-cyan-400"
+            />
+          </label>
+        </div>
+
+        {liveMonitorLogs.length > 0 && (
+          <div className="space-y-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-3 text-xs">
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>Live Monitor Action Feed</span>
+              <button
+                type="button"
+                onClick={onClearLiveMonitorLogs}
+                className="text-slate-400 hover:text-red-300"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+              {liveMonitorLogs.map((item) => (
+                <div key={item.id} className="flex items-start justify-between gap-2 text-[11px]">
+                  <span className="text-slate-200">
+                    <span className="font-mono-tabular text-cyan-300">[{item.action}]</span>{' '}
+                    {item.reason}
+                  </span>
+                  <span className="font-mono-tabular text-slate-500 shrink-0">
+                    {item.timestamp}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -459,7 +626,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
             value={macroNameInput}
             onChange={(e) => setMacroNameInput(e.target.value)}
             placeholder="Macro name (optional before saving)..."
-            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="h-11 flex-1 rounded-xl border border-white/12 bg-[#141A22] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
           <button
             type="button"
@@ -485,7 +652,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
             {macros.map((m) => (
               <div
                 key={m.id}
-                className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060B16]/75 px-3 py-2.5 text-xs"
+                className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/25 px-3 py-2.5 text-xs"
               >
                 <div className="min-w-0">
                   <p className="font-medium text-slate-100 truncate">{m.name}</p>
@@ -531,14 +698,14 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
               placeholder="Routine Name (e.g. Evening Check)"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
             />
             <input
               type="text"
               placeholder="Short description"
               value={newDesc}
               onChange={(e) => setNewDesc(e.target.value)}
-              className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
             />
           </div>
 
@@ -550,7 +717,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
                   key={opt.kind}
                   type="button"
                   onClick={() => handleAddDraftStep(opt.kind)}
-                  className="min-h-[36px] rounded-lg border border-slate-700/80 bg-[#060B16]/80 px-2.5 text-xs text-slate-200 hover:border-sky-400/50"
+                  className="min-h-[36px] rounded-lg border border-white/12 bg-black/25 px-2.5 text-xs text-slate-200 hover:border-sky-400/50"
                 >
                   + {opt.label}
                 </button>
@@ -562,7 +729,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
             {draftSteps.map((st, idx) => (
               <div
                 key={st.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060B16]/75 p-2.5 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/25 p-2.5 text-xs"
               >
                 <span className="text-slate-200">
                   {idx + 1}. {st.label}
@@ -647,7 +814,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
             {stepOutcomes.map((out) => (
               <div
                 key={out.stepId}
-                className="flex items-start gap-2 rounded-lg bg-[#060B16]/80 px-3 py-2"
+                className="flex items-start gap-2 rounded-lg bg-black/25 px-3 py-2"
               >
                 {out.ok ? (
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-sky-400 mt-0.5" />
@@ -720,7 +887,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
               </ol>
             </div>
 
-            <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-3">
+            <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] pt-3">
               <span className="text-[11px] text-slate-400">
                 {routine.lastRunAt ? `Last run: ${routine.lastRunAt}` : routine.triggerLabel}
               </span>
@@ -764,7 +931,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
             {logs.map((entry) => (
               <div
                 key={entry.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#060B16]/75 px-3 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-black/25 px-3 py-2"
               >
                 <div className="flex items-center gap-2">
                   <span className="font-mono-tabular text-slate-500">
@@ -779,7 +946,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
         )}
       </div>
 
-      <div className="flex items-start gap-2.5 rounded-xl border border-slate-800/80 bg-[#060B16]/70 p-3.5 text-xs leading-relaxed text-slate-400">
+      <div className="flex items-start gap-2.5 rounded-xl border border-white/[0.08] bg-black/25 p-3.5 text-xs leading-relaxed text-slate-400">
         <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
         <span>
           Every routine requires your explicit approval before executing. Background OS triggers (boot start, ColorOS battery exemption, Wi-Fi/Bluetooth system toggles) will be wired in the Native Android APK stage.
@@ -805,7 +972,7 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
               </h3>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#060B16]/85 p-3.5 text-xs space-y-1.5 text-slate-300">
+            <div className="rounded-xl border border-white/[0.08] bg-black/25 p-3.5 text-xs space-y-1.5 text-slate-300">
               <p className="text-slate-200 font-medium">Steps to execute:</p>
               {pendingRoutine.steps.map((s, idx) => (
                 <p key={s.id} className="text-slate-400">

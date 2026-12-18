@@ -125,7 +125,11 @@ const APP_ALIASES: Record<string, string[]> = {
   fb: ['facebook', 'com.facebook.katana'],
   facebook: ['facebook', 'com.facebook.katana'],
   chrome: ['chrome', 'com.android.chrome'],
-  browser: ['chrome', 'browser'],
+  brave: ['brave', 'brave browser', 'com.brave.browser'],
+  edge: ['edge', 'com.microsoft.emmx'],
+  firefox: ['firefox', 'org.mozilla.firefox'],
+  opera: ['opera', 'com.opera.browser'],
+  browser: ['chrome', 'brave', 'browser'],
   playstore: ['google play store', 'play store', 'com.android.vending'],
   'play store': ['google play store', 'play store', 'com.android.vending'],
   calc: ['calculator'],
@@ -304,10 +308,35 @@ export type MatchedPhoneCommand =
   | { type: 'self-evolve' }
   | { type: 'brain-dump'; text?: string }
   | { type: 'agent-goal'; goal: string }
+  | { type: 'clear-recents' }
+  | { type: 'live-monitor'; enabled: boolean; directive?: string }
   | { type: 'storage-list'; folder: string }
   | { type: 'storage-save'; folder: string; fileName: string; content: string }
   | { type: 'system-settings'; screen: SystemSettingsScreen; label: string }
   | { type: 'native-restricted'; requestedName: string; reason: string };
+
+function isCompoundMultiStepCommand(lower: string): boolean {
+  const hasSequencer = /\b(?:then|and\s+then|after\s+that|next\s+(?:search|click|tap|play|open|type|scroll))\b/.test(
+    lower
+  );
+  if (hasSequencer && /\b(?:open|search|searc|play|click|tap|type|scroll|find|go\s+to)\b/.test(lower)) {
+    return true;
+  }
+  const verbMatches = lower.match(
+    /\b(?:open|launch|search|searc|play|click|tap|type|scroll|watch|find|close|clear)\b/g
+  );
+  if ((verbMatches?.length ?? 0) >= 3) {
+    return true;
+  }
+  if (
+    /\b(?:open|launch)\s+(?:brave|chrome|browser|edge|firefox|opera|youtube)\b/.test(lower) &&
+    /\b(?:and|then)\b/.test(lower) &&
+    /\b(?:play|click|tap|scroll|type)\b/.test(lower)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function matchStage4Command(
   rawText: string,
@@ -404,6 +433,42 @@ export function matchStage4Command(
   const agentMatch = /^(?:agent|auto|automate|autonomous)\s*:\s*(.+)$/i.exec(trimmed);
   if (agentMatch && agentMatch[1].trim()) {
     return { type: 'agent-goal', goal: agentMatch[1].trim() };
+  }
+
+  // Clear / close all background apps & recents
+  if (
+    /\b(?:clear|close|kill|dismiss|clean|remove)\s+(?:all\s+)?(?:background\s+(?:tasks?|apps?|processes?)|recent\s+apps?|recents|all\s+apps?)\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'clear-recents' };
+  }
+
+  // Live Screen Monitoring & Auto-Action commands
+  const liveMonOff = /\b(?:stop|disable|turn\s+off|pause)\s+(?:live\s+)?(?:screen\s+)?(?:monitor|monitoring|watch)\b/.test(
+    lower
+  );
+  if (liveMonOff) {
+    return { type: 'live-monitor', enabled: false };
+  }
+  const liveMonDirective =
+    /^(?:start\s+)?(?:live\s+)?(?:monitor|watch)(?:\s+(?:screen|live\s+screen|my\s+screen))?(?:\s+(?:and|for|to|:)\s+(.+))?$/i.exec(
+      trimmed
+    );
+  if (
+    liveMonDirective &&
+    (/\b(?:monitor|watch)\s+(?:screen|live)\b/.test(lower) || /\blive\s+monitor\b/.test(lower))
+  ) {
+    return {
+      type: 'live-monitor',
+      enabled: true,
+      directive: liveMonDirective[1]?.trim() || undefined,
+    };
+  }
+
+  // Route multi-step / 3-4 operation chains directly to Autonomous Multi-Step Screen Agent
+  if (isCompoundMultiStepCommand(lower)) {
+    return { type: 'agent-goal', goal: trimmed };
   }
 
   const listFilesMatch =

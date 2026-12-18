@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import type { AssistantState, NexusSettings } from '../core/types';
+import { getCurrentVoiceEnergy } from '../modules/voice/voiceService';
 
 interface NexusCoreOrbProps {
   state: AssistantState;
@@ -16,117 +17,108 @@ const STATE_META: Record<
     label: string;
     description: string;
     speed: number;
-    turbulence: number;
-    pulseAmp: number;
+    dispAmp: number;
     rgb: [number, number, number];
-    coreRgb: [number, number, number];
+    secondaryRgb: [number, number, number];
   }
 > = {
   idle: {
     label: 'Standby',
-    description: 'Visor calibration nominal · Voice and phone telemetry ready',
-    speed: 0.45,
-    turbulence: 0.35,
-    pulseAmp: 0.04,
-    rgb: [0, 212, 255],
-    coreRgb: [204, 246, 255],
+    description: 'Ambient neural core calm and ready for voice or touch commands',
+    speed: 0.42,
+    dispAmp: 0.11,
+    rgb: [226, 236, 245],
+    secondaryRgb: [34, 227, 212],
   },
   listening: {
     label: 'Listening',
-    description: 'Audio input open · Capturing Push-to-Talk speech command',
-    speed: 0.95,
-    turbulence: 0.62,
-    pulseAmp: 0.14,
-    rgb: [34, 211, 238],
-    coreRgb: [224, 251, 255],
+    description: 'Microphone stream open and capturing your spoken command',
+    speed: 0.88,
+    dispAmp: 0.15,
+    rgb: [34, 227, 212],
+    secondaryRgb: [226, 250, 248],
   },
   thinking: {
-    label: 'Processing',
-    description: 'Reasoning stream active via server-proxied Gemini engine',
-    speed: 1.85,
-    turbulence: 0.95,
-    pulseAmp: 0.08,
-    rgb: [245, 158, 11],
-    coreRgb: [254, 243, 199],
+    label: 'Thinking',
+    description: 'Neural waves processing reasoning & context stream',
+    speed: 1.55,
+    dispAmp: 0.18,
+    rgb: [245, 166, 35],
+    secondaryRgb: [34, 227, 212],
   },
   speaking: {
     label: 'Speaking',
-    description: 'Vocal response channel active via NEXUS voice synthesis',
-    speed: 1.15,
-    turbulence: 0.72,
-    pulseAmp: 0.22,
-    rgb: [0, 212, 255],
-    coreRgb: [240, 249, 255],
+    description: 'Core Brain reactive pulse synchronized with NEXUS voice output',
+    speed: 1.25,
+    dispAmp: 0.21,
+    rgb: [34, 227, 212],
+    secondaryRgb: [245, 166, 35],
   },
   error: {
     label: 'Alert',
-    description: 'Attention required · Inspect alert banner or Console',
-    speed: 0.3,
-    turbulence: 0.85,
-    pulseAmp: 0.12,
+    description: 'Attention needed · Check alert banner or Developer Console',
+    speed: 0.55,
+    dispAmp: 0.19,
     rgb: [248, 113, 113],
-    coreRgb: [254, 226, 226],
+    secondaryRgb: [254, 202, 202],
   },
 };
 
 const ALL_STATES: AssistantState[] = ['idle', 'listening', 'thinking', 'speaking', 'error'];
 
-interface HaloStreak {
-  radiusFactor: number;
-  angle: number;
-  arcSpan: number;
-  speedFactor: number;
-  alpha: number;
-  width: number;
-  isTop: boolean;
+interface SphereParticle {
+  nx: number;
+  ny: number;
+  nz: number;
+  radiusScale: number;
+  dotSize: number;
+  seed: number;
+  isCorona: boolean;
 }
 
-interface DiskParticle {
-  xNorm: number;
-  yOffset: number;
-  speed: number;
-  length: number;
-  alpha: number;
-  width: number;
-  phase: number;
-}
+function buildParticleSphere(density: NexusSettings['coreDensity']): SphereParticle[] {
+  const shellCount = density === 'minimal' ? 1350 : density === 'detailed' ? 2750 : 2050;
+  const coronaCount = Math.round(shellCount * 0.22);
+  const total = shellCount + coronaCount;
+  const particles: SphereParticle[] = [];
 
-function buildParticles(density: NexusSettings['coreDensity']): {
-  halo: HaloStreak[];
-  disk: DiskParticle[];
-} {
-  const haloCount = density === 'minimal' ? 38 : density === 'detailed' ? 96 : 64;
-  const diskCount = density === 'minimal' ? 55 : density === 'detailed' ? 140 : 92;
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
 
-  const halo: HaloStreak[] = [];
-  for (let i = 0; i < haloCount; i++) {
-    const t = i / haloCount;
-    const radiusFactor = 1.04 + Math.pow(Math.random(), 1.4) * 0.72;
-    halo.push({
-      radiusFactor,
-      angle: Math.random() * Math.PI * 2,
-      arcSpan: 0.35 + Math.random() * 1.15,
-      speedFactor: (0.45 + (1.8 - radiusFactor) * 0.9) * (Math.random() * 0.3 + 0.85),
-      alpha: (1 - (radiusFactor - 1.04) / 0.78) * (0.25 + Math.random() * 0.55),
-      width: 0.8 + (1 - t) * 1.8,
-      isTop: i % 2 === 0,
+  for (let i = 0; i < total; i++) {
+    const isCorona = i >= shellCount;
+    const idx = isCorona ? i - shellCount : i;
+    const count = isCorona ? coronaCount : shellCount;
+
+    const y = 1 - ((idx + 0.5) / count) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const theta = goldenAngle * idx + (isCorona ? 1.37 : 0);
+
+    // Slight organic jitter so lattice moire disappears while preserving dense ridges
+    const jitter = isCorona ? 0.11 : 0.032;
+    const jx = (Math.sin(i * 12.9898) * 43758.5453) % 1;
+    const jy = (Math.sin(i * 78.233) * 19341.123) % 1;
+
+    let nx = Math.cos(theta) * r + (jx - 0.5) * jitter;
+    let ny = y + (jy - 0.5) * jitter;
+    let nz = Math.sin(theta) * r;
+    const invLen = 1 / Math.hypot(nx, ny, nz);
+    nx *= invLen;
+    ny *= invLen;
+    nz *= invLen;
+
+    const frac = Math.abs(Math.sin(i * 91.73)) % 1;
+    particles.push({
+      nx,
+      ny,
+      nz,
+      radiusScale: isCorona ? 1.03 + frac * 0.16 : 0.96 + frac * 0.06,
+      dotSize: isCorona ? 0.65 + frac * 0.8 : 0.72 + frac * 0.95,
+      seed: frac * Math.PI * 2,
+      isCorona,
     });
   }
 
-  const disk: DiskParticle[] = [];
-  for (let i = 0; i < diskCount; i++) {
-    disk.push({
-      xNorm: Math.random() * 2 - 1,
-      yOffset: (Math.random() - 0.5) * 2,
-      speed: 0.14 + Math.random() * 0.28,
-      length: 0.08 + Math.random() * 0.22,
-      alpha: 0.18 + Math.random() * 0.68,
-      width: 0.9 + Math.random() * 2.4,
-      phase: Math.random() * Math.PI * 2,
-    });
-  }
-
-  return { halo, disk };
+  return particles;
 }
 
 export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
@@ -150,7 +142,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const { halo, disk } = buildParticles(density);
+    const particles = buildParticleSphere(density);
     const rootEl = document.documentElement;
 
     let rafId = 0;
@@ -158,9 +150,10 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
     let simTime = 0;
 
     let curSpeed = STATE_META[stateRef.current].speed;
+    let curDisp = STATE_META[stateRef.current].dispAmp;
     let curRgb = [...STATE_META[stateRef.current].rgb];
-    let curCoreRgb = [...STATE_META[stateRef.current].coreRgb];
-    let curPulseAmp = STATE_META[stateRef.current].pulseAmp;
+    let curSecRgb = [...STATE_META[stateRef.current].secondaryRgb];
+    let curVoice = 0;
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -182,18 +175,36 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         rootEl.classList.contains('reduced-motion') ||
         window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-      const target = STATE_META[stateRef.current];
-      const lerp = reduced ? 1 : Math.min(1, dt * 5);
+      const activeState = stateRef.current;
+      const target = STATE_META[activeState];
+      const lerp = reduced ? 1 : Math.min(1, dt * 6);
 
       curSpeed += (target.speed - curSpeed) * lerp;
-      curPulseAmp += (target.pulseAmp - curPulseAmp) * lerp;
+      curDisp += (target.dispAmp - curDisp) * lerp;
       for (let c = 0; c < 3; c++) {
         curRgb[c] += (target.rgb[c] - curRgb[c]) * lerp;
-        curCoreRgb[c] += (target.coreRgb[c] - curCoreRgb[c]) * lerp;
+        curSecRgb[c] += (target.secondaryRgb[c] - curSecRgb[c]) * lerp;
       }
 
+      // Live voice energy from WebAudio / SpeechSynthesis / Native TTS + preview cadence when 'speaking' selected
+      const liveVoice = getCurrentVoiceEnergy();
+      const previewVoice =
+        activeState === 'speaking' && !reduced
+          ? Math.max(
+              0.24,
+              0.46 +
+                0.28 * Math.sin(now * 0.0105) +
+                0.18 * Math.sin(now * 0.0195 + 1.1) +
+                0.08 * Math.cos(now * 0.031)
+            )
+          : activeState === 'listening' && !reduced
+            ? 0.22 + 0.1 * Math.sin(now * 0.0055)
+            : 0;
+      const targetVoice = Math.max(liveVoice, previewVoice);
+      curVoice += (targetVoice - curVoice) * (reduced ? 1 : Math.min(1, dt * 14));
+
       if (!reduced) {
-        simTime += dt * curSpeed;
+        simTime += dt * (curSpeed + curVoice * 1.15);
       }
 
       const w = canvas.width;
@@ -206,147 +217,138 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       const cx = w * 0.5;
       const cy = h * 0.5;
       const minDim = Math.min(w, h);
-      const pulse = reduced
-        ? 1
-        : 1 + Math.sin(now * 0.0065) * curPulseAmp * 0.35;
-      const R = minDim * 0.21 * pulse;
-      const tilt = -0.24;
+      const R = minDim * 0.345 * (1 + curVoice * 0.068);
+      const fov = minDim * 1.38;
 
-      const rCol = Math.round(curRgb[0]);
-      const gCol = Math.round(curRgb[1]);
-      const bCol = Math.round(curRgb[2]);
-
-      const rCore = Math.round(curCoreRgb[0]);
-      const gCore = Math.round(curCoreRgb[1]);
-      const bCore = Math.round(curCoreRgb[2]);
+      const rMain = Math.round(curRgb[0]);
+      const gMain = Math.round(curRgb[1]);
+      const bMain = Math.round(curRgb[2]);
+      const rSec = Math.round(curSecRgb[0]);
+      const gSec = Math.round(curSecRgb[1]);
+      const bSec = Math.round(curSecRgb[2]);
 
       ctx.clearRect(0, 0, w, h);
-      const bgGrad = ctx.createRadialGradient(cx, cy, R * 0.6, cx, cy, minDim * 0.72);
-      bgGrad.addColorStop(0, `rgba(${rCol}, ${gCol}, ${bCol}, 0.22)`);
-      bgGrad.addColorStop(
-        0.5,
-        `rgba(${Math.round(rCol * 0.35)}, ${Math.round(gCol * 0.45)}, ${Math.round(bCol * 0.7)}, 0.09)`
-      );
-      bgGrad.addColorStop(1, 'rgba(2, 4, 10, 0)');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, w, h);
+
+      // Deep dark circular core backdrop matching photo 2 contrast inside glass container
+      const voidGrad = ctx.createRadialGradient(cx, cy, R * 0.15, cx, cy, minDim * 0.49);
+      voidGrad.addColorStop(0, 'rgba(6, 9, 14, 0.96)');
+      voidGrad.addColorStop(0.76, 'rgba(5, 7, 12, 0.92)');
+      voidGrad.addColorStop(1, 'rgba(5, 7, 12, 0)');
+      ctx.fillStyle = voidGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, minDim * 0.49, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle voice-reactive outer glow behind the particle shell
+      const glowAlpha = activeState === 'idle' ? 0.09 + curVoice * 0.25 : 0.16 + curVoice * 0.32;
+      const auraGrad = ctx.createRadialGradient(cx, cy, R * 0.72, cx, cy, R * (1.38 + curVoice * 0.22));
+      auraGrad.addColorStop(0, `rgba(${rSec}, ${gSec}, ${bSec}, ${(glowAlpha * 0.45).toFixed(3)})`);
+      auraGrad.addColorStop(0.55, `rgba(${rMain}, ${gMain}, ${bMain}, ${(glowAlpha * 0.28).toFixed(3)})`);
+      auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * 1.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3D rotation angles
+      const rotY = simTime * 0.26;
+      const rotX = 0.24 * Math.sin(simTime * 0.18) + 0.18;
+      const cosY = Math.cos(rotY);
+      const sinY = Math.sin(rotY);
+      const cosX = Math.cos(rotX);
+      const sinX = Math.sin(rotX);
+
+      const waveAmp = curDisp + curVoice * 0.22;
+      const phaseA = simTime * 1.15;
+      const phaseB = simTime * 0.88;
+      const phaseC = simTime * 1.65;
+      const scaleNorm = minDim / 320;
+
+      // Blend factor toward vibrant accent colors when speaking/listening/thinking
+      const accentWeight =
+        activeState === 'idle'
+          ? Math.min(0.8, curVoice * 0.9)
+          : activeState === 'speaking'
+            ? 0.45 + curVoice * 0.45
+            : 0.58;
 
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      const haloAura = ctx.createRadialGradient(cx, cy, R * 0.96, cx, cy, R * 1.9);
-      haloAura.addColorStop(0, `rgba(${rCore}, ${gCore}, ${bCore}, 0.42)`);
-      haloAura.addColorStop(0.28, `rgba(${rCol}, ${gCol}, ${bCol}, 0.28)`);
-      haloAura.addColorStop(
-        0.68,
-        `rgba(${Math.round(rCol * 0.45)}, ${Math.round(gCol * 0.65)}, ${bCol}, 0.08)`
-      );
-      haloAura.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = haloAura;
-      ctx.beginPath();
-      ctx.arc(cx, cy, R * 1.9, 0, Math.PI * 2);
-      ctx.fill();
 
-      ctx.translate(cx, cy);
-      ctx.rotate(tilt);
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
 
-      for (let i = 0; i < halo.length; i++) {
-        const s = halo[i];
-        const rad = R * s.radiusFactor;
-        const a0 = s.angle + simTime * s.speedFactor;
-        const a1 = a0 + s.arcSpan;
+        // Multi-octave 3D harmonic wave displacement forming organic folds/ridges
+        const w1 = Math.sin(p.nx * 4.5 + phaseA) * Math.cos(p.ny * 4.2 - phaseB);
+        const w2 =
+          Math.sin((p.nx + p.nz) * 6.8 - phaseC) *
+          Math.cos((p.ny - p.nx) * 6.1 + phaseA * 0.7);
+        const w3 = Math.sin(p.nz * 10.5 + phaseB * 1.5) * Math.cos(p.nx * 9.2 - phaseC);
+        const organicWave = w1 * 0.55 + w2 * 0.31 + w3 * 0.14;
 
-        ctx.strokeStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${s.alpha.toFixed(3)})`;
-        ctx.lineWidth = s.width * (minDim / 340);
-        ctx.lineCap = 'round';
+        // Voice-synchronized outward harmonic ripples
+        const speechSpike =
+          curVoice > 0.01
+            ? Math.sin(p.ny * 8.5 + p.nx * 6.2 - now * 0.019 + p.seed * 0.3) *
+              curVoice *
+              0.12
+            : 0;
+
+        const rLocal =
+          R *
+          (p.radiusScale +
+            organicWave * waveAmp +
+            speechSpike +
+            (p.isCorona ? curVoice * 0.08 : 0));
+
+        // Rotate around Y then X
+        const x1 = p.nx * cosY - p.nz * sinY;
+        const z1 = p.nx * sinY + p.nz * cosY;
+        const y2 = p.ny * cosX - z1 * sinX;
+        const z2 = p.ny * sinX + z1 * cosX;
+
+        const px = x1 * rLocal;
+        const py = y2 * rLocal;
+        const pz = z2 * rLocal;
+
+        const persp = fov / (fov - pz);
+        const sx = cx + px * persp;
+        const sy = cy + py * persp;
+
+        // Grazing edge & ridge highlights create photo 2's luminous silver shell
+        const frontFactor = (z2 + 1) * 0.5; // 0 = far back, 1 = front center
+        const rimFactor = Math.pow(1 - Math.abs(z2), 1.65); // high along silhouette rim
+        const ridgeCrest = Math.max(0, organicWave + 0.25);
+
+        let alpha =
+          (0.11 + frontFactor * 0.36 + rimFactor * 0.62 + ridgeCrest * 0.24) *
+          (p.isCorona ? 0.62 + curVoice * 0.35 : 0.94);
+        if (curVoice > 0.04) {
+          alpha *= 0.88 + curVoice * 0.36;
+        }
+        alpha = Math.min(0.98, Math.max(0.06, alpha));
+
+        const dotRadius =
+          p.dotSize *
+          scaleNorm *
+          persp *
+          (0.75 + rimFactor * 0.38 + curVoice * 0.28);
+
+        // Silver-white core with crisp accent shimmer on wave crests & speech swells
+        const shimmer = Math.min(1, accentWeight * (0.35 + rimFactor * 0.65 + ridgeCrest * 0.45));
+        const useSec = p.isCorona || organicWave > 0.32;
+        const tR = useSec ? rSec : rMain;
+        const tG = useSec ? gSec : gMain;
+        const tB = useSec ? bSec : bMain;
+
+        const cr = Math.round(244 + (tR - 244) * shimmer);
+        const cg = Math.round(248 + (tG - 248) * shimmer);
+        const cb = Math.round(252 + (tB - 252) * shimmer);
+
+        ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
         ctx.beginPath();
-        ctx.arc(0, 0, rad, a0, a1);
-        ctx.stroke();
-      }
-
-      const diskSpan = w * 0.47;
-      const shoulderGrad = ctx.createLinearGradient(-diskSpan, 0, diskSpan, 0);
-      shoulderGrad.addColorStop(0, 'rgba(0,0,0,0)');
-      shoulderGrad.addColorStop(0.18, `rgba(${rCol}, ${gCol}, ${bCol}, 0.22)`);
-      shoulderGrad.addColorStop(0.5, `rgba(${rCore}, ${gCore}, ${bCore}, 0.45)`);
-      shoulderGrad.addColorStop(0.82, `rgba(${rCol}, ${gCol}, ${bCol}, 0.22)`);
-      shoulderGrad.addColorStop(1, 'rgba(0,0,0,0)');
-
-      ctx.fillStyle = shoulderGrad;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, diskSpan, R * 0.26, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.beginPath();
-      ctx.arc(0, 0, R, 0, Math.PI * 2);
-      ctx.fillStyle = '#020409';
-      ctx.fill();
-
-      ctx.strokeStyle = `rgba(${rCore}, ${gCore}, ${bCore}, 0.85)`;
-      ctx.lineWidth = Math.max(1.2, minDim * 0.0042);
-      ctx.shadowColor = `rgba(${rCol}, ${gCol}, ${bCol}, 0.9)`;
-      ctx.shadowBlur = minDim * 0.032;
-      ctx.beginPath();
-      ctx.arc(0, 0, R * 1.005, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(tilt);
-      ctx.globalCompositeOperation = 'lighter';
-
-      const bandGrad = ctx.createLinearGradient(-diskSpan, 0, diskSpan, 0);
-      bandGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-      bandGrad.addColorStop(0.12, `rgba(${rCol}, ${gCol}, ${bCol}, 0.24)`);
-      bandGrad.addColorStop(0.32, `rgba(${rCol}, ${gCol}, ${bCol}, 0.72)`);
-      bandGrad.addColorStop(0.5, `rgba(${rCore}, ${gCore}, ${bCore}, 0.95)`);
-      bandGrad.addColorStop(0.68, `rgba(${rCol}, ${gCol}, ${bCol}, 0.72)`);
-      bandGrad.addColorStop(0.88, `rgba(${rCol}, ${gCol}, ${bCol}, 0.24)`);
-      bandGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-
-      ctx.fillStyle = bandGrad;
-      ctx.beginPath();
-      ctx.ellipse(0, R * 0.04, diskSpan, R * 0.115, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      const filamentGrad = ctx.createLinearGradient(-diskSpan * 0.88, 0, diskSpan * 0.88, 0);
-      filamentGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-      filamentGrad.addColorStop(0.25, `rgba(${rCore}, ${gCore}, ${bCore}, 0.55)`);
-      filamentGrad.addColorStop(0.5, 'rgba(245, 252, 255, 0.96)');
-      filamentGrad.addColorStop(0.75, `rgba(${rCore}, ${gCore}, ${bCore}, 0.55)`);
-      filamentGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-
-      ctx.fillStyle = filamentGrad;
-      ctx.beginPath();
-      ctx.ellipse(0, R * 0.035, diskSpan * 0.9, R * 0.032, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      for (let i = 0; i < disk.length; i++) {
-        const p = disk[i];
-        const rawPos = ((p.xNorm + 1 + simTime * p.speed) % 2) - 1;
-        const edgeFade = Math.max(0, 1 - Math.abs(rawPos) * 1.04);
-        if (edgeFade <= 0.01) continue;
-
-        const px = rawPos * diskSpan;
-        const bend =
-          Math.abs(rawPos) > 0.36 ? Math.pow(Math.abs(rawPos) - 0.36, 2) * R * 0.14 : 0;
-        const py = R * 0.035 + p.yOffset * R * 0.068 - bend;
-        const streakLen = p.length * diskSpan * (0.65 + 0.5 * edgeFade);
-
-        ctx.strokeStyle = `rgba(${rCore}, ${gCore}, ${bCore}, ${(
-          p.alpha *
-          edgeFade *
-          0.78
-        ).toFixed(3)})`;
-        ctx.lineWidth = p.width * (minDim / 380);
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(px - streakLen * 0.5, py);
-        ctx.lineTo(px + streakLen * 0.5, py);
-        ctx.stroke();
+        ctx.arc(sx, sy, Math.max(0.55, dotRadius), 0, Math.PI * 2);
+        ctx.fill();
       }
 
       ctx.restore();
@@ -367,154 +369,60 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   return (
     <section
       aria-label="NEXUS Core Visualizer"
-      className="nexus-panel relative flex h-full flex-col justify-between overflow-hidden rounded-xl px-4 py-5 sm:px-5 sm:py-6"
+      className="nexus-panel relative flex h-full flex-col justify-between overflow-hidden rounded-3xl px-5 py-5 sm:px-6 sm:py-6"
     >
-      {/* Top visor telemetry bar */}
-      <div className="flex items-center justify-between gap-3 text-[11px] font-mono-tabular text-slate-300">
-        <span>
-          <span className="text-slate-500">Power </span>
-          <span className="text-cyan-300">
+      {/* Clean unboxed top metadata */}
+      <div className="flex items-center justify-between gap-3 text-xs font-mono-tabular text-slate-400">
+        <span className="whitespace-nowrap">
+          Power{' '}
+          <span className="text-slate-100 font-medium">
             {batteryLevel !== null ? `${batteryLevel}%` : 'AC'}
             {batteryCharging ? ' +' : ''}
           </span>
         </span>
-        <span className="text-slate-500">·</span>
-        <span className={isOnline ? 'text-cyan-300' : 'text-amber-300'}>
-          {isOnline ? 'Link Ready' : 'Offline'}
-        </span>
-        <span className="text-slate-500">·</span>
-        <span className={isError ? 'text-red-300' : 'text-amber-300'}>
-          {meta.label}
+        <span className="flex items-center gap-2 whitespace-nowrap">
+          <span className={isOnline ? 'text-teal-300' : 'text-amber-300'}>
+            {isOnline ? 'Link Ready' : 'Offline'}
+          </span>
+          <span aria-hidden="true" className="text-slate-600">
+            ·
+          </span>
+          <span className={isError ? 'text-red-300' : 'text-amber-300 font-medium'}>
+            {meta.label}
+          </span>
         </span>
       </div>
 
-      {/* Main Holographic Reticle & Visor Stage */}
+      {/* Organic 3D Particle Brain Stage */}
       <div className="relative my-3 flex w-full items-center justify-center">
-        {/* Outer Curved Cockpit Visor Frame & Concentric Calibration Rings */}
-        <svg
-          viewBox="0 0 400 240"
-          className="pointer-events-none absolute inset-0 h-full w-full"
-          aria-hidden="true"
-        >
-          {/* Left & Right Curved Visor Rails */}
-          <path
-            d="M 56 16 C 14 54 14 186 56 224"
-            fill="none"
-            stroke="var(--nexus-accent)"
-            strokeOpacity="0.48"
-            strokeWidth="1.4"
-          />
-          <path
-            d="M 62 32 C 30 68 30 172 62 208"
-            fill="none"
-            stroke="var(--nexus-hud-amber)"
-            strokeOpacity="0.55"
-            strokeWidth="1"
-            strokeDasharray="6 6"
-          />
-          <path
-            d="M 344 16 C 386 54 386 186 344 224"
-            fill="none"
-            stroke="var(--nexus-accent)"
-            strokeOpacity="0.48"
-            strokeWidth="1.4"
-          />
-          <path
-            d="M 338 32 C 370 68 370 172 338 208"
-            fill="none"
-            stroke="var(--nexus-hud-amber)"
-            strokeOpacity="0.55"
-            strokeWidth="1"
-            strokeDasharray="6 6"
-          />
-
-          {/* Horizontal Calibration Crosshairs */}
-          <line
-            x1="44"
-            y1="120"
-            x2="114"
-            y2="120"
-            stroke="var(--nexus-accent)"
-            strokeOpacity="0.28"
-            strokeWidth="1"
-          />
-          <line
-            x1="286"
-            y1="120"
-            x2="356"
-            y2="120"
-            stroke="var(--nexus-accent)"
-            strokeOpacity="0.28"
-            strokeWidth="1"
-          />
-
-          {/* Concentric Rotating Outer HUD Reticle */}
-          <g transform="translate(200 120)">
-            <g className="animate-nexus-ring-slow">
-              <circle
-                r="98"
-                fill="none"
-                stroke="var(--nexus-accent)"
-                strokeOpacity="0.34"
-                strokeWidth="1.2"
-                strokeDasharray="18 8 4 8"
-              />
-              <circle
-                r="90"
-                fill="none"
-                stroke="var(--nexus-hud-amber)"
-                strokeOpacity="0.3"
-                strokeWidth="1"
-                strokeDasharray="3 12"
-              />
-            </g>
-            <g className="animate-nexus-ring-reverse">
-              <circle
-                r="76"
-                fill="none"
-                stroke="var(--nexus-accent)"
-                strokeOpacity="0.5"
-                strokeWidth="1.5"
-                strokeDasharray="34 14 10 14"
-              />
-            </g>
-            {/* Cardinal Amber Reticle Locks */}
-            <rect x="-2" y="-102" width="4" height="7" fill="var(--nexus-hud-amber)" opacity="0.85" />
-            <rect x="-2" y="95" width="4" height="7" fill="var(--nexus-hud-amber)" opacity="0.85" />
-            <rect x="-102" y="-2" width="7" height="4" fill="var(--nexus-hud-amber)" opacity="0.85" />
-            <rect x="95" y="-2" width="7" height="4" fill="var(--nexus-hud-amber)" opacity="0.85" />
-          </g>
-        </svg>
-
-        <div className="relative w-full max-w-[360px] aspect-[16/10] flex items-center justify-center">
+        <div className="relative w-full max-w-[300px] aspect-square flex items-center justify-center rounded-full border border-white/[0.06] bg-[#070A0F]/70 shadow-[inset_0_0_40px_rgba(0,0,0,0.85)]">
           <canvas
             ref={canvasRef}
-            className="h-full w-full"
+            className="h-full w-full rounded-full"
             role="img"
-            aria-label={`NEXUS Core in ${meta.label} state`}
+            aria-label={`NEXUS Particle Brain in ${meta.label} state`}
           />
         </div>
       </div>
 
-      {/* Signature Cockpit Horizon Beam */}
-      <div className="hud-horizon-bar w-full rounded-sm" aria-hidden="true" />
+      <div className="hud-horizon-bar w-full" aria-hidden="true" />
 
       <div className="mt-3 text-center">
         <p
-          className={`font-display text-lg font-semibold tracking-wide ${
+          className={`font-display text-lg font-semibold tracking-tight ${
             isError ? 'text-red-300' : 'text-slate-50'
           }`}
         >
-          Core Mode: {meta.label}
+          NEXUS Brain · {meta.label}
         </p>
-        <p className="mt-0.5 text-xs leading-relaxed text-slate-300/85">
+        <p className="mt-1 text-xs leading-relaxed text-slate-400">
           {meta.description}
         </p>
       </div>
 
-      {/* Segmented Mode Selector */}
+      {/* Smooth Glass Segmented Mode Selector */}
       <div
-        className="mt-4 grid grid-cols-5 gap-1 rounded-lg border border-cyan-400/25 bg-[#030712]/90 p-1"
+        className="mt-4 grid grid-cols-5 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1"
         role="group"
         aria-label="Preview Core Visual States"
       >
@@ -525,13 +433,13 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
               key={item}
               type="button"
               onClick={() => onCycleState(item)}
-              className={`min-h-[38px] rounded-md px-1.5 text-[11px] font-medium capitalize transition-colors whitespace-nowrap truncate ${
+              className={`min-h-[38px] rounded-xl px-1.5 text-[11px] font-medium capitalize transition-all whitespace-nowrap truncate ${
                 active
                   ? item === 'error'
-                    ? 'bg-red-500/25 text-red-200 border border-red-400/50'
+                    ? 'bg-red-500/25 text-red-100 border border-red-400/40 shadow-sm'
                     : item === 'thinking'
-                      ? 'bg-amber-500/25 text-amber-100 border border-amber-400/60'
-                      : 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/60'
+                      ? 'bg-amber-400/20 text-amber-100 border border-amber-400/45 shadow-sm'
+                      : 'bg-teal-400/20 text-teal-100 border border-teal-300/45 shadow-sm'
                   : 'text-slate-400 hover:text-slate-100 border border-transparent'
               }`}
             >

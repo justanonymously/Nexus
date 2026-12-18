@@ -22,6 +22,7 @@ class NexusAccessibilityService : AccessibilityService() {
         private set
 
     private val macroEvents = mutableListOf<Map<String, Any>>()
+    private var monitorDebounceRunnable: Runnable? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -29,68 +30,114 @@ class NexusAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!isRecordingMacro || event == null) return
+        if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
-        if (pkg.isEmpty() || pkg == packageName) return
+        if (pkg.isEmpty()) return
 
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val node = event.source
-                val rect = Rect()
-                node?.getBoundsInScreen(rect)
-                val text = event.text?.joinToString(" ")?.trim().orEmpty()
-                val desc = event.contentDescription?.toString()?.trim().orEmpty()
-                val label = text.ifEmpty { desc }
-                val viewId = node?.viewIdResourceName.orEmpty()
+        // Macro recording mode (ignores NEXUS itself)
+        if (isRecordingMacro && pkg != packageName) {
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                    val node = event.source
+                    val rect = Rect()
+                    node?.getBoundsInScreen(rect)
+                    val text = event.text?.joinToString(" ")?.trim().orEmpty()
+                    val desc = event.contentDescription?.toString()?.trim().orEmpty()
+                    val label = text.ifEmpty { desc }
+                    val viewId = node?.viewIdResourceName.orEmpty()
 
-                val item = mapOf<String, Any>(
-                    "type" to "click",
-                    "label" to label,
-                    "x" to rect.centerX(),
-                    "y" to rect.centerY(),
-                    "packageName" to pkg,
-                    "viewId" to viewId,
-                    "timestamp" to System.currentTimeMillis()
-                )
-                synchronized(macroEvents) {
-                    macroEvents.add(item)
-                }
-            }
-            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                val text = event.text?.joinToString("") ?: ""
-                if (text.isNotEmpty()) {
                     val item = mapOf<String, Any>(
-                        "type" to "type",
-                        "text" to text,
+                        "type" to "click",
+                        "label" to label,
+                        "x" to rect.centerX(),
+                        "y" to rect.centerY(),
                         "packageName" to pkg,
+                        "viewId" to viewId,
                         "timestamp" to System.currentTimeMillis()
                     )
                     synchronized(macroEvents) {
-                        if (macroEvents.isNotEmpty() && macroEvents.last()["type"] == "type") {
-                            macroEvents[macroEvents.size - 1] = item
-                        } else {
+                        macroEvents.add(item)
+                    }
+                }
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                    val text = event.text?.joinToString("") ?: ""
+                    if (text.isNotEmpty()) {
+                        val item = mapOf<String, Any>(
+                            "type" to "type",
+                            "text" to text,
+                            "packageName" to pkg,
+                            "timestamp" to System.currentTimeMillis()
+                        )
+                        synchronized(macroEvents) {
+                            if (macroEvents.isNotEmpty() && macroEvents.last()["type"] == "type") {
+                                macroEvents[macroEvents.size - 1] = item
+                            } else {
+                                macroEvents.add(item)
+                            }
+                        }
+                    }
+                }
+                AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                    val now = System.currentTimeMillis()
+                    val item = mapOf<String, Any>(
+                        "type" to "scroll",
+                        "direction" to "down",
+                        "packageName" to pkg,
+                        "timestamp" to now
+                    )
+                    synchronized(macroEvents) {
+                        val last = macroEvents.lastOrNull()
+                        val lastTime = (last?.get("timestamp") as? Long) ?: 0L
+                        if (last?.get("type") != "scroll" || (now - lastTime > 600L)) {
                             macroEvents.add(item)
                         }
                     }
                 }
             }
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                val now = System.currentTimeMillis()
-                val item = mapOf<String, Any>(
-                    "type" to "scroll",
-                    "direction" to "down",
-                    "packageName" to pkg,
-                    "timestamp" to now
-                )
-                synchronized(macroEvents) {
-                    val last = macroEvents.lastOrNull()
-                    val lastTime = (last?.get("timestamp") as? Long) ?: 0L
-                    if (last?.get("type") != "scroll" || (now - lastTime > 600L)) {
-                        macroEvents.add(item)
-                    }
-                }
+        }
+
+        // Live Screen Monitor event pipeline (watches foreground apps when enabled)
+        if (liveMonitorEnabled && pkg != packageName) {
+            val isScreenChange = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+            if (isScreenChange) {
+                scheduleLiveMonitorEmit()
             }
         }
+    }
+
+    private fun scheduleLiveMonitorEmit() {
+        val listener = screenMonitorListener ?: return
+        if (!liveMonitorEnabled) return
+
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastMonitorEmitMs
+        val delay = if (elapsed >= 1350L) 320L else (1350L - elapsed).coerceAtLeast(320L)
+
+        monitorDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            if (!liveMonitorEnabled) return@Runnable
+            try {
+                val json = dumpScreenJsonInternal()
+                val obj = JSONObject(json)
+                val pkg = obj.optString("packageName", "")
+                val hash = obj.optString("screenHash", "")
+                if (pkg.isBlank() || pkg == packageName) return@Runnable
+                val currentTs = System.currentTimeMillis()
+                if (hash == lastMonitorHash && (currentTs - lastMonitorEmitMs) < 5500L) {
+                    return@Runnable
+                }
+                lastMonitorEmitMs = currentTs
+                lastMonitorHash = hash
+                obj.put("timestamp", currentTs)
+                listener.invoke(obj.toString())
+            } catch (_: Exception) {
+                // Ignore transient screen dump failures
+            }
+        }
+        monitorDebounceRunnable = task
+        mainHandler.postDelayed(task, delay)
     }
 
     override fun onInterrupt() {
@@ -105,6 +152,7 @@ class NexusAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        monitorDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (instance === this) {
             instance = null
         }
@@ -172,7 +220,7 @@ class NexusAccessibilityService : AccessibilityService() {
         val list = mutableListOf<AccessibilityNodeInfo>()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
-        while (queue.isNotEmpty() && list.size < 450) {
+        while (queue.isNotEmpty() && list.size < 520) {
             val node = queue.removeFirst()
             list.add(node)
             for (i in 0 until node.childCount) {
@@ -187,11 +235,13 @@ class NexusAccessibilityService : AccessibilityService() {
         val root = getBestActiveRoot(preferForeign = true)
         val dm = resources.displayMetrics
         val outObj = JSONObject()
+        val pkgName = root?.packageName?.toString().orEmpty()
         outObj.put("screenWidth", dm.widthPixels)
         outObj.put("screenHeight", dm.heightPixels)
-        outObj.put("packageName", root?.packageName?.toString().orEmpty())
+        outObj.put("packageName", pkgName)
 
         val nodesArr = JSONArray()
+        val hashParts = mutableListOf(pkgName)
         if (root != null) {
             val allNodes = collectAllNodes(preferForeign = true)
             var idx = 0
@@ -226,11 +276,16 @@ class NexusAccessibilityService : AccessibilityService() {
                         put("centerX", rect.centerX())
                         put("centerY", rect.centerY())
                     })
+                    if (hashParts.size < 16) {
+                        val label = text.ifEmpty { desc }
+                        if (label.isNotEmpty()) hashParts.add(label.take(32))
+                    }
                     idx++
-                    if (idx >= 95) break
+                    if (idx >= 115) break
                 }
             }
         }
+        outObj.put("screenHash", hashParts.joinToString("|"))
         outObj.put("nodes", nodesArr)
         return outObj.toString()
     }
@@ -274,26 +329,16 @@ class NexusAccessibilityService : AccessibilityService() {
         return if (bestPartial != null) clickSelfOrParent(bestPartial) else false
     }
 
-    private fun findAndTypeText(text: String, submit: Boolean): Boolean {
-        val nodes = collectAllNodes()
-        var target: AccessibilityNodeInfo? = nodes.firstOrNull { it.isEditable && it.isFocused }
+    private fun findEditableTarget(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        return nodes.firstOrNull { it.isEditable && it.isFocused }
+            ?: nodes.firstOrNull {
+                val id = it.viewIdResourceName?.lowercase().orEmpty()
+                it.isEditable && (id.contains("url") || id.contains("search") || id.contains("omnibox") || id.contains("input"))
+            }
             ?: nodes.firstOrNull { it.isEditable }
+    }
 
-        if (target == null) {
-            val searchTrigger = nodes.firstOrNull { node ->
-                val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
-                val txt = node.text?.toString()?.lowercase().orEmpty()
-                val id = node.viewIdResourceName?.lowercase().orEmpty()
-                (desc.contains("search") || txt.contains("search") || id.contains("search")) &&
-                    (node.isClickable || node.parent?.isClickable == true)
-            }
-            if (searchTrigger != null) {
-                clickSelfOrParent(searchTrigger)
-                return false
-            }
-            return false
-        }
-
+    private fun applyTextAndSubmit(target: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         val args = Bundle().apply {
@@ -307,24 +352,121 @@ class NexusAccessibilityService : AccessibilityService() {
             }
             mainHandler.postDelayed({
                 val refreshed = collectAllNodes()
+                val latestEditable = findEditableTarget(refreshed)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    latestEditable?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
                 val submitBtn = refreshed.firstOrNull { node ->
-                    val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
-                    val txt = node.text?.toString()?.lowercase().orEmpty()
-                    !node.isEditable &&
-                        (desc == "search" || desc == "go" || txt == "search" || txt == "go")
+                    val desc = node.contentDescription?.toString()?.lowercase()?.trim().orEmpty()
+                    val txt = node.text?.toString()?.lowercase()?.trim().orEmpty()
+                    val id = node.viewIdResourceName?.lowercase().orEmpty()
+                    !node.isEditable && (
+                        desc == "search" || desc == "go" || desc == "submit" ||
+                            txt == "search" || txt == "go" || txt == "open" ||
+                            id.contains("search_button") || id.contains("go_button")
+                        )
                 }
                 if (submitBtn != null) {
                     clickSelfOrParent(submitBtn)
+                } else if (text.contains(".") && !text.contains(" ")) {
+                    // Browser omnibox autocomplete suggestion fallback for domain navigation
+                    val omniboxRow = refreshed.firstOrNull { node ->
+                        val txt = node.text?.toString()?.lowercase().orEmpty()
+                        val id = node.viewIdResourceName?.lowercase().orEmpty()
+                        !node.isEditable &&
+                            (node.isClickable || node.parent?.isClickable == true) &&
+                            (id.contains("line_1") || id.contains("suggestion") || txt.startsWith(text.lowercase()))
+                    }
+                    if (omniboxRow != null) {
+                        clickSelfOrParent(omniboxRow)
+                    }
                 }
-            }, 350L)
+            }, 420L)
         }
         return setOk
+    }
+
+    private fun findAndTypeText(text: String, submit: Boolean): Boolean {
+        val nodes = collectAllNodes()
+        val target = findEditableTarget(nodes)
+
+        if (target != null) {
+            return applyTextAndSubmit(target, text, submit)
+        }
+
+        // Try clicking a search icon, YouTube search bar, or browser URL bar first so the field activates
+        val searchTrigger = nodes.firstOrNull { node ->
+            val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            val txt = node.text?.toString()?.lowercase().orEmpty()
+            val id = node.viewIdResourceName?.lowercase().orEmpty()
+            (desc.contains("search") || txt.contains("search") || id.contains("search") ||
+                id.contains("url_bar") || id.contains("location_bar") ||
+                txt.contains("address") || txt.contains("type web")) &&
+                (node.isClickable || node.parent?.isClickable == true)
+        }
+        if (searchTrigger != null) {
+            clickSelfOrParent(searchTrigger)
+            mainHandler.postDelayed({
+                val refreshed = collectAllNodes()
+                val newTarget = findEditableTarget(refreshed)
+                if (newTarget != null) {
+                    applyTextAndSubmit(newTarget, text, submit)
+                }
+            }, 520L)
+            return true
+        }
+        return false
+    }
+
+    private fun tryClearRecentsInternal(): Boolean {
+        val opened = performGlobalAction(GLOBAL_ACTION_RECENTS)
+        if (!opened) return false
+
+        val delays = longArrayOf(650L, 1250L)
+        var cleared = false
+        for (delay in delays) {
+            mainHandler.postDelayed({
+                if (cleared) return@postDelayed
+                val wins = try {
+                    windows?.mapNotNull { it.root } ?: emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val roots = (listOfNotNull(rootInActiveWindow) + wins).distinct()
+                for (root in roots) {
+                    val queue = ArrayDeque<AccessibilityNodeInfo>()
+                    queue.add(root)
+                    var count = 0
+                    while (queue.isNotEmpty() && count < 180) {
+                        val node = queue.removeFirst()
+                        count++
+                        val txt = node.text?.toString()?.lowercase()?.trim().orEmpty()
+                        val desc = node.contentDescription?.toString()?.lowercase()?.trim().orEmpty()
+                        val id = node.viewIdResourceName?.lowercase().orEmpty()
+                        val matchesClear = txt == "close all" || txt == "clear all" || txt == "clear" ||
+                            desc == "close all" || desc == "clear all" || desc == "dismiss all" ||
+                            txt.contains("close all") || txt.contains("clear all") ||
+                            id.contains("clear_all") || id.contains("close_all") || id.contains("recents_clear")
+                        if (matchesClear && clickSelfOrParent(node)) {
+                            cleared = true
+                            return@postDelayed
+                        }
+                        for (i in 0 until node.childCount) {
+                            node.getChild(i)?.let { queue.add(it) }
+                        }
+                    }
+                }
+            }, delay)
+        }
+        return true
     }
 
     private fun tryAutoClickFirstYouTubeResult(): Boolean {
         val root = getBestActiveRoot(preferForeign = true) ?: return false
         val pkg = root.packageName?.toString().orEmpty()
-        if (!pkg.contains("youtube", ignoreCase = true)) return false
+        if (!pkg.contains("youtube", ignoreCase = true) && !pkg.contains("brave", ignoreCase = true) && !pkg.contains("chrome", ignoreCase = true)) {
+            return false
+        }
 
         val metrics = resources.displayMetrics
         val screenH = metrics.heightPixels
@@ -370,7 +512,27 @@ class NexusAccessibilityService : AccessibilityService() {
         var instance: NexusAccessibilityService? = null
             private set
 
+        @Volatile
+        var liveMonitorEnabled: Boolean = false
+            private set
+
+        @Volatile
+        var screenMonitorListener: ((String) -> Unit)? = null
+
+        private var lastMonitorEmitMs: Long = 0L
+        private var lastMonitorHash: String = ""
+
         fun isRunning(): Boolean = instance != null
+
+        fun setLiveMonitorActive(enabled: Boolean): Boolean {
+            if (enabled && instance == null) return false
+            liveMonitorEnabled = enabled
+            lastMonitorHash = ""
+            if (enabled) {
+                instance?.scheduleLiveMonitorEmit()
+            }
+            return true
+        }
 
         fun dumpScreenJson(): String {
             val service = instance ?: return "{\"error\":\"SERVICE_OFF\",\"nodes\":[]}"
@@ -404,6 +566,11 @@ class NexusAccessibilityService : AccessibilityService() {
 
         fun isMacroRecording(): Boolean {
             return instance?.isRecordingMacro ?: false
+        }
+
+        fun clearBackgroundTasks(): Boolean {
+            val service = instance ?: return false
+            return service.tryClearRecentsInternal()
         }
 
         fun performAction(action: String): Boolean {

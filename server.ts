@@ -219,10 +219,10 @@ async function startServer() {
         : '';
 
     const systemInstruction = [
-      'You are NEXUS, a calm, concise, futuristic personal Android AI assistant.',
-      'All NEXUS systems are active: AI Chat, Male Voice, Phone & App Control, Memory Vault, Vision, Schedules, Autonomous Screen Agent, Sensor Watchdog, and Phone Storage Manager.',
-      'Never claim to have silently toggled Android Wi-Fi or Bluetooth without user confirmation unless using the explicit native screen automation.',
-      'Keep replies crisp, structured, and mobile-friendly.',
+      'You are NEXUS, a calm, ultra-responsive futuristic personal Android AI assistant.',
+      'All NEXUS systems are active: AI Chat, Voice, Phone & App Control, Memory Vault, Vision, Schedules, Autonomous Screen Agent, Live Screen Monitor, Sensor Watchdog, and Phone Storage Manager.',
+      'Always reply in crisp, natural plain text sentences (or short 1. 2. numbered lines). NEVER use Markdown asterisks like **bold** or *bullets* so your output reads cleanly on mobile and in spoken voice.',
+      'Never claim to have toggled restricted system radios without confirmation unless using explicit Android Accessibility actions.',
       personaNote ? `NEXUS Evolving Identity & Operator Context:\n${personaNote}` : '',
       memoryNotes.length > 0
         ? `User-approved local memory context:\n- ${memoryNotes.join('\n- ')}`
@@ -663,11 +663,25 @@ async function startServer() {
         thought: { type: 'string' },
         action: {
           type: 'string',
-          enum: ['click', 'type', 'scroll', 'press_key', 'wait', 'done', 'fail'],
+          enum: [
+            'launch_app',
+            'open_url',
+            'click',
+            'type',
+            'scroll',
+            'press_key',
+            'clear_recents',
+            'wait',
+            'done',
+            'fail',
+          ],
         },
+        appName: { type: 'string' },
+        url: { type: 'string' },
         x: { type: 'number' },
         y: { type: 'number' },
         text: { type: 'string' },
+        submit: { type: 'boolean' },
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
         key: { type: 'string', enum: ['home', 'back', 'recents', 'notifications'] },
         summary: { type: 'string' },
@@ -676,10 +690,10 @@ async function startServer() {
     };
 
     const historyLines = Array.isArray(body.history)
-      ? body.history.slice(-10).map((h, i) => `${i + 1}. ${String(h)}`)
+      ? body.history.slice(-12).map((h, i) => `${i + 1}. ${String(h)}`)
       : [];
 
-    const screenJson = JSON.stringify(body.screenState ?? {}).slice(0, 14000);
+    const screenJson = JSON.stringify(body.screenState ?? {}).slice(0, 15500);
 
     try {
       const ai = getGeminiClient();
@@ -691,17 +705,112 @@ async function startServer() {
           historyLines.length > 0 ? `Previous Steps:\n${historyLines.join('\n')}` : 'Previous Steps: None',
           `Live Accessibility Screen Nodes JSON:\n${screenJson}`,
         ].join('\n\n'),
-        system_instruction:
-          'You are the NEXUS Autonomous Android Screen Agent operating an Observe-Think-Act loop. Analyze the live Accessibility node tree (centerX, centerY, text, contentDescription, isClickable, isEditable) and pick the single safest next UI action to progress toward the user goal. Use "click" with centerX/centerY coordinates from a matching node, "type" to enter text into an editable field, "scroll" to scroll the list, "press_key" for home/back/recents, "wait" if the app is loading, "done" when the goal is visibly achieved, or "fail" if impossible.',
+        system_instruction: [
+          'You are the NEXUS Autonomous Multi-Step Android Screen Agent operating an Observe-Think-Act loop.',
+          'Analyze the active packageName and Accessibility node tree (text, contentDescription, viewId, isClickable, isEditable, centerX, centerY) and return the single best next action.',
+          'Available actions:',
+          '- "launch_app" (set appName, e.g. "Brave", "YouTube", "Chrome", "WhatsApp", "Settings"): Use whenever the target app is not open yet (especially if packageName is still com.nexus.assistant).',
+          '- "open_url" (set url, e.g. "https://m.youtube.com"): Opens a website directly or switches browser tab.',
+          '- "click" (set x=centerX, y=centerY from a matching node, and optionally text=button label as fallback): Tap icons, search bars, video thumbnails, "Close all", etc.',
+          '- "type" (set text, and submit=true to hit search/enter): Enters text into the active input/address/search bar. NOTE: If no editable field is visible on screen yet (like YouTube web before opening search), click the Search icon/bar first!',
+          '- "scroll" (direction up/down/left/right): Scroll to reveal elements.',
+          '- "press_key" (key: home/back/recents/notifications): System navigation.',
+          '- "clear_recents": Opens Recent Apps and automatically taps Clear/Close all.',
+          '- "wait": Only if a page/video is visibly loading.',
+          '- "done": ONLY when ALL sub-steps of the goal are visibly completed on screen (e.g., video is playing or page opened AND searched). Never stop early after just opening step 1!',
+          '- "fail": Only if genuinely impossible after retries.',
+          'Example 4-step workflow ("Open brave and search youtube then search tutor song and play"):',
+          '1) If not in com.brave.browser -> launch_app("Brave").',
+          '2) In Brave -> click URL bar (viewId url_bar) or type("youtube.com", submit=true) into URL bar.',
+          '3) Once on YouTube page -> click YouTube Search button/icon.',
+          '4) When search box is open -> type("tutor song", submit=true).',
+          '5) When search results load -> click the top video result card to play it, then mark "done" once the video player is open.',
+        ].join('\n'),
         response_format: {
           type: 'text',
           mime_type: 'application/json',
           schema: agentSchema,
         },
-        generation_config:
-          requestedModel === 'gemini-3.5-flash-lite'
-            ? { thinking_level: 'minimal' }
-            : { thinking_level: 'low' },
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+      });
+
+      const raw = interaction.output_text?.trim() ?? '{}';
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      res.json(parsed);
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({
+        code: classified.code,
+        message: classified.message,
+      });
+    }
+  });
+
+  // Live Screen Monitor & Autonomous Watch-Rule Evaluator
+  app.post('/api/ai/monitor-step', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({
+        code: 'MISSING_KEY',
+        message: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      directive?: string;
+      recentActions?: string[];
+      screenState?: unknown;
+    };
+
+    const directive = typeof body.directive === 'string' ? body.directive.trim() : '';
+    if (!directive) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'Monitor directive is required.' });
+      return;
+    }
+
+    const monitorSchema = {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['none', 'click', 'type', 'scroll', 'press_key', 'launch_app', 'open_url', 'speak'],
+        },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        text: { type: 'string' },
+        submit: { type: 'boolean' },
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+        key: { type: 'string', enum: ['home', 'back', 'recents', 'notifications'] },
+        appName: { type: 'string' },
+        url: { type: 'string' },
+        reason: { type: 'string' },
+      },
+      required: ['action', 'reason'],
+    };
+
+    const screenJson = JSON.stringify(body.screenState ?? {}).slice(0, 12000);
+    const recentList = Array.isArray(body.recentActions)
+      ? body.recentActions.slice(-5).join('\n')
+      : 'None';
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: [
+          `Active Live Watch Directive: ${directive}`,
+          `Recent Actions Already Taken:\n${recentList}`,
+          `Current Foreground Screen Snapshot:\n${screenJson}`,
+        ].join('\n\n'),
+        system_instruction:
+          'You are the NEXUS Live Screen Monitor. You observe live Android screen snapshots continuously and ONLY take action when the current screen clearly matches the user watch directive. If the screen does NOT require action right now (or an action was just performed on this exact state), return action="none". Be decisive and ultra-concise.',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: monitorSchema,
+        },
+        generation_config: { thinking_level: 'minimal' },
         store: false,
       });
 

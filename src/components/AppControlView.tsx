@@ -575,7 +575,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           type="button"
           onClick={() => void refreshTelemetry()}
           disabled={loadingSnap}
-          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/80 px-4 py-2 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
+          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-white/12 bg-slate-900/80 px-4 py-2 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${loadingSnap ? 'animate-spin' : ''}`}
@@ -614,7 +614,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
 
       {/* Phone Control Sub-Tabs */}
       <div
-        className="flex flex-wrap gap-1.5 rounded-2xl border border-slate-800/80 bg-[#060B16]/75 p-1.5"
+        className="flex flex-wrap gap-1.5 rounded-2xl border border-white/[0.08] bg-black/25 p-1.5"
         role="tablist"
         aria-label="Phone Control Sections"
       >
@@ -956,7 +956,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               {smsInbox.length > 0 ? (
                 <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-xs">
                   {smsInbox.map((m) => (
-                    <div key={m.id} className="rounded-xl border border-slate-800 bg-[#060B16]/80 p-2.5">
+                    <div key={m.id} className="rounded-xl border border-white/[0.08] bg-black/25 p-2.5">
                       <p className="font-semibold text-sky-200">{m.title}</p>
                       <p className="text-slate-300 mt-0.5 break-words">{m.text}</p>
                     </div>
@@ -986,7 +986,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               {emailInbox.length > 0 ? (
                 <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-xs">
                   {emailInbox.map((m) => (
-                    <div key={m.id} className="rounded-xl border border-slate-800 bg-[#060B16]/80 p-2.5">
+                    <div key={m.id} className="rounded-xl border border-white/[0.08] bg-black/25 p-2.5">
                       <p className="font-semibold text-sky-200">{m.title}</p>
                       <p className="text-slate-300 mt-0.5 break-words">{m.text}</p>
                     </div>
@@ -1017,7 +1017,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             {arpDevices.length > 0 ? (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
                 {arpDevices.map((d) => (
-                  <div key={`${d.ip}-${d.mac}`} className="rounded-xl border border-slate-800 bg-[#060B16]/80 p-2.5">
+                  <div key={`${d.ip}-${d.mac}`} className="rounded-xl border border-white/[0.08] bg-black/25 p-2.5">
                     <p className="font-mono-tabular font-semibold text-slate-100">{d.ip}</p>
                     <p className="font-mono-tabular text-[11px] text-slate-400">
                       {d.mac} · {d.device}
@@ -1077,14 +1077,14 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               value={newFileName}
               onChange={(e) => setNewFileName(e.target.value)}
               placeholder="File name (e.g. nexus-notes.txt)"
-              className="h-10 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100"
+              className="h-10 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100"
             />
             <input
               type="text"
               value={newFileContent}
               onChange={(e) => setNewFileContent(e.target.value)}
               placeholder="File text content..."
-              className="h-10 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100"
+              className="h-10 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100"
             />
             <button
               type="button"
@@ -1106,7 +1106,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </div>
 
           {previewedFile && (
-            <div className="rounded-xl border border-sky-400/35 bg-[#060B16] p-3 text-xs space-y-1.5">
+            <div className="rounded-xl border border-sky-400/35 bg-[#141A22] p-3 text-xs space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-sky-200">{previewedFile.name}</span>
                 <button
@@ -1134,7 +1134,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               storageFiles.map((f) => (
                 <div
                   key={f.path}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060B16]/75 px-3 py-2 text-xs"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/25 px-3 py-2 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" aria-hidden="true" />
@@ -1197,7 +1197,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             onChange={(e) => setQuickQuery(e.target.value)}
             placeholder="Enter song, video, topic, or website..."
             aria-label="Quick YouTube or Google search query"
-            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="h-11 flex-1 rounded-xl border border-white/12 bg-[#141A22] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
           <button
             type="button"
@@ -1294,7 +1294,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             value={shareNote}
             onChange={(e) => setShareNote(e.target.value)}
             aria-label="Text to share"
-            className="h-9 rounded-lg border border-slate-700/80 bg-[#060B16] px-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+            className="h-9 rounded-lg border border-white/12 bg-[#141A22] px-2.5 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
           />
           <button
             type="button"
@@ -1439,7 +1439,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
                 recordResult(ok, 'Brightness', ok ? `Brightness set to ${next}%.` : 'Failed to set brightness.');
               }}
               aria-label="Screen brightness percentage"
-              className="w-full accent-sky-400 h-10 cursor-pointer"
+              className="w-full accent-teal-400 h-10 cursor-pointer"
             />
           </div>
         </div>
@@ -1638,7 +1638,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
         {showAddForm && (
           <form
             onSubmit={handleCreateShortcut}
-            className="rounded-xl border border-slate-800 bg-[#060B16]/85 p-4 space-y-3"
+            className="rounded-xl border border-white/[0.08] bg-black/25 p-4 space-y-3"
           >
             <p className="text-xs font-medium text-slate-200">
               Register Custom App Link or URI Scheme
@@ -1650,21 +1650,21 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
                 placeholder="App Name (e.g. Notion)"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
               />
               <input
                 type="text"
                 placeholder="https://... or tel: / sms:"
                 value={newUrl}
                 onChange={(e) => setNewUrl(e.target.value)}
-                className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
               />
               <input
                 type="text"
                 placeholder="Short note (optional)"
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
-                className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
               />
             </div>
             <div className="flex justify-end gap-2">
@@ -1689,7 +1689,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search apps, packages, or categories..."
             aria-label="Search Android app shortcuts"
-            className="h-11 w-full rounded-xl border border-slate-700/80 bg-[#060B16]/90 pl-10 pr-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="h-11 w-full rounded-xl border border-white/12 bg-black/25 pl-10 pr-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
         </div>
 
@@ -1697,7 +1697,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           {filteredShortcuts.map((app) => (
             <div
               key={app.id}
-              className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#060B16]/75 p-3.5"
+              className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-black/25 p-3.5"
             >
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -1771,7 +1771,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </div>
         )}
 
-        <div className="flex items-start gap-2.5 rounded-xl border border-slate-800/80 bg-[#060B16]/70 p-3.5 text-xs leading-relaxed text-slate-400">
+        <div className="flex items-start gap-2.5 rounded-xl border border-white/[0.08] bg-black/25 p-3.5 text-xs leading-relaxed text-slate-400">
           <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
           <span>
             {nativeMode
@@ -1802,7 +1802,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               </h3>
             </div>
 
-            <div className="space-y-2 rounded-xl border border-slate-800 bg-[#060B16]/80 p-3.5 text-xs">
+            <div className="space-y-2 rounded-xl border border-white/[0.08] bg-black/25 p-3.5 text-xs">
               <p className="text-slate-200">{pendingAction.explanation}</p>
               <p className="text-slate-400 break-all">
                 <strong className="text-slate-300">Target:</strong>{' '}

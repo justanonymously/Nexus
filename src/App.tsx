@@ -1,8 +1,9 @@
-import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BatteryCharging,
   Bell,
   Cpu,
+  Eye,
   Hand,
   LayoutDashboard,
   Settings,
@@ -33,6 +34,7 @@ import {
 } from './core/diagnostics';
 import {
   cancelNativeAlarm,
+  isNativeAccessibilityEnabled,
   isNativeAndroidApk,
   openNativeAccessibilitySettings,
   openNotificationListenerSettingsNative,
@@ -42,6 +44,7 @@ import {
   requestNativeRuntimePermission,
   requestNativeWriteSettingsPermission,
   scheduleNativeAlarm,
+  setLiveMonitorEnabledNative,
   stopSentryModeNative,
   subscribeNativeEvents,
 } from './core/nativeBridge';
@@ -58,6 +61,8 @@ import type {
   ChargingTelemetry,
   DeviceTelemetry,
   DiagnosticLogEntry,
+  LiveMonitorConfig,
+  LiveMonitorLogEntry,
   MemoryCategory,
   MemoryEntry,
   ModuleId,
@@ -68,11 +73,17 @@ import type {
   RepeatRule,
   RoutineExecutionLog,
   ScheduleReminder,
+  ScreenDump,
   SentryBreachEventData,
   SystemStatusResponse,
 } from './core/types';
 import {
+  executeMonitorDecision,
+  loadLiveMonitorConfig,
   loadNexusProfile,
+  requestMonitorStep,
+  runLocalFastMonitorRules,
+  saveLiveMonitorConfig,
   saveNexusProfile,
 } from './modules/ai/nexusAdvancedService';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -226,6 +237,16 @@ export default function App() {
   ]);
 
   const [nexusProfile, setNexusProfile] = useState<NexusProfile>(() => loadNexusProfile());
+  const [liveMonitorConfig, setLiveMonitorConfig] = useState<LiveMonitorConfig>(() =>
+    loadLiveMonitorConfig()
+  );
+  const [liveMonitorLogs, setLiveMonitorLogs] = useState<LiveMonitorLogEntry[]>([]);
+  const [liveMonitorLastApp, setLiveMonitorLastApp] = useState<string>('');
+  const liveMonitorConfigRef = useRef<LiveMonitorConfig>(liveMonitorConfig);
+  const monitorBusyRef = useRef(false);
+  const lastMonitorActionMsRef = useRef(0);
+  const recentMonitorActionsRef = useRef<string[]>([]);
+
   const [codeBlackOpen, setCodeBlackOpen] = useState(false);
   const [brainDumpOpen, setBrainDumpOpen] = useState(false);
   const [brainDumpInitialText, setBrainDumpInitialText] = useState('');
@@ -285,6 +306,11 @@ export default function App() {
   }, [settings]);
 
   useEffect(() => {
+    liveMonitorConfigRef.current = liveMonitorConfig;
+    saveLiveMonitorConfig(liveMonitorConfig);
+  }, [liveMonitorConfig]);
+
+  useEffect(() => {
     saveCustomShortcuts(customShortcuts);
   }, [customShortcuts]);
 
@@ -315,9 +341,36 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [activeNav]);
 
-  // Native hardware & sensor events listener (Power telemetry, Air gestures, Sentry breaches)
+  // Native hardware, sensor & live screen monitor event listener
   useEffect(() => {
     let toastTimer: number | null = null;
+    const appendMonitorLog = (
+      pkg: string,
+      action: string,
+      reason: string,
+      mode: LiveMonitorLogEntry['mode']
+    ) => {
+      const ts = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      setLiveMonitorLogs((prev) =>
+        [
+          {
+            id: `mon-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: ts,
+            packageName: pkg || 'unknown',
+            action,
+            reason,
+            mode,
+          },
+          ...prev,
+        ].slice(0, 30)
+      );
+    };
+
     const unsubscribe = subscribeNativeEvents((eventType, raw) => {
       if (eventType === 'power_connected') {
         const telemetryData = raw as unknown as ChargingTelemetry;
@@ -341,13 +394,91 @@ export default function App() {
         const breach = raw as unknown as SentryBreachEventData;
         setSentryBreach(breach);
         appendLog('warn', 'Sentry', `Unauthorized movement detected (Δ${breach.delta?.toFixed?.(2) ?? ''}).`);
+      } else if (eventType === 'screen_monitor_tick') {
+        const cfg = liveMonitorConfigRef.current;
+        if (!cfg.enabled) return;
+        const screen = raw as unknown as ScreenDump;
+        const pkg = screen.packageName || '';
+        setLiveMonitorLastApp(pkg);
+
+        const now = Date.now();
+        if (now - lastMonitorActionMsRef.current < 2200) return;
+
+        // 1. Zero-latency local reflex rules (Skip Ad, Dismiss popup)
+        const reflex = runLocalFastMonitorRules(
+          screen,
+          cfg.autoSkipAds,
+          cfg.autoDismissPopups
+        );
+        if (reflex?.matched) {
+          lastMonitorActionMsRef.current = now;
+          recentMonitorActionsRef.current = [
+            ...recentMonitorActionsRef.current.slice(-4),
+            `${pkg}: ${reflex.reason}`,
+          ];
+          appendMonitorLog(pkg, reflex.action, reflex.reason, 'reflex');
+          appendLog('info', 'LiveMonitor', `${pkg} -> ${reflex.reason}`);
+          return;
+        }
+
+        // 2. AI Live Watch Directive evaluation (throttled & guarded against overlap)
+        if (!cfg.directive.trim() || monitorBusyRef.current) return;
+        if (now - lastMonitorActionMsRef.current < 3200) return;
+
+        monitorBusyRef.current = true;
+        void requestMonitorStep({
+          directive: cfg.directive,
+          recentActions: recentMonitorActionsRef.current,
+          screenState: screen,
+        })
+          .then((decision) => {
+            if (!liveMonitorConfigRef.current.enabled) return;
+            if (decision.action === 'none') return;
+
+            const result = executeMonitorDecision(decision);
+            lastMonitorActionMsRef.current = Date.now();
+            recentMonitorActionsRef.current = [
+              ...recentMonitorActionsRef.current.slice(-4),
+              `${pkg}: ${decision.action} (${decision.reason})`,
+            ];
+            appendMonitorLog(pkg, decision.action, decision.reason || result.label, 'ai');
+            appendLog('info', 'LiveMonitor', `${pkg} [${decision.action}]: ${decision.reason}`);
+
+            if (decision.action === 'speak' || cfg.speakAlerts) {
+              speakText({
+                text: decision.reason,
+                language: settings.speechLanguage,
+                rate: settings.ttsRate,
+                pitch: settings.ttsPitch,
+                ttsEngine: 'device-tts',
+                geminiVoice: settings.geminiVoice,
+                voiceProfile: settings.voiceProfile,
+                selectedVoiceURI: settings.selectedVoiceURI,
+                preferMale: true,
+              });
+            }
+          })
+          .catch(() => {
+            // Silently ignore transient AI network ticks during live monitoring
+          })
+          .finally(() => {
+            monitorBusyRef.current = false;
+          });
       }
     });
     return () => {
       unsubscribe();
       if (toastTimer) window.clearTimeout(toastTimer);
     };
-  }, [appendLog]);
+  }, [
+    appendLog,
+    settings.geminiVoice,
+    settings.selectedVoiceURI,
+    settings.speechLanguage,
+    settings.ttsPitch,
+    settings.ttsRate,
+    settings.voiceProfile,
+  ]);
 
   // Stage 6 live reminder checker (every 12 seconds while NEXUS is active)
   useEffect(() => {
@@ -419,6 +550,37 @@ export default function App() {
     setNexusProfile(nextProfile);
     saveNexusProfile(nextProfile);
     appendLog('info', 'SelfEvolution', 'Updated NEXUS evolving identity & protocols.');
+  };
+
+  const handleToggleLiveMonitor = (enabled: boolean, customDirective?: string): { ok: boolean; message: string } => {
+    if (!isNativeAndroidApk()) {
+      return { ok: false, message: 'Live Screen Monitoring requires the installed Android APK.' };
+    }
+    if (enabled && !isNativeAccessibilityEnabled()) {
+      openNativeAccessibilitySettings();
+      return {
+        ok: false,
+        message: 'Opened Android Accessibility Settings. Enable NEXUS Assistant Control to arm Live Screen Monitor.',
+      };
+    }
+    const ok = setLiveMonitorEnabledNative(enabled);
+    if (!ok && enabled) {
+      return { ok: false, message: 'Could not activate native Accessibility Live Monitor.' };
+    }
+    setLiveMonitorConfig((prev) => ({
+      ...prev,
+      enabled,
+      directive: customDirective?.trim() ? customDirective.trim() : prev.directive,
+    }));
+    const msg = enabled
+      ? `Live Screen Monitor ACTIVE (${customDirective?.trim() || liveMonitorConfig.directive})`
+      : 'Live Screen Monitor paused.';
+    appendLog('info', 'LiveMonitor', msg);
+    return { ok: true, message: msg };
+  };
+
+  const handleUpdateLiveMonitorConfig = (partial: Partial<LiveMonitorConfig>) => {
+    setLiveMonitorConfig((prev) => ({ ...prev, ...partial }));
   };
 
   const handleUpdateSettings = (partial: Partial<NexusSettings>) => {
@@ -666,13 +828,13 @@ export default function App() {
   const activeReminderCount = reminders.filter((r) => !r.completed).length;
 
   return (
-    <div className="hud-grid-backdrop min-h-screen bg-[#040812] text-slate-100 flex flex-col">
-      {/* Subtle tactical visor atmospheric radial depth */}
+    <div className="hud-grid-backdrop min-h-screen bg-[#10151C] text-slate-100 flex flex-col">
+      {/* Soft obsidian ambient luminescence */}
       <div
         className="pointer-events-none fixed inset-0 z-0"
         style={{
           background:
-            'radial-gradient(circle at 50% 0%, rgba(0, 212, 255, 0.14) 0%, rgba(245, 158, 11, 0.04) 28%, rgba(4, 8, 18, 0) 62%)',
+            'radial-gradient(circle at 22% 8%, rgba(34, 227, 212, 0.08) 0%, rgba(245, 166, 35, 0.03) 34%, rgba(16, 21, 28, 0) 64%)',
         }}
         aria-hidden="true"
       />
@@ -685,12 +847,12 @@ export default function App() {
       />
 
       <div className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 gap-6 px-4 pt-5 pb-24 sm:px-6 lg:pb-8">
-        {/* Desktop Tactical Cockpit Navigation */}
+        {/* Desktop Smooth Glass Navigation */}
         <aside
           aria-label="Primary Navigation"
           className="hidden lg:flex lg:w-60 lg:shrink-0 lg:flex-col lg:gap-1.5"
         >
-          <div className="nexus-panel sticky top-20 rounded-xl p-3 space-y-1.5">
+          <div className="nexus-panel sticky top-20 rounded-3xl p-3 space-y-1.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeNav === item.id;
@@ -699,28 +861,28 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveNav(item.id)}
-                  className={`flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+                  className={`flex min-h-[44px] w-full items-center gap-3 rounded-2xl px-3 py-2 text-sm font-medium transition-all whitespace-nowrap ${
                     active
-                      ? 'bg-cyan-500/18 text-cyan-50 border border-cyan-400/55 shadow-[inset_0_0_12px_rgba(0,212,255,0.16)]'
-                      : 'text-slate-400 hover:bg-slate-800/45 hover:text-slate-100 border border-transparent'
+                      ? 'bg-white/[0.08] text-slate-50 border border-white/15 shadow-sm'
+                      : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100 border border-transparent'
                   }`}
                 >
                   <span
                     className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border ${
                       active
-                        ? 'border-amber-400/75 bg-amber-500/15 text-amber-200'
-                        : 'border-cyan-400/25 bg-[#030712]/70 text-cyan-300/80'
+                        ? 'border-teal-300/50 bg-teal-400/15 text-teal-200'
+                        : 'border-white/10 bg-white/[0.04] text-slate-300'
                     }`}
                   >
                     <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                   </span>
-                  <span className="font-display tracking-wide">{item.label}</span>
+                  <span className="font-display">{item.label}</span>
                 </button>
               );
             })}
 
-            <div className="mt-4 border-t border-cyan-400/15 pt-3 px-2 text-[11px] leading-relaxed text-slate-400">
-              <p className="font-display font-semibold text-cyan-200">NEXUS Cockpit</p>
+            <div className="mt-4 border-t border-white/[0.08] pt-3 px-2 text-[11px] leading-relaxed text-slate-400">
+              <p className="font-display font-semibold text-teal-200">NEXUS Glass</p>
               <p className="mt-0.5">AI · Voice · Phone · Vision · Memory · Routines</p>
             </div>
           </div>
@@ -731,7 +893,7 @@ export default function App() {
           {/* Charging Telemetry HUD Banner */}
           {chargingBanner && (
             <div
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/50 bg-amber-500/12 px-4 py-3 text-xs text-amber-100"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/35 bg-amber-400/10 backdrop-blur-md px-4 py-3 text-xs text-amber-100"
               role="status"
             >
               <div className="flex items-center gap-2.5 min-w-0">
@@ -756,14 +918,36 @@ export default function App() {
             </div>
           )}
 
+          {/* Live Screen Monitor Active Banner */}
+          {liveMonitorConfig.enabled && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-2xl border border-teal-300/35 bg-teal-400/12 backdrop-blur-md px-4 py-2.5 text-xs text-teal-100"
+              role="status"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Eye className="h-4 w-4 shrink-0 text-teal-300 animate-pulse" aria-hidden="true" />
+                <span className="truncate">
+                  Live Screen Monitor ACTIVE{liveMonitorLastApp ? ` · Watching ${liveMonitorLastApp}` : ' · Watching foreground apps'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleToggleLiveMonitor(false)}
+                className="shrink-0 rounded-full border border-amber-400/40 bg-amber-400/15 px-3 py-1 text-[11px] font-semibold text-amber-100"
+              >
+                Stop
+              </button>
+            </div>
+          )}
+
           {/* Air Gesture Live Feedback Toast */}
           {airGestureToast && (
             <div
-              className="flex items-center justify-between gap-2 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-4 py-2 text-xs text-cyan-100"
+              className="flex items-center justify-between gap-2 rounded-2xl border border-teal-300/35 bg-teal-400/12 backdrop-blur-md px-4 py-2.5 text-xs text-teal-100"
               role="status"
             >
               <div className="flex items-center gap-2">
-                <Hand className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+                <Hand className="h-4 w-4 text-teal-300" aria-hidden="true" />
                 <span>{airGestureToast}</span>
               </div>
               <button
@@ -782,16 +966,16 @@ export default function App() {
               {dueAlerts.map((alert) => (
                 <div
                   key={alert.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-4 py-3 text-xs text-cyan-100"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-teal-300/35 bg-teal-400/12 backdrop-blur-md px-4 py-3 text-xs text-teal-100"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Bell className="h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
+                    <Bell className="h-4 w-4 shrink-0 text-teal-300" aria-hidden="true" />
                     <div className="min-w-0">
                       <p className="font-semibold truncate">
                         Reminder Due: {alert.title}
                       </p>
                       {alert.note && (
-                        <p className="text-cyan-200/80 truncate">{alert.note}</p>
+                        <p className="text-teal-200/80 truncate">{alert.note}</p>
                       )}
                     </div>
                   </div>
@@ -799,14 +983,14 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleSnoozeReminder(alert.id, 10)}
-                      className="min-h-[34px] rounded-lg border border-cyan-300/40 px-2.5 text-[11px] font-medium hover:bg-cyan-500/20"
+                      className="min-h-[34px] rounded-full border border-white/15 px-3 text-[11px] font-medium hover:bg-white/[0.08]"
                     >
                       Snooze 10m
                     </button>
                     <button
                       type="button"
                       onClick={() => handleToggleReminderComplete(alert.id)}
-                      className="min-h-[34px] rounded-lg bg-amber-400 px-3 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+                      className="min-h-[34px] rounded-full bg-amber-400 px-3.5 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
                     >
                       Complete
                     </button>
@@ -816,7 +1000,7 @@ export default function App() {
                         setDueAlerts((prev) => prev.filter((a) => a.id !== alert.id))
                       }
                       aria-label="Dismiss reminder alert"
-                      className="text-cyan-200 hover:text-white"
+                      className="text-teal-200 hover:text-white"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -880,6 +1064,8 @@ export default function App() {
                       handleAddReminder(title, dueAt, repeat)
                     }
                     onUpdateNexusProfile={handleUpdateNexusProfile}
+                    liveMonitorEnabled={liveMonitorConfig.enabled}
+                    onToggleLiveMonitor={handleToggleLiveMonitor}
                     onOpenBrainDump={(initial) => {
                       setBrainDumpInitialText(initial ?? '');
                       setBrainDumpOpen(true);
@@ -923,7 +1109,7 @@ export default function App() {
           {activeNav === 'modules' && (
             <div className="space-y-4">
               <div
-                className="flex flex-wrap gap-1.5 rounded-xl border border-cyan-400/25 bg-[#030712]/90 p-1.5"
+                className="flex flex-wrap gap-1.5 rounded-2xl border border-white/10 bg-black/25 backdrop-blur-md p-1.5"
                 role="tablist"
                 aria-label="NEXUS Module Workspaces"
               >
@@ -936,9 +1122,9 @@ export default function App() {
                       role="tab"
                       aria-selected={active}
                       onClick={() => setModuleTab(tab.id)}
-                      className={`min-h-[40px] flex-1 rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`min-h-[40px] flex-1 rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap ${
                         active
-                          ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/55'
+                          ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40 shadow-sm'
                           : 'text-slate-400 hover:text-slate-200 border border-transparent'
                       }`}
                     >
@@ -1021,6 +1207,12 @@ export default function App() {
                   speechLanguage={settings.speechLanguage}
                   ttsRate={settings.ttsRate}
                   ttsPitch={settings.ttsPitch}
+                  liveMonitorConfig={liveMonitorConfig}
+                  liveMonitorLogs={liveMonitorLogs}
+                  liveMonitorLastApp={liveMonitorLastApp}
+                  onToggleLiveMonitor={handleToggleLiveMonitor}
+                  onUpdateLiveMonitorConfig={handleUpdateLiveMonitorConfig}
+                  onClearLiveMonitorLogs={() => setLiveMonitorLogs([])}
                   onAddRoutine={handleAddRoutine}
                   onDeleteRoutine={handleDeleteRoutine}
                   onRecordRun={handleRecordRoutineRun}
@@ -1070,10 +1262,10 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Rotary Dial Bottom Tab Bar */}
+      {/* Mobile Frosted Glass Bottom Tab Bar */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-cyan-400/30 bg-[#040812]/94 backdrop-blur-md pb-safe lg:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/[0.08] bg-[#12171F]/80 backdrop-blur-xl pb-safe lg:hidden"
       >
         <div className="mx-auto grid h-16 max-w-lg grid-cols-5 items-center">
           {NAV_ITEMS.map((item) => {
@@ -1085,14 +1277,14 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveNav(item.id)}
                 className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-                  active ? 'text-amber-200' : 'text-slate-400 hover:text-cyan-200'
+                  active ? 'text-teal-200' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <span
-                  className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                  className={`flex h-8 w-8 items-center justify-center rounded-full border transition-all ${
                     active
-                      ? 'border-amber-400/80 bg-amber-500/20 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.32)]'
-                      : 'border-cyan-400/30 bg-cyan-500/8 text-cyan-300'
+                      ? 'border-teal-300/55 bg-teal-400/20 text-teal-200 shadow-[0_0_14px_rgba(34,227,212,0.28)]'
+                      : 'border-white/10 bg-white/[0.04] text-slate-300'
                   }`}
                 >
                   <Icon className="h-4 w-4" aria-hidden="true" />
@@ -1171,7 +1363,7 @@ export default function App() {
                 className="w-full max-h-64 rounded-xl border border-slate-700 object-cover"
               />
             ) : (
-              <div className="rounded-xl border border-slate-800 bg-[#060B16] p-3 text-xs text-slate-400">
+              <div className="rounded-xl border border-white/[0.08] bg-[#141A22] p-3 text-xs text-slate-400">
                 Front camera snapshot unavailable (grant Camera permission to enable silent captures).
               </div>
             )}

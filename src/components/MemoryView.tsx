@@ -223,7 +223,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           <button
             type="button"
             onClick={() => importInputRef.current?.click()}
-            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-700/80 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/50"
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/12 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/50"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Import</span>
@@ -232,7 +232,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             type="button"
             onClick={handleExport}
             disabled={memories.length === 0}
-            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-700/80 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/50 disabled:opacity-45"
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/12 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/50 disabled:opacity-45"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Export JSON</span>
@@ -296,7 +296,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             <button
               type="button"
               onClick={() => setShowEvolutionPanel((prev) => !prev)}
-              className="min-h-[38px] rounded-xl border border-slate-700/80 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/40"
+              className="min-h-[38px] rounded-xl border border-white/12 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/40"
             >
               {showEvolutionPanel ? 'Hide Profile' : 'Edit Profile'}
             </button>
@@ -328,7 +328,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 onChange={(e) =>
                   onUpdateNexusProfile({ ...nexusProfile, coreIdentity: e.target.value })
                 }
-                className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                className="w-full rounded-xl border border-white/12 bg-[#141A22] p-2.5 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
               />
             </div>
             <div>
@@ -341,7 +341,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 onChange={(e) =>
                   onUpdateNexusProfile({ ...nexusProfile, operatorProfile: e.target.value })
                 }
-                className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                className="w-full rounded-xl border border-white/12 bg-[#141A22] p-2.5 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
               />
             </div>
             <div>
@@ -354,7 +354,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 onChange={(e) =>
                   onUpdateNexusProfile({ ...nexusProfile, agentProtocols: e.target.value })
                 }
-                className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+                className="w-full rounded-xl border border-white/12 bg-[#141A22] p-2.5 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
               />
             </div>
             {nexusProfile.lastEvolvedAt && (
@@ -393,13 +393,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
               placeholder="Title (e.g. Wi-Fi Note or Preference)"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:col-span-2"
+              className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none sm:col-span-2"
             />
             <select
               value={category}
               onChange={(e) => setCategory(e.target.value as MemoryCategory)}
               aria-label="Memory category"
-              className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
             >
               <option value="note">Note</option>
               <option value="preference">Preference</option>
@@ -413,7 +413,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             placeholder="Write what you want NEXUS to remember locally on this device..."
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="w-full rounded-xl border border-white/12 bg-[#141A22] p-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
@@ -421,7 +421,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 type="checkbox"
                 checked={pinned}
                 onChange={(e) => setPinned(e.target.checked)}
-                className="h-4 w-4 accent-sky-400"
+                className="h-4 w-4 accent-teal-400"
               />
               <span>Pin to top of vault</span>
             </label>
@@ -457,11 +457,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search saved notes, facts, or vision captures..."
-              className="h-11 w-full rounded-xl border border-slate-700/80 bg-[#060B16]/90 pl-10 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              className="h-11 w-full rounded-xl border border-white/12 bg-black/25 pl-10 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
             />
           </div>
 
-          <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-[#060B16]/70 p-1">
+          <div className="flex flex-wrap gap-1 rounded-xl border border-white/[0.08] bg-black/25 p-1">
             {CATEGORIES.map((cat) => (
               <button
                 key={cat.id}
@@ -494,7 +494,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             {filtered.map((entry) => (
               <div
                 key={entry.id}
-                className="rounded-xl border border-slate-800/90 bg-[#060B16]/75 p-3.5 space-y-2"
+                className="rounded-xl border border-white/[0.08] bg-black/25 p-3.5 space-y-2"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -557,7 +557,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         )}
 
         {memories.length > 0 && (
-          <div className="flex justify-end pt-2 border-t border-slate-800/80">
+          <div className="flex justify-end pt-2 border-t border-white/[0.08]">
             {confirmClear ? (
               <div className="flex items-center gap-2 text-xs">
                 <span className="text-red-200">Delete all local memories?</span>

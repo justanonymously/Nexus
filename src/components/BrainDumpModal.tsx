@@ -335,7 +335,7 @@ export const BrainDumpModal: React.FC<BrainDumpModalProps> = ({
             value={text}
             onChange={(e) => setText(e.target.value)}
             placeholder='Example: "Remind me in 15 mins to call Mom, remember that my locker code is 4820, turn on torch, calculate 18% of 2400, and play lo-fi beats on YouTube."'
-            className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="w-full rounded-xl border border-white/12 bg-[#141A22] p-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -399,7 +399,7 @@ export const BrainDumpModal: React.FC<BrainDumpModalProps> = ({
             {results.map((r, idx) => (
               <div
                 key={`${r.task.kind}-${idx}`}
-                className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-[#060B16]/85 p-3 text-xs"
+                className="flex items-start gap-2.5 rounded-xl border border-white/[0.08] bg-black/25 p-3 text-xs"
               >
                 {r.ok ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" />

@@ -32,7 +32,7 @@ export const ModuleDetailView: React.FC<ModuleDetailViewProps> = ({
         <button
           type="button"
           onClick={() => onNavigate('dashboard')}
-          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700/80 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
+          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-white/12 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           <span>Back to Dashboard</span>
@@ -40,7 +40,7 @@ export const ModuleDetailView: React.FC<ModuleDetailViewProps> = ({
       </div>
 
       {/* Module switcher */}
-      <div className="flex flex-wrap gap-1.5 rounded-xl border border-slate-800/80 bg-[#060B16]/70 p-1">
+      <div className="flex flex-wrap gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
         {NEXUS_MODULES.map((mod) => {
           const selected = mod.id === activeModule.id;
           return (
@@ -62,7 +62,7 @@ export const ModuleDetailView: React.FC<ModuleDetailViewProps> = ({
 
       {/* Selected Module Spec */}
       <div className="nexus-panel rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-800/80 pb-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-white/[0.08] pb-4">
           <div>
             <h3 className="font-display text-xl font-semibold tracking-wide text-slate-100">
               {activeModule.title}
@@ -83,7 +83,7 @@ export const ModuleDetailView: React.FC<ModuleDetailViewProps> = ({
         </p>
 
         <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="rounded-xl border border-slate-800/90 bg-[#060B16]/70 p-4">
+          <div className="rounded-xl border border-white/[0.08] bg-black/25 p-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
               <Check className="h-4 w-4 text-sky-400" aria-hidden="true" />
               <span>Supported in Android Chrome / PWA</span>
@@ -98,7 +98,7 @@ export const ModuleDetailView: React.FC<ModuleDetailViewProps> = ({
             </ul>
           </div>
 
-          <div className="rounded-xl border border-slate-800/90 bg-[#060B16]/70 p-4">
+          <div className="rounded-xl border border-white/[0.08] bg-black/25 p-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
               <Cpu className="h-4 w-4 text-amber-300" aria-hidden="true" />
               <span>Requires Native Kotlin / ColorOS Bridge</span>
@@ -114,7 +114,7 @@ export const ModuleDetailView: React.FC<ModuleDetailViewProps> = ({
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#060B16]/70 px-4 py-3 text-xs">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-black/25 px-4 py-3 text-xs">
           <div className="flex items-center gap-2 text-slate-300">
             <Lock className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
             <span>

@@ -142,7 +142,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <button
           type="button"
           onClick={onResetSettings}
-          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700/80 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-amber-400/50 hover:text-amber-200 transition-colors"
+          className="flex min-h-[44px] items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 py-2 text-xs font-medium text-slate-300 hover:border-amber-400/45 hover:text-amber-200 transition-colors"
         >
           <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Reset Defaults</span>
@@ -150,9 +150,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Theme Customization */}
-      <div className="nexus-panel rounded-2xl p-5 space-y-4">
+      <div className="nexus-panel rounded-3xl p-5 space-y-4">
         <div className="flex items-center gap-2.5">
-          <Palette className="h-4 w-4 text-sky-400" aria-hidden="true" />
+          <Palette className="h-4 w-4 text-teal-300" aria-hidden="true" />
           <h3 className="font-display text-sm font-semibold text-slate-100">
             Theme & Core Appearance
           </h3>
@@ -169,10 +169,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   key={presetId}
                   type="button"
                   onClick={() => onUpdateSettings({ accentPreset: presetId })}
-                  className={`flex min-h-[44px] items-center gap-3 rounded-lg border px-3.5 py-2 text-left text-xs font-medium transition-colors ${
+                  className={`flex min-h-[44px] items-center gap-3 rounded-2xl border px-3.5 py-2 text-left text-xs font-medium transition-colors ${
                     active
-                      ? 'border-cyan-400/65 bg-cyan-500/15 text-slate-50'
-                      : 'border-cyan-400/15 bg-[#030712]/80 text-slate-300 hover:border-cyan-400/40'
+                      ? 'border-teal-300/45 bg-teal-400/15 text-slate-50'
+                      : 'border-white/10 bg-black/25 text-slate-300 hover:border-white/20'
                   }`}
                 >
                   <span
@@ -190,16 +190,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
-            <p className="text-xs text-slate-400 mb-2">AI Core Ring Density</p>
-            <div className="flex gap-1.5 rounded-xl border border-slate-800 bg-[#060B16]/70 p-1">
+            <p className="text-xs text-slate-400 mb-2">Core Brain Particle Density</p>
+            <div className="flex gap-1.5 rounded-2xl border border-white/10 bg-black/25 p-1">
               {(['minimal', 'standard', 'detailed'] as const).map((density) => (
                 <button
                   key={density}
                   type="button"
                   onClick={() => onUpdateSettings({ coreDensity: density })}
-                  className={`flex-1 min-h-[38px] rounded-lg text-xs font-medium capitalize transition-colors ${
+                  className={`flex-1 min-h-[38px] rounded-xl text-xs font-medium capitalize transition-colors ${
                     settings.coreDensity === density
-                      ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                      ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
                       : 'text-slate-400 hover:text-slate-200 border border-transparent'
                   }`}
                 >
@@ -226,12 +226,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onUpdateSettings({ panelOpacity: Number(e.target.value) })
               }
               aria-label="Glass panel opacity"
-              className="w-full accent-sky-400 h-10 cursor-pointer"
+              className="w-full accent-teal-400 h-10 cursor-pointer"
             />
           </div>
         </div>
 
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-slate-800/80 pt-3">
+        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
           <div>
             <span className="text-sm font-medium text-slate-200">
               Reduced Motion
@@ -246,7 +246,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) =>
               onUpdateSettings({ reducedMotion: e.target.checked })
             }
-            className="h-5 w-5 accent-sky-400"
+            className="h-5 w-5 accent-teal-400"
           />
         </label>
       </div>
@@ -275,7 +275,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 selectedModel: e.target.value as GeminiModelId,
               })
             }
-            className="h-11 w-full rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+            className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 focus:border-teal-300/60 focus:outline-none"
           >
             {MODELS.map((m) => (
               <option key={m.id} value={m.id}>
@@ -290,7 +290,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <p className="text-xs text-slate-400 mb-2">
               Response Speed & Reasoning Depth
             </p>
-            <div className="flex gap-1.5 rounded-xl border border-slate-800 bg-[#060B16]/70 p-1">
+            <div className="flex gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
               {(
                 [
                   { id: 'low', label: 'Fast (Low)' },
@@ -304,7 +304,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={() => onUpdateSettings({ thinkingLevel: opt.id })}
                   className={`flex-1 min-h-[38px] rounded-lg text-xs font-medium transition-colors ${
                     settings.thinkingLevel === opt.id
-                      ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                      ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
                       : 'text-slate-400 hover:text-slate-200 border border-transparent'
                   }`}
                 >
@@ -315,7 +315,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        <div className="rounded-xl border border-slate-800 bg-[#060B16]/75 p-4 text-xs leading-relaxed text-slate-300 space-y-2">
+        <div className="rounded-xl border border-white/[0.08] bg-black/25 p-4 text-xs leading-relaxed text-slate-300 space-y-2">
           <p className="font-medium text-slate-100">
             Server Proxy Status:{' '}
             {serverStatus?.geminiKeyConfigured
@@ -345,11 +345,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div>
           <p className="text-xs text-slate-400 mb-2">Voice Synthesis Engine</p>
-          <div className="flex gap-1.5 rounded-xl border border-slate-800 bg-[#060B16]/70 p-1">
+          <div className="flex gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
             {(
               [
-                { id: 'gemini-male', label: 'Gemini Male AI Voice' },
-                { id: 'device-tts', label: 'Offline Device TTS' },
+                { id: 'device-tts', label: 'Instant Male Voice (Zero Delay)' },
+                { id: 'gemini-male', label: 'Gemini Studio Voice (2–4s Cloud)' },
               ] as { id: TtsEngineMode; label: string }[]
             ).map((opt) => (
               <button
@@ -358,7 +358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onClick={() => onUpdateSettings({ ttsEngine: opt.id })}
                 className={`flex-1 min-h-[38px] rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   settings.ttsEngine === opt.id
-                    ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                    ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
                     : 'text-slate-400 hover:text-slate-200 border border-transparent'
                 }`}
               >
@@ -371,7 +371,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {settings.ttsEngine === 'gemini-male' && (
           <div>
             <p className="text-xs text-slate-400 mb-2">Male Voice Character</p>
-            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-800 bg-[#060B16]/70 p-1">
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
               {(
                 [
                   { id: 'Charon', label: 'Charon · Calm Male' },
@@ -385,7 +385,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={() => onUpdateSettings({ geminiVoice: v.id })}
                   className={`min-h-[38px] rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap truncate ${
                     settings.geminiVoice === v.id
-                      ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                      ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
                       : 'text-slate-400 hover:text-slate-200 border border-transparent'
                   }`}
                 >
@@ -398,7 +398,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div>
           <p className="text-xs text-slate-400 mb-2">Voice Tone Profile</p>
-          <div className="flex flex-wrap gap-1.5 rounded-xl border border-slate-800 bg-[#060B16]/70 p-1">
+          <div className="flex flex-wrap gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
             {(
               [
                 { id: 'jarvis-male', label: 'Male Assistant' },
@@ -412,7 +412,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onClick={() => handleSelectVoiceProfile(opt.id)}
                 className={`flex-1 min-h-[38px] rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   settings.voiceProfile === opt.id
-                    ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                    ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
                     : 'text-slate-400 hover:text-slate-200 border border-transparent'
                 }`}
               >
@@ -436,7 +436,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSettings({ speechLanguage: e.target.value })
               }
-              className="h-11 w-full rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+              className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 focus:border-teal-300/60 focus:outline-none"
             >
               {LANGUAGES.map((l) => (
                 <option key={l.code} value={l.code}>
@@ -462,7 +462,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   voiceProfile: e.target.value ? 'custom' : settings.voiceProfile,
                 })
               }
-              className="h-11 w-full rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+              className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 focus:border-teal-300/60 focus:outline-none"
             >
               <option value="">
                 Auto Male Match
@@ -503,7 +503,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })
               }
               aria-label="Text-to-speech rate"
-              className="w-full accent-sky-400 h-11 cursor-pointer"
+              className="w-full accent-teal-400 h-11 cursor-pointer"
             />
           </div>
 
@@ -527,12 +527,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })
               }
               aria-label="Text-to-speech pitch"
-              className="w-full accent-sky-400 h-11 cursor-pointer"
+              className="w-full accent-teal-400 h-11 cursor-pointer"
             />
           </div>
         </div>
 
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-slate-800/80 pt-3">
+        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
           <div>
             <span className="text-sm font-medium text-slate-200">
               Speak AI Responses Automatically
@@ -547,7 +547,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) =>
               onUpdateSettings({ autoSpeakResponses: e.target.checked })
             }
-            className="h-5 w-5 accent-sky-400"
+            className="h-5 w-5 accent-teal-400"
           />
         </label>
 
@@ -585,7 +585,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               stopSpeaking();
               setVoiceTestNote('Stopped.');
             }}
-            className="min-h-[40px] rounded-xl border border-slate-700/80 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-600"
+            className="min-h-[40px] rounded-xl border border-white/12 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-600"
           >
             Stop Test
           </button>
@@ -626,11 +626,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 requireConfirmationForActions: e.target.checked,
               })
             }
-            className="h-5 w-5 accent-sky-400"
+            className="h-5 w-5 accent-teal-400"
           />
         </label>
 
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-slate-800/80 pt-3">
+        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
           <div>
             <span className="text-sm font-medium text-slate-200">
               Allow Memory Context in AI Prompts
@@ -645,11 +645,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) =>
               onUpdateSettings({ shareMemoryWithAI: e.target.checked })
             }
-            className="h-5 w-5 accent-sky-400"
+            className="h-5 w-5 accent-teal-400"
           />
         </label>
 
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-slate-800/80 pt-3">
+        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
           <div>
             <span className="text-sm font-medium text-slate-200">
               Require Prompt Before Vision Image Upload
@@ -664,7 +664,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) =>
               onUpdateSettings({ allowVisionUploads: !e.target.checked })
             }
-            className="h-5 w-5 accent-sky-400"
+            className="h-5 w-5 accent-teal-400"
           />
         </label>
       </div>
@@ -688,7 +688,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="divide-y divide-slate-800/80 text-xs">
+          <div className="divide-y divide-white/[0.08] text-xs">
             {permissions.map((p) => (
               <div key={p.id} className="flex items-center justify-between py-2">
                 <span className="text-slate-300">{p.label}</span>
@@ -770,7 +770,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           )}
 
-          <div className="flex items-start gap-2 rounded-xl bg-[#060B16]/75 p-3 text-[11px] leading-relaxed text-slate-400">
+          <div className="flex items-start gap-2 rounded-xl bg-black/25 p-3 text-[11px] leading-relaxed text-slate-400">
             <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
             <span>
               In Chrome on Android, tap the menu and choose &quot;Add to home screen&quot; → &quot;Install&quot; to run NEXUS full-screen. When running as the compiled APK, use the buttons above to open Android App Info, Overlay, or Accessibility settings directly.
@@ -858,7 +858,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             }}
             placeholder={DEFAULT_HOSTED_SERVER_URL}
             aria-label="APK Backend Server URL"
-            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="h-11 flex-1 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
           />
           <button
             type="button"
@@ -899,7 +899,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {serverTestNote && (
-          <p className="text-xs text-sky-200 bg-[#060B16]/80 rounded-xl px-3 py-2 border border-slate-800">
+          <p className="text-xs text-sky-200 bg-black/25 rounded-xl px-3 py-2 border border-white/[0.08]">
             {serverTestNote}
           </p>
         )}

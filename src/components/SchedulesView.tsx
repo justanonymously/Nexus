@@ -82,7 +82,7 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
         <button
           type="button"
           onClick={onRequestNotificationPermission}
-          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/80 px-3.5 text-xs font-medium text-slate-200 hover:border-sky-400/50"
+          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-white/12 bg-slate-900/80 px-3.5 text-xs font-medium text-slate-200 hover:border-sky-400/50"
         >
           <Bell className="h-4 w-4 text-sky-400" aria-hidden="true" />
           <span>
@@ -115,13 +115,13 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
             placeholder="Reminder title (e.g. Call Alex)"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:col-span-2"
+            className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none sm:col-span-2"
           />
           <select
             value={repeat}
             onChange={(e) => setRepeat(e.target.value as RepeatRule)}
             aria-label="Repeat frequency"
-            className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+            className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
           >
             <option value="once">One-time</option>
             <option value="daily">Daily</option>
@@ -137,14 +137,14 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
             value={dueLocal}
             onChange={(e) => setDueLocal(e.target.value)}
             aria-label="Due date and time"
-            className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+            className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 focus:border-teal-300/60 focus:outline-none"
           />
           <input
             type="text"
             placeholder="Optional note"
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            className="h-11 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none sm:col-span-2"
+            className="h-11 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none sm:col-span-2"
           />
         </div>
 
@@ -176,7 +176,7 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
               return (
                 <div
                   key={rem.id}
-                  className="flex flex-col gap-3 rounded-xl border border-slate-800/90 bg-[#060B16]/75 p-3.5 sm:flex-row sm:items-center sm:justify-between"
+                  className="flex flex-col gap-3 rounded-xl border border-white/[0.08] bg-black/25 p-3.5 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -253,7 +253,7 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
             {completedReminders.map((rem) => (
               <div
                 key={rem.id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/70 bg-[#060B16]/50 px-3.5 py-2.5 text-xs text-slate-400"
+                className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-black/25 px-3.5 py-2.5 text-xs text-slate-400"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-sky-400/70" aria-hidden="true" />
@@ -273,7 +273,7 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
         </div>
       )}
 
-      <div className="flex items-start gap-2.5 rounded-xl border border-slate-800/80 bg-[#060B16]/70 p-3.5 text-xs leading-relaxed text-slate-400">
+      <div className="flex items-start gap-2.5 rounded-xl border border-white/[0.08] bg-black/25 p-3.5 text-xs leading-relaxed text-slate-400">
         <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
         <span>
           Reminders fire live in-app banners, spoken voice cues, and browser Notifications while NEXUS is open. Guaranteed wake-up alarms when the app is completely closed on ColorOS 17 will use Android <code className="text-slate-300">AlarmManager</code> / <code className="text-slate-300">WorkManager</code> in the APK build.

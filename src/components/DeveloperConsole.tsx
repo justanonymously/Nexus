@@ -80,7 +80,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
           type="button"
           onClick={onRefresh}
           disabled={isRefreshing}
-          className="flex min-h-[42px] items-center gap-2 rounded-lg border border-cyan-400/35 bg-[#030814]/90 px-4 py-2 text-xs font-medium text-cyan-100 transition-colors hover:border-amber-400/60 hover:text-amber-100 disabled:opacity-50"
+          className="flex min-h-[42px] items-center gap-2 rounded-full border border-white/10 bg-white/[0.05] px-4 py-2 text-xs font-medium text-teal-100 transition-colors hover:border-teal-300/40 hover:bg-white/[0.08] disabled:opacity-50"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
@@ -91,12 +91,12 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
       </div>
 
       {/* Top diagnostic status cards */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        <div className="nexus-panel rounded-xl p-4">
+      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+        <div className="nexus-panel rounded-2xl p-4.5">
           <p className="text-xs text-slate-400">Connection Status</p>
           <div className="mt-2 flex items-center gap-2">
             {isOnline ? (
-              <CheckCircle2 className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+              <CheckCircle2 className="h-4 w-4 text-teal-300" aria-hidden="true" />
             ) : (
               <XCircle className="h-4 w-4 text-amber-400" aria-hidden="true" />
             )}
@@ -110,11 +110,11 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
           </p>
         </div>
 
-        <div className="nexus-panel rounded-xl p-4">
+        <div className="nexus-panel rounded-2xl p-4.5">
           <p className="text-xs text-slate-400">AI Model & Backend</p>
           <div className="mt-2 flex items-center gap-2">
             {serverStatus?.serverOnline ? (
-              <Activity className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+              <Activity className="h-4 w-4 text-teal-300" aria-hidden="true" />
             ) : (
               <ShieldAlert className="h-4 w-4 text-red-400" aria-hidden="true" />
             )}
@@ -133,7 +133,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
           </p>
         </div>
 
-        <div className="nexus-panel rounded-xl p-4">
+        <div className="nexus-panel rounded-2xl p-4.5">
           <p className="text-xs text-slate-400">Service Availability</p>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="font-mono-tabular text-base font-semibold text-amber-200">
@@ -142,7 +142,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
                 : 'All Systems Active'}
             </span>
             {telemetry?.batteryCharging && (
-              <span className="text-xs text-cyan-300">Charging</span>
+              <span className="text-xs text-teal-300">Charging</span>
             )}
           </div>
           <p className="mt-1.5 text-xs text-slate-400">
@@ -153,11 +153,11 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
       </div>
 
       {/* Permission table */}
-      <div className="nexus-panel rounded-xl p-4 sm:p-5">
+      <div className="nexus-panel rounded-3xl p-4 sm:p-5">
         <h3 className="font-display text-sm font-semibold text-slate-50">
           Permission Status & Native Android Boundaries
         </h3>
-        <div className="mt-3 divide-y divide-slate-800/80">
+        <div className="mt-3 divide-y divide-white/[0.08]">
           {permissions.map((perm) => (
             <div
               key={perm.id}
@@ -177,7 +177,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
                 <span
                   className={`text-xs font-medium capitalize ${
                     perm.state === 'granted'
-                      ? 'text-sky-300'
+                      ? 'text-teal-300'
                       : perm.state === 'denied'
                         ? 'text-red-300'
                         : perm.state === 'native-only'
@@ -192,7 +192,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
                   <button
                     type="button"
                     onClick={() => onTestPermission(perm.id)}
-                    className="min-h-[36px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
+                    className="min-h-[36px] rounded-full border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-teal-300/45 hover:text-teal-200 transition-colors"
                   >
                     Request
                   </button>
@@ -204,8 +204,8 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
       </div>
 
       {/* Diagnostic Event & Error Logs */}
-      <div className="nexus-panel rounded-2xl p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+      <div className="nexus-panel rounded-3xl p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
           <h3 className="font-display text-sm font-semibold text-slate-100">
             System & Error Logs
           </h3>
@@ -213,7 +213,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
             <button
               type="button"
               onClick={handleExportLogs}
-              className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700/80 px-3 py-1.5 text-xs text-slate-300 hover:border-sky-400/40 hover:text-sky-200 transition-colors"
+              className="flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs text-slate-300 hover:border-teal-300/40 hover:text-teal-200 transition-colors"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Export JSON</span>
@@ -221,7 +221,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
             <button
               type="button"
               onClick={onClearLogs}
-              className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700/80 px-3 py-1.5 text-xs text-slate-300 hover:border-red-400/40 hover:text-red-200 transition-colors"
+              className="flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs text-slate-300 hover:border-red-400/40 hover:text-red-200 transition-colors"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Clear</span>
@@ -238,7 +238,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
             {logs.map((entry) => (
               <div
                 key={entry.id}
-                className="flex flex-col gap-1 rounded-xl bg-[#060B16]/75 px-3 py-2 text-xs sm:flex-row sm:items-baseline sm:gap-3"
+                className="flex flex-col gap-1 rounded-2xl border border-white/[0.06] bg-black/25 px-3.5 py-2.5 text-xs sm:flex-row sm:items-baseline sm:gap-3"
               >
                 <span className="font-mono-tabular text-[11px] text-slate-500 shrink-0">
                   {entry.timestamp}
@@ -249,7 +249,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
                       ? 'text-red-400'
                       : entry.level === 'warn'
                         ? 'text-amber-300'
-                        : 'text-sky-400'
+                        : 'text-teal-300'
                   }`}
                 >
                   {entry.level}

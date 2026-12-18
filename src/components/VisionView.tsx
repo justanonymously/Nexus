@@ -288,7 +288,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/80 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
+            className="flex min-h-[44px] items-center gap-2 rounded-xl border border-white/12 bg-slate-900/80 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-sky-200 transition-colors"
           >
             <ImagePlus className="h-4 w-4 text-sky-400" aria-hidden="true" />
             <span>Choose from Gallery</span>
@@ -314,7 +314,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
 
       {cameraOpen && (
         <div className="nexus-panel rounded-2xl p-4 space-y-3">
-          <div className="overflow-hidden rounded-xl border border-slate-800 bg-black">
+          <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-black">
             <video
               ref={videoRef}
               playsInline
@@ -361,7 +361,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
           </div>
 
           {image ? (
-            <div className="relative overflow-hidden rounded-xl border border-slate-800 bg-[#060B16]">
+            <div className="relative overflow-hidden rounded-xl border border-white/[0.08] bg-[#141A22]">
               <img
                 src={image.dataUrl}
                 alt="Selected for NEXUS Vision analysis"
@@ -381,7 +381,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
               </button>
             </div>
           ) : (
-            <div className="flex min-h-[210px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-700/80 bg-[#060B16]/60 p-6 text-center">
+            <div className="flex min-h-[210px] flex-col items-center justify-center rounded-xl border border-dashed border-white/12 bg-black/25 p-6 text-center">
               <Eye className="h-8 w-8 text-sky-400/70" aria-hidden="true" />
               <p className="mt-2 text-sm font-medium text-slate-200">
                 No image selected yet
@@ -405,7 +405,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
                   className={`min-h-[38px] rounded-xl border px-3 text-xs font-medium transition-colors ${
                     prompt === preset.prompt
                       ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
-                      : 'border-slate-800 bg-[#060B16]/70 text-slate-300 hover:border-slate-700'
+                      : 'border-white/[0.08] bg-black/25 text-slate-300 hover:border-slate-700'
                   }`}
                 >
                   {preset.label}
@@ -427,7 +427,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="Ask about text, objects, receipts, signs, or anything in the photo..."
-              className="w-full rounded-xl border border-slate-700/80 bg-[#060B16]/90 p-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              className="w-full rounded-xl border border-white/12 bg-black/25 p-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
             />
           </div>
 
@@ -467,7 +467,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
           )}
 
           {analysisText && (
-            <div className="rounded-xl border border-slate-800 bg-[#060B16]/85 p-4 space-y-3">
+            <div className="rounded-xl border border-white/[0.08] bg-black/25 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-sky-300">
                   NEXUS Vision Analysis
@@ -524,7 +524,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
               </h3>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#060B16]/85 p-3.5 text-xs space-y-1.5 text-slate-300">
+            <div className="rounded-xl border border-white/[0.08] bg-black/25 p-3.5 text-xs space-y-1.5 text-slate-300">
               <p>
                 NEXUS will send your compressed image ({image.width}×{image.height},{' '}
                 {image.sizeKb} KB JPEG) to the server-proxied{' '}
@@ -541,7 +541,7 @@ export const VisionView: React.FC<VisionViewProps> = ({
                 type="checkbox"
                 checked={rememberConsent}
                 onChange={(e) => setRememberConsent(e.target.checked)}
-                className="h-4 w-4 accent-sky-400"
+                className="h-4 w-4 accent-teal-400"
               />
               <span>Remember my approval for future Vision analyses</span>
             </label>

@@ -287,6 +287,113 @@ let sharedAudioEl: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
 let activeTtsAbort: AbortController | null = null;
 
+// Live voice energy tracking for 60fps reactive Core Brain visualization
+let audioCtx: AudioContext | null = null;
+let analyserNode: AnalyserNode | null = null;
+let analyserData: Uint8Array<ArrayBuffer> | null = null;
+let audioSourceConnected = false;
+
+let isSpeakingActive = false;
+let nativeSpeechEndAt = 0;
+let speechStartedAt = 0;
+let speechRateFactor = 1.0;
+let lastBoundaryAt = 0;
+let syllableImpulse = 0;
+let activeWordCount = 0;
+
+function ensureAudioAnalyser(el: HTMLAudioElement): void {
+  if (typeof window === 'undefined' || audioSourceConnected) return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!audioCtx) {
+      audioCtx = new AudioCtx();
+    }
+    if (audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => {
+        // Ignore autoplay resume errors
+      });
+    }
+    if (!analyserNode) {
+      analyserNode = audioCtx.createAnalyser();
+      analyserNode.fftSize = 64;
+      analyserNode.smoothingTimeConstant = 0.72;
+      analyserData = new Uint8Array(new ArrayBuffer(analyserNode.frequencyBinCount));
+    }
+    const source = audioCtx.createMediaElementSource(el);
+    source.connect(analyserNode);
+    analyserNode.connect(audioCtx.destination);
+    audioSourceConnected = true;
+  } catch {
+    // Web Audio tap is optional; cadence envelope remains active as fallback
+  }
+}
+
+function beginSpeechEnvelope(text: string, rate: number): void {
+  isSpeakingActive = true;
+  speechStartedAt = performance.now();
+  speechRateFactor = Math.max(0.65, Math.min(1.5, rate || 1.0));
+  activeWordCount = Math.max(1, text.split(/\s+/).filter(Boolean).length);
+  syllableImpulse = 0.92;
+  lastBoundaryAt = speechStartedAt;
+}
+
+function endSpeechEnvelope(): void {
+  isSpeakingActive = false;
+  nativeSpeechEndAt = 0;
+  syllableImpulse = 0;
+}
+
+export function getCurrentVoiceEnergy(): number {
+  const now = performance.now();
+
+  if (
+    sharedAudioEl &&
+    !sharedAudioEl.paused &&
+    !sharedAudioEl.ended &&
+    sharedAudioEl.currentTime > 0 &&
+    analyserNode &&
+    analyserData
+  ) {
+    try {
+      analyserNode.getByteFrequencyData(analyserData);
+      let sum = 0;
+      const bins = Math.min(16, analyserData.length);
+      for (let i = 0; i < bins; i++) {
+        sum += analyserData[i] ?? 0;
+      }
+      const avg = sum / Math.max(1, bins) / 255;
+      const boosted = Math.min(1, avg * 1.95);
+      if (boosted > 0.04) {
+        return boosted;
+      }
+    } catch {
+      // Fallback to cadence below
+    }
+  }
+
+  const nativeActive = nativeSpeechEndAt > Date.now();
+  if (!isSpeakingActive && !nativeActive) {
+    return 0;
+  }
+
+  const elapsedSec = Math.max(0, (now - speechStartedAt) / 1000);
+  const sinceBoundary = Math.max(0, (now - lastBoundaryAt) / 1000);
+  const decayedImpulse = syllableImpulse * Math.exp(-sinceBoundary * 5.2);
+
+  // Realistic multi-syllable speech cadence modulation
+  const syllableRate = (3.4 + (activeWordCount % 3) * 0.45) * speechRateFactor;
+  const phraseWave =
+    0.5 +
+    0.28 * Math.sin(elapsedSec * syllableRate * Math.PI) +
+    0.16 * Math.sin(elapsedSec * (syllableRate * 1.73) * Math.PI + 0.9) +
+    0.12 * Math.cos(elapsedSec * 2.1);
+
+  return Math.min(1, Math.max(0.18, phraseWave * 0.72 + decayedImpulse * 0.48));
+}
+
 // Tiny 1-sample silent WAV so Android Chrome unlocks the Audio element on user tap
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
@@ -382,6 +489,7 @@ export function pickPreferredVoice(
 }
 
 export function stopSpeaking(): void {
+  endSpeechEnvelope();
   if (activeTtsAbort) {
     activeTtsAbort.abort();
     activeTtsAbort = null;
@@ -408,16 +516,26 @@ export function stopSpeaking(): void {
   stopNativeTts();
 }
 
-function speakWithDeviceTts(cleaned: string, options: SpeakOptions): boolean {
+function speakWithDeviceTts(
+  cleaned: string,
+  options: SpeakOptions & { flush?: boolean }
+): boolean {
+  const flush = options.flush !== false;
   if (isNativeTtsAvailable()) {
-    const rate = Math.min(1.5, Math.max(0.6, options.rate || 0.98));
+    const rate = Math.min(1.5, Math.max(0.6, options.rate || 1.02));
     const pitch = Math.min(1.4, Math.max(0.5, options.pitch || 0.78));
-    const started = speakNativeTts(cleaned, rate, pitch);
+    const started = speakNativeTts(cleaned, rate, pitch, flush);
     if (started) {
+      const durationMs = Math.min(12_000, Math.max(850, Math.round((cleaned.length * 58) / rate)));
+      beginSpeechEnvelope(cleaned, rate);
+      nativeSpeechEndAt = Date.now() + durationMs;
       options.onStart?.();
       window.setTimeout(() => {
+        if (Date.now() >= nativeSpeechEndAt - 40) {
+          endSpeechEnvelope();
+        }
         options.onEnd?.();
-      }, Math.min(12_000, Math.max(1200, cleaned.length * 65)));
+      }, durationMs);
       return true;
     }
   }
@@ -428,11 +546,13 @@ function speakWithDeviceTts(cleaned: string, options: SpeakOptions): boolean {
   }
 
   try {
-    window.speechSynthesis.cancel();
+    if (flush) {
+      window.speechSynthesis.cancel();
+    }
     const utterance = new SpeechSynthesisUtterance(cleaned);
     utterance.lang = options.language || 'en-US';
-    utterance.rate = Math.min(1.6, Math.max(0.6, options.rate || 0.98));
-    utterance.pitch = Math.min(1.4, Math.max(0.45, options.pitch || 0.76));
+    utterance.rate = Math.min(1.6, Math.max(0.6, options.rate || 1.02));
+    utterance.pitch = Math.min(1.4, Math.max(0.45, options.pitch || 0.78));
 
     const voices = getAvailableVoices();
     const chosen = pickPreferredVoice(
@@ -445,9 +565,20 @@ function speakWithDeviceTts(cleaned: string, options: SpeakOptions): boolean {
       utterance.voice = chosen;
     }
 
-    utterance.onstart = () => options.onStart?.();
-    utterance.onend = () => options.onEnd?.();
+    utterance.onstart = () => {
+      beginSpeechEnvelope(cleaned, utterance.rate);
+      options.onStart?.();
+    };
+    utterance.onboundary = () => {
+      syllableImpulse = 0.96;
+      lastBoundaryAt = performance.now();
+    };
+    utterance.onend = () => {
+      endSpeechEnvelope();
+      options.onEnd?.();
+    };
     utterance.onerror = (ev) => {
+      endSpeechEnvelope();
       if (ev.error === 'interrupted' || ev.error === 'canceled') {
         options.onEnd?.();
         return;
@@ -458,6 +589,7 @@ function speakWithDeviceTts(cleaned: string, options: SpeakOptions): boolean {
     window.speechSynthesis.speak(utterance);
     return true;
   } catch (err) {
+    endSpeechEnvelope();
     options.onError?.(
       err instanceof Error ? err.message : 'Unable to play spoken response.'
     );
@@ -475,7 +607,7 @@ async function speakWithGeminiMale(
   const style =
     options.voiceProfile === 'synthetic-robotic'
       ? 'Deep, measured, calm synthetic robotic male AI assistant'
-      : 'Calm, refined, slightly synthetic male AI assistant like JARVIS';
+      : 'Calm, refined, slightly synthetic male AI assistant';
 
   try {
     const res = await fetch(apiUrl('/api/voice/tts'), {
@@ -500,6 +632,7 @@ async function speakWithGeminiMale(
     if (!sharedAudioEl) {
       sharedAudioEl = new Audio();
     }
+    ensureAudioAnalyser(sharedAudioEl);
     if (activeAudioUrl) {
       URL.revokeObjectURL(activeAudioUrl);
     }
@@ -510,9 +643,11 @@ async function speakWithGeminiMale(
     sharedAudioEl.playbackRate = Math.min(1.4, Math.max(0.75, options.rate || 1.0));
 
     sharedAudioEl.onplay = () => {
+      beginSpeechEnvelope(cleaned, sharedAudioEl?.playbackRate ?? 1.0);
       options.onStart?.();
     };
     sharedAudioEl.onended = () => {
+      endSpeechEnvelope();
       if (activeAudioUrl === url) {
         URL.revokeObjectURL(url);
         activeAudioUrl = null;
@@ -520,12 +655,15 @@ async function speakWithGeminiMale(
       options.onEnd?.();
     };
     sharedAudioEl.onerror = () => {
+      endSpeechEnvelope();
       options.onEnd?.();
     };
 
+    beginSpeechEnvelope(cleaned, options.rate || 1.0);
     options.onStart?.();
     await sharedAudioEl.play();
   } catch (err) {
+    endSpeechEnvelope();
     if (err instanceof DOMException && err.name === 'AbortError') {
       options.onEnd?.();
       return;
@@ -556,7 +694,7 @@ export function speakText(options: SpeakOptions): boolean {
   stopSpeaking();
 
   const useGeminiMale =
-    (options.ttsEngine ?? 'gemini-male') === 'gemini-male' &&
+    (options.ttsEngine ?? 'device-tts') === 'gemini-male' &&
     (typeof navigator === 'undefined' || navigator.onLine);
 
   if (useGeminiMale) {
@@ -564,5 +702,82 @@ export function speakText(options: SpeakOptions): boolean {
     return true;
   }
 
-  return speakWithDeviceTts(cleaned, options);
+  return speakWithDeviceTts(cleaned, { ...options, flush: true });
+}
+
+export function createStreamingSpeechController(
+  baseOptions: Omit<SpeakOptions, 'text'>
+): {
+  pushDelta: (delta: string) => void;
+  finish: (fullText: string) => void;
+  cancel: () => void;
+} {
+  let buffer = '';
+  let sentFirstChunk = false;
+  let cancelled = false;
+  const isDeviceInstant = (baseOptions.ttsEngine ?? 'device-tts') !== 'gemini-male';
+
+  const emitChunk = (rawChunk: string) => {
+    if (cancelled) return;
+    const cleaned = sanitizeForSpeech(rawChunk);
+    if (!cleaned || cleaned.length < 3) return;
+    const flush = !sentFirstChunk;
+    sentFirstChunk = true;
+    beginSpeechEnvelope(cleaned, baseOptions.rate || 1.02);
+    if (flush) {
+      baseOptions.onStart?.();
+    }
+    speakWithDeviceTts(cleaned, {
+      ...baseOptions,
+      text: cleaned,
+      flush,
+      onStart: flush ? baseOptions.onStart : undefined,
+      onEnd: undefined,
+    });
+  };
+
+  return {
+    pushDelta: (delta: string) => {
+      if (cancelled || !isDeviceInstant) return;
+      buffer += delta;
+      // Flush complete sentences immediately while Gemini keeps streaming
+      let match: RegExpExecArray | null;
+      while ((match = /^([\s\S]*?(?:[.!?]+|\n+))\s+([\s\S]*)$/.exec(buffer)) !== null) {
+        const sentence = match[1];
+        const rest = match[2];
+        if (sentence.trim().length >= 8) {
+          emitChunk(sentence);
+          buffer = rest;
+        } else {
+          break;
+        }
+      }
+    },
+    finish: (fullText: string) => {
+      if (cancelled) return;
+      if (!isDeviceInstant) {
+        speakText({ ...baseOptions, text: fullText });
+        return;
+      }
+      if (buffer.trim()) {
+        emitChunk(buffer);
+        buffer = '';
+      }
+      if (!sentFirstChunk && fullText.trim()) {
+        speakText({ ...baseOptions, text: fullText });
+        return;
+      }
+      window.setTimeout(() => {
+        if (!cancelled) {
+          endSpeechEnvelope();
+          baseOptions.onEnd?.();
+        }
+      }, 950);
+    },
+    cancel: () => {
+      cancelled = true;
+      buffer = '';
+      endSpeechEnvelope();
+    },
+  };
 }

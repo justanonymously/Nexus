@@ -255,9 +255,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.resumeTimers()
+        }
         if (::rootContainer.isInitialized) {
             ViewCompat.requestApplyInsets(rootContainer)
         }
+    }
+
+    override fun onPause() {
+        // Keep JS timers active while Accessibility Live Monitor or Screen Agent operates over other apps
+        if (::webView.isInitialized && !NexusAccessibilityService.liveMonitorEnabled) {
+            webView.onPause()
+        }
+        super.onPause()
     }
 
     override fun onDestroy() {

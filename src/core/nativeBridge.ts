@@ -30,6 +30,7 @@ export interface NativeDeviceInfo {
   storageManageGranted?: boolean;
   airGesturesArmed?: boolean;
   sentryArmed?: boolean;
+  liveMonitorEnabled?: boolean;
 }
 
 export type SystemSettingsScreen =
@@ -126,6 +127,9 @@ interface NexusNativeInterface {
   startMacroRecording?: () => boolean;
   stopMacroRecordingJson?: () => string;
   isMacroRecording?: () => boolean;
+  clearBackgroundTasks?: () => boolean;
+  setLiveMonitorEnabled?: (enabled: boolean) => boolean;
+  isLiveMonitorEnabled?: () => boolean;
   isNotificationListenerEnabled?: () => boolean;
   openNotificationListenerSettings?: () => boolean;
   getEmailNotifications?: () => string;
@@ -155,6 +159,7 @@ interface NexusNativeInterface {
   hasRuntimePermission?: (permissionType: string) => boolean;
   isNativeTtsAvailable?: () => boolean;
   speakNative?: (text: string, rate: number, pitch: number) => boolean;
+  speakNativeQueued?: (text: string, rate: number, pitch: number, flush: boolean) => boolean;
   stopNativeSpeech?: () => void;
   scheduleNativeAlarm?: (
     id: string,
@@ -646,12 +651,19 @@ export function isNativeTtsAvailable(): boolean {
 export function speakNativeTts(
   text: string,
   rate = 0.98,
-  pitch = 0.78
+  pitch = 0.78,
+  flush = true
 ): boolean {
   const bridge = getBridge();
-  if (!bridge?.speakNative) return false;
+  if (!bridge) return false;
   try {
-    return Boolean(bridge.speakNative(text, rate, pitch));
+    if (bridge.speakNativeQueued) {
+      return Boolean(bridge.speakNativeQueued(text, rate, pitch, flush));
+    }
+    if (bridge.speakNative) {
+      return Boolean(bridge.speakNative(text, rate, pitch));
+    }
+    return false;
   } catch {
     return false;
   }
@@ -772,6 +784,36 @@ export function isMacroRecordingNative(): boolean {
   if (!bridge?.isMacroRecording) return false;
   try {
     return Boolean(bridge.isMacroRecording());
+  } catch {
+    return false;
+  }
+}
+
+export function clearBackgroundTasksNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.clearBackgroundTasks) return false;
+  try {
+    return Boolean(bridge.clearBackgroundTasks());
+  } catch {
+    return false;
+  }
+}
+
+export function setLiveMonitorEnabledNative(enabled: boolean): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setLiveMonitorEnabled) return false;
+  try {
+    return Boolean(bridge.setLiveMonitorEnabled(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export function isLiveMonitorEnabledNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isLiveMonitorEnabled) return false;
+  try {
+    return Boolean(bridge.isLiveMonitorEnabled());
   } catch {
     return false;
   }

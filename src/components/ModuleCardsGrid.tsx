@@ -40,7 +40,7 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({
   return (
     <section aria-label="NEXUS Modules">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="font-display text-base font-semibold tracking-wider text-slate-50">
+        <h2 className="font-display text-base font-semibold tracking-tight text-slate-50">
           Assistant Modules
         </h2>
         <span className="text-xs text-slate-400">
@@ -48,7 +48,7 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({
         </span>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
         {NEXUS_MODULES.map((mod) => {
           const Icon = MODULE_ICONS[mod.id];
           return (
@@ -56,14 +56,14 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({
               key={mod.id}
               type="button"
               onClick={() => onSelectModule(mod.id)}
-              className="nexus-panel-interactive group flex min-h-[116px] flex-col justify-between rounded-xl p-4 text-left focus-visible:outline-2 focus-visible:outline-cyan-400"
+              className="nexus-panel-interactive group flex min-h-[118px] flex-col justify-between rounded-2xl p-4.5 text-left focus-visible:outline-2 focus-visible:outline-teal-400"
             >
               <div className="flex w-full items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-cyan-400/40 bg-cyan-500/10 text-cyan-300 transition-colors group-hover:border-amber-400/70 group-hover:text-amber-200">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-teal-300 transition-colors group-hover:border-teal-300/45 group-hover:bg-teal-400/15 group-hover:text-teal-200">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </div>
-                  <h3 className="font-display text-sm font-semibold tracking-wider text-slate-50">
+                  <h3 className="font-display text-sm font-semibold text-slate-50">
                     {mod.title}
                   </h3>
                 </div>
@@ -82,7 +82,7 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({
                   Stage {mod.stage}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="text-cyan-200/90">{statusLabel(mod)}</span>
+                <span className="text-teal-200/90">{statusLabel(mod)}</span>
               </div>
             </button>
           );

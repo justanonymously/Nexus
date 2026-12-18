@@ -170,6 +170,9 @@ class NexusNativeBridge(
         initTorch()
         initTts()
         setupPowerReceiver()
+        NexusAccessibilityService.screenMonitorListener = { payload ->
+            eventEmitter?.invoke("screen_monitor_tick", payload)
+        }
     }
 
     private fun initTorch() {
@@ -205,7 +208,26 @@ class NexusNativeBridge(
         try {
             tts = TextToSpeech(context.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    tts?.language = Locale.US
+                    val engine = tts
+                    engine?.language = Locale.US
+                    try {
+                        val voices = engine?.voices
+                        if (!voices.isNullOrEmpty()) {
+                            val maleHints = listOf("iom", "iol", "sfg", "tpd", "male", "guy", "daniel", "arthur", "ryan")
+                            val offlineMale = voices.firstOrNull { v ->
+                                !v.isNetworkConnectionRequired &&
+                                    v.locale.language == "en" &&
+                                    maleHints.any { h -> v.name.lowercase().contains(h) }
+                            } ?: voices.firstOrNull { v ->
+                                !v.isNetworkConnectionRequired && v.locale.language == "en"
+                            }
+                            if (offlineMale != null) {
+                                engine.voice = offlineMale
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Keep default voice if voice enumeration is restricted
+                    }
                     ttsReady = true
                 }
             }
@@ -244,6 +266,8 @@ class NexusNativeBridge(
     fun shutdown() {
         isSentryArmedState = false
         isAirGesturesArmedState = false
+        NexusAccessibilityService.setLiveMonitorActive(false)
+        NexusAccessibilityService.screenMonitorListener = null
         try {
             sensorManager?.unregisterListener(sentrySensorListener)
             sensorManager?.unregisterListener(airGestureListener)
@@ -1129,6 +1153,21 @@ class NexusNativeBridge(
         return NexusAccessibilityService.isMacroRecording()
     }
 
+    @JavascriptInterface
+    fun clearBackgroundTasks(): Boolean {
+        return NexusAccessibilityService.clearBackgroundTasks()
+    }
+
+    @JavascriptInterface
+    fun setLiveMonitorEnabled(enabled: Boolean): Boolean {
+        return NexusAccessibilityService.setLiveMonitorActive(enabled)
+    }
+
+    @JavascriptInterface
+    fun isLiveMonitorEnabled(): Boolean {
+        return NexusAccessibilityService.liveMonitorEnabled
+    }
+
     // ---------------------------------------------------------
     // Live Email & SMS Inbox Reader
     // ---------------------------------------------------------
@@ -1613,12 +1652,18 @@ class NexusNativeBridge(
 
     @JavascriptInterface
     fun speakNative(text: String, rate: Float, pitch: Float): Boolean {
+        return speakNativeQueued(text, rate, pitch, true)
+    }
+
+    @JavascriptInterface
+    fun speakNativeQueued(text: String, rate: Float, pitch: Float, flush: Boolean): Boolean {
         val engine = tts ?: return false
         if (!ttsReady || text.isBlank()) return false
         return try {
             engine.setSpeechRate(rate.coerceIn(0.6f, 1.5f))
             engine.setPitch(pitch.coerceIn(0.5f, 1.4f))
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "nexus-${System.currentTimeMillis()}")
+            val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            engine.speak(text, mode, null, "nexus-${System.currentTimeMillis()}")
             true
         } catch (_: Exception) {
             false
@@ -1759,6 +1804,7 @@ class NexusNativeBridge(
                 put("storageManageGranted", hasStorageManagePermission())
                 put("airGesturesArmed", isAirGesturesArmedState)
                 put("sentryArmed", isSentryArmedState)
+                put("liveMonitorEnabled", NexusAccessibilityService.liveMonitorEnabled)
             }.toString()
         } catch (_: Exception) {
             "{}"
