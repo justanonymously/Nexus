@@ -6,6 +6,8 @@ export interface AiTurnContext {
   text: string;
 }
 
+import { recordModelCall } from './modelManager';
+
 export interface StreamChatParams {
   message: string;
   model: GeminiModelId;
@@ -14,6 +16,10 @@ export interface StreamChatParams {
   recentHistory?: AiTurnContext[];
   memoryContext?: string[];
   personaContext?: string;
+  assistantName?: string;
+  personalityTone?: string;
+  responseVerbosity?: string;
+  customInstructions?: string;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
   onMeta?: (meta: { interactionId: string; model: string }) => void;
@@ -39,6 +45,7 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
     );
   }
 
+  const startedAt = Date.now();
   let response: Response;
   try {
     response = await fetch(apiUrl('/api/ai/chat'), {
@@ -53,12 +60,17 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
         recentHistory: params.recentHistory,
         memoryContext: params.memoryContext,
         personaContext: params.personaContext,
+        assistantName: params.assistantName,
+        personalityTone: params.personalityTone,
+        responseVerbosity: params.responseVerbosity,
+        customInstructions: params.customInstructions,
       }),
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
+    recordModelCall(params.model, Date.now() - startedAt, true);
     throw new AiServiceError(
       'NETWORK_ERROR',
       'Could not reach NEXUS backend server. Check your network connection.'
@@ -144,5 +156,6 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
     }
   }
 
+  recordModelCall(params.model, Date.now() - startedAt, false);
   return { interactionId, fullText };
 }

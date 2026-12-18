@@ -16,12 +16,15 @@
   --nexus-text-secondary: #8995a3;
   --nexus-accent-glow: rgba(25, 230, 212, 0.22);
   --nexus-surface-alpha: 0.65;
+  --nexus-glass-blur: 28px;
+  --nexus-border-alpha: 0.11;
+  --nexus-glow-scale: 1;
 }
 
 html,
 body {
   font-family: var(--font-sans);
-  background-color: #0b0f14;
+  background-color: var(--nexus-bg);
   color: #f8fafc;
   overscroll-behavior-y: contain;
 }
@@ -59,9 +62,9 @@ body {
       rgba(34, 46, 58, var(--nexus-surface-alpha)) 0%,
       rgba(15, 21, 28, 0.72) 100%
     );
-  backdrop-filter: blur(28px) saturate(145%);
-  -webkit-backdrop-filter: blur(28px) saturate(145%);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  backdrop-filter: blur(var(--nexus-glass-blur)) saturate(145%);
+  -webkit-backdrop-filter: blur(var(--nexus-glass-blur)) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, var(--nexus-border-alpha));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.18),
     inset 1px 0 0 rgba(255, 255, 255, 0.06),
@@ -85,9 +88,9 @@ body {
       rgba(34, 46, 58, var(--nexus-surface-alpha)) 0%,
       rgba(15, 21, 28, 0.72) 100%
     );
-  backdrop-filter: blur(28px) saturate(145%);
-  -webkit-backdrop-filter: blur(28px) saturate(145%);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  backdrop-filter: blur(var(--nexus-glass-blur)) saturate(145%);
+  -webkit-backdrop-filter: blur(var(--nexus-glass-blur)) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, var(--nexus-border-alpha));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.18),
     inset 1px 0 0 rgba(255, 255, 255, 0.06),
@@ -226,6 +229,51 @@ body {
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* True OLED / AMOLED mode */
+html.theme-amoled,
+html.theme-amoled body {
+  background-color: #000000;
+  color: #f8fafc;
+}
+
+html.theme-amoled .hud-grid-backdrop {
+  background: #000000;
+}
+
+html.theme-amoled .nexus-panel,
+html.theme-amoled .nexus-panel-interactive {
+  background: rgba(10, 12, 16, var(--nexus-surface-alpha));
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, var(--nexus-border-alpha));
+}
+
+/* Light theme mode */
+html.theme-light,
+html.theme-light body {
+  background-color: #f1f5f9;
+  color: #0f172a;
+}
+
+html.theme-light .hud-grid-backdrop {
+  background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 100%);
+}
+
+html.theme-light .nexus-panel,
+html.theme-light .nexus-panel-interactive {
+  background: rgba(255, 255, 255, var(--nexus-surface-alpha));
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+  box-shadow: 0 14px 30px -18px rgba(15, 23, 42, 0.25);
+}
+
+html.theme-light .text-white {
+  color: #0f172a !important;
+}
+
+html.theme-light .text-slate-200,
+html.theme-light .text-slate-300 {
+  color: #334155 !important;
 }
 
 /* Monochrome Black / White / Grey theme preset */

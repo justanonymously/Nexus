@@ -29,6 +29,25 @@ export type ModuleId =
 
 export type AccentPresetId = 'cyan-arc' | 'electric-blue' | 'ice-cobalt' | 'grayscale' | 'smoked-glass';
 export type AnimationIntensity = 'low' | 'balanced' | 'high';
+export type ThemeMode = 'dark' | 'amoled' | 'light' | 'system';
+export type OrbShapePreset = 'sphere' | 'ring' | 'hex' | 'pulse';
+export type CustomizationPresetId = 'jarvis' | 'minimal' | 'cyberpunk' | 'amoled' | 'professional' | 'custom';
+export type PersonalityTone = 'jarvis' | 'analytical' | 'concise' | 'warm' | 'witty';
+export type ResponseVerbosity = 'short' | 'balanced' | 'detailed';
+
+export interface DashboardWidgetConfig {
+  id: 'orb' | 'voice' | 'quick-actions' | 'status' | 'memory-peek' | 'tasks-peek';
+  label: string;
+  visible: boolean;
+  size: 'compact' | 'normal' | 'large';
+}
+
+export interface NexusCustomPreset {
+  id: string;
+  name: string;
+  createdAt: string;
+  settings: Partial<NexusSettings>;
+}
 
 export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 export type ThinkingLevelPreset = 'low' | 'medium' | 'high';
@@ -37,16 +56,37 @@ export type TtsEngineMode = 'gemini-male' | 'device-tts';
 export type GeminiMaleVoice = 'Charon' | 'Fenrir' | 'Puck';
 
 export interface NexusSettings {
+  schemaVersion?: number;
   accentPreset: AccentPresetId;
+  themeMode: ThemeMode;
+  activeCustomPresetId: CustomizationPresetId | string;
+  customPrimaryColor: string;
+  customSecondaryColor: string;
+  customAmberColor: string;
+  customBackgroundColor: string;
+  glassBlurPx: number; // 0 to 40
+  borderOpacity: number; // 0.04 to 0.35
+  glowIntensity: number; // 0 to 1.6
+  orbShape: OrbShapePreset;
+  orbSizeScale: number; // 0.75 to 1.25
+  orbSpeedScale: number; // 0.4 to 1.8
   reducedMotion: boolean;
   animationIntensity: AnimationIntensity;
   coreDensity: 'minimal' | 'standard' | 'detailed';
-  panelOpacity: number; // 0.55 to 0.90
+  panelOpacity: number; // 0.35 to 0.92
   backgroundEnabled: boolean;
   backgroundId: string | null;
   backgroundBlur: number; // 0 to 24 px
   backgroundDim: number; // 0 to 85 %
   backgroundFit: 'cover' | 'contain';
+  assistantName: string;
+  personalityTone: PersonalityTone;
+  responseVerbosity: ResponseVerbosity;
+  customInstructions: string;
+  proactiveEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  dashboardWidgets: DashboardWidgetConfig[];
   selectedModel: GeminiModelId;
   thinkingLevel: ThinkingLevelPreset;
   ttsEngine: TtsEngineMode;
@@ -62,6 +102,7 @@ export interface NexusSettings {
   continuousVoiceMode: boolean;
   requireConfirmationForActions: boolean;
   shareMemoryWithAI: boolean;
+  autoLearnMemories: boolean;
   allowVisionUploads: boolean;
   developerDiagnosticsEnabled: boolean;
 }
@@ -133,7 +174,19 @@ export type MemoryCategory =
   | 'vision'
   | 'shortcut'
   | 'roblox'
-  | 'macro';
+  | 'macro'
+  | 'behavioral'
+  | 'goal'
+  | 'project'
+  | 'skill'
+  | 'procedural'
+  | 'app-context'
+  | 'device-context'
+  | 'insight'
+  | 'correction'
+  | 'workflow'
+  | 'short-term'
+  | 'event';
 
 export interface MemoryEntry {
   id: string;
@@ -141,6 +194,13 @@ export interface MemoryEntry {
   content: string;
   category: MemoryCategory;
   pinned: boolean;
+  importance?: number; // 1-10
+  confidence?: number; // 0-1
+  source?: 'user' | 'auto-learned' | 'correction' | 'import' | 'system';
+  tags?: string[];
+  version?: number;
+  expiresAt?: string;
+  relatedIds?: string[];
   createdAt: string;
   updatedAt: string;
 }

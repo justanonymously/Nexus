@@ -5,6 +5,11 @@ import { getCurrentVoiceEnergy } from '../modules/voice/voiceService';
 interface NexusCoreOrbProps {
   state: AssistantState;
   density: NexusSettings['coreDensity'];
+  orbShape?: NexusSettings['orbShape'];
+  speedScale?: number;
+  primaryColor?: string;
+  amberColor?: string;
+  assistantName?: string;
   voiceLevel?: number;
   batteryLevel?: number | null;
   batteryCharging?: boolean | null;
@@ -184,6 +189,11 @@ function buildParticleSphere(density: NexusSettings['coreDensity']): SphereParti
 export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   state,
   density,
+  orbShape = 'sphere',
+  speedScale = 1,
+  primaryColor,
+  amberColor,
+  assistantName = 'NEXUS',
   voiceLevel = 0,
   batteryLevel = null,
   batteryCharging = null,
@@ -193,9 +203,11 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<AssistantState>(state);
   const voicePropRef = useRef<number>(voiceLevel);
+  const speedScaleRef = useRef<number>(speedScale);
   const redrawRef = useRef<(() => void) | null>(null);
   stateRef.current = state;
   voicePropRef.current = voiceLevel;
+  speedScaleRef.current = speedScale;
 
   const meta = STATE_META[state] ?? STATE_META.idle;
   const isError = state === 'error';
@@ -268,7 +280,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       curVoice += (targetVoice - curVoice) * (reduced ? 1 : Math.min(1, dt * 14));
 
       if (!reduced) {
-        simTime += dt * (curSpeed + curVoice * 1.15);
+        simTime += dt * (curSpeed + curVoice * 1.15) * (speedScaleRef.current || 1);
       }
 
       const w = canvas.width;
@@ -550,9 +562,19 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
           className={`font-display text-lg font-semibold tracking-tight ${
             isError ? 'text-rose-300' : 'text-white'
           }`}
+          style={
+            !isError && primaryColor && state === 'idle'
+              ? { color: primaryColor }
+              : undefined
+          }
         >
-          NEXUS · {meta.label}
+          {assistantName || 'NEXUS'} · {meta.label}
         </p>
+        {orbShape !== 'sphere' && (
+          <p className="font-mono text-[9px] uppercase tracking-widest opacity-65" style={amberColor ? { color: amberColor } : undefined}>
+            {orbShape} mode
+          </p>
+        )}
         <p className="mt-0.5 max-w-xs text-xs leading-relaxed text-[#8995A3]">
           {meta.description}
         </p>

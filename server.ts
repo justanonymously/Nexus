@@ -96,6 +96,10 @@ interface ChatRequestBody {
   recentHistory?: ChatHistoryTurn[];
   memoryContext?: string[];
   personaContext?: string;
+  assistantName?: string;
+  personalityTone?: string;
+  responseVerbosity?: string;
+  customInstructions?: string;
 }
 
 interface VisionRequestBody {
@@ -218,12 +222,40 @@ async function startServer() {
         ? body.personaContext.trim().slice(0, 1800)
         : '';
 
+    const assistantName =
+      typeof body.assistantName === 'string' && body.assistantName.trim()
+        ? body.assistantName.trim().slice(0, 32)
+        : 'NEXUS';
+    const toneGuide =
+      body.personalityTone === 'analytical'
+        ? 'Tone: crisp, analytical, structured, data-first.'
+        : body.personalityTone === 'concise'
+          ? 'Tone: ultra-concise, direct, zero filler.'
+          : body.personalityTone === 'warm'
+            ? 'Tone: calm, supportive, approachable, articulate.'
+            : body.personalityTone === 'witty'
+              ? 'Tone: calm, sharp, subtly witty JARVIS-like banter without wasting words.'
+              : 'Tone: calm, refined, intelligent, subtly witty JARVIS-inspired personal AI assistant.';
+    const lengthGuide =
+      body.responseVerbosity === 'short'
+        ? 'Length: keep responses to 1-2 crisp sentences unless asked for detail.'
+        : body.responseVerbosity === 'detailed'
+          ? 'Length: provide thorough, structured answers with clear steps.'
+          : 'Length: concise and balanced (2-4 crisp sentences or short numbered lines).';
+    const customInstr =
+      typeof body.customInstructions === 'string' && body.customInstructions.trim()
+        ? `Owner Custom Instructions:\n${body.customInstructions.trim().slice(0, 800)}`
+        : '';
+
     const systemInstruction = [
-      'You are NEXUS, a calm, ultra-responsive futuristic personal Android AI assistant.',
-      'All NEXUS systems are active: AI Chat, Voice, Phone & App Control, Memory Vault, Vision, Schedules, Autonomous Screen Agent, Live Screen Monitor, Sensor Watchdog, and Phone Storage Manager.',
+      `You are ${assistantName}, a calm, ultra-responsive futuristic personal Android AI assistant.`,
+      toneGuide,
+      lengthGuide,
+      'All NEXUS systems are active: AI Chat, Voice, Phone & App Control, Memory Vault, Vision, Schedules, Autonomous Screen Agent, Live Screen Monitor, Sensor Watchdog, Multi-Agent Orchestrator, and Phone Storage Manager.',
       'Always reply in crisp, natural plain text sentences (or short 1. 2. numbered lines). NEVER use Markdown asterisks like **bold** or *bullets* so your output reads cleanly on mobile and in spoken voice.',
       'Never claim to have toggled restricted system radios without confirmation unless using explicit Android Accessibility actions.',
-      personaNote ? `NEXUS Evolving Identity & Operator Context:\n${personaNote}` : '',
+      customInstr,
+      personaNote ? `${assistantName} Evolving Identity & Operator Context:\n${personaNote}` : '',
       memoryNotes.length > 0
         ? `User-approved local memory context:\n- ${memoryNotes.join('\n- ')}`
         : '',
@@ -911,6 +943,249 @@ async function startServer() {
         code: classified.code,
         message: classified.message,
       });
+    }
+  });
+
+  // NEXUS 2.0: Automatic Conversational Memory Extractor
+  app.post('/api/ai/memory-extract', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({ code: 'MISSING_KEY', message: 'GEMINI_API_KEY is not configured.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { userMessage?: string; assistantReply?: string; model?: string };
+    const userMessage = typeof body.userMessage === 'string' ? body.userMessage.trim() : '';
+    if (userMessage.length < 8) {
+      res.json({ memories: [] });
+      return;
+    }
+    const memorySchema = {
+      type: 'object',
+      properties: {
+        memories: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              content: { type: 'string' },
+              category: {
+                type: 'string',
+                enum: [
+                  'fact',
+                  'preference',
+                  'behavioral',
+                  'goal',
+                  'project',
+                  'skill',
+                  'procedural',
+                  'app-context',
+                  'device-context',
+                  'insight',
+                  'correction',
+                  'workflow',
+                  'event',
+                ],
+              },
+              importance: { type: 'integer' },
+              confidence: { type: 'number' },
+            },
+            required: ['title', 'content', 'category'],
+          },
+        },
+      },
+      required: ['memories'],
+    };
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: `User said: "${userMessage.slice(0, 1200)}"\nAssistant replied: "${String(body.assistantReply ?? '').slice(0, 800)}"`,
+        system_instruction:
+          'Extract ONLY durable, useful facts, preferences, corrections, goals, projects, or recurring workflows worth saving long-term about the user. Ignore greetings, one-off commands, temporary chit-chat, and never invent facts. If nothing is worth remembering, return {"memories":[]}.',
+        response_format: { type: 'text', mime_type: 'application/json', schema: memorySchema },
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+      });
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{"memories":[]}') as { memories?: unknown[] };
+      res.json({ memories: Array.isArray(parsed.memories) ? parsed.memories.slice(0, 4) : [] });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
+  // NEXUS 2.0: Multi-Agent Goal Orchestrator
+  app.post('/api/ai/orchestrate', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({ code: 'MISSING_KEY', message: 'GEMINI_API_KEY is not configured.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { goal?: string; model?: string; contextHints?: string[] };
+    const goal = typeof body.goal === 'string' ? body.goal.trim() : '';
+    if (!goal) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'Goal is required.' });
+      return;
+    }
+    const requestedModel =
+      typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-3.5-flash-lite';
+    const planSchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              agent: {
+                type: 'string',
+                enum: [
+                  'orchestrator',
+                  'research',
+                  'memory',
+                  'phone',
+                  'planning',
+                  'vision',
+                  'voice',
+                  'coding',
+                  'diagnostic',
+                  'verification',
+                ],
+              },
+              action: { type: 'string' },
+              detail: { type: 'string' },
+            },
+            required: ['agent', 'action', 'detail'],
+          },
+        },
+      },
+      required: ['summary', 'steps'],
+    };
+    try {
+      const ai = getGeminiClient();
+      const hints = Array.isArray(body.contextHints) ? body.contextHints.slice(0, 6).join('\n- ') : '';
+      const interaction = await ai.interactions.create({
+        model: requestedModel,
+        input: `Goal: ${goal.slice(0, 1200)}\n${hints ? `Context Hints:\n- ${hints}` : ''}`,
+        system_instruction:
+          'You are the NEXUS 2.0 Main Orchestrator. Decompose the user goal into 3 to 6 concrete sequential steps assigned to the right specialized agent (planning, memory, phone, research, vision, voice, coding, diagnostic, verification). End with a verification step.',
+        response_format: { type: 'text', mime_type: 'application/json', schema: planSchema },
+        generation_config: { thinking_level: requestedModel === 'gemini-3.5-flash-lite' ? 'minimal' : 'low' },
+        store: false,
+      });
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as { summary?: string; steps?: unknown[] };
+      res.json({
+        summary: parsed.summary || 'Multi-agent plan ready.',
+        steps: Array.isArray(parsed.steps) ? parsed.steps : [],
+      });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
+  // NEXUS 2.0: Self-Evolution Center Source-Level Proposal Analyzer (Repo-Aware)
+  function getProjectFileTree(rootDir: string, maxFiles = 120): string[] {
+    const ignoreDirs = new Set(['node_modules', 'dist', '.git', 'build', '.gradle', 'aistudio']);
+    const results: string[] = [];
+    const walk = (dir: string, relBase: string) => {
+      if (results.length >= maxFiles) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (results.length >= maxFiles) break;
+        if (ignoreDirs.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          walk(full, rel);
+        } else if (/\.(ts|tsx|css|html|json|kt|kts|xml|yml|yaml|md)$/i.test(entry.name)) {
+          results.push(rel);
+        }
+      }
+    };
+    walk(rootDir, '');
+    return results.sort();
+  }
+
+  app.post('/api/ai/evolution-plan', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({ code: 'MISSING_KEY', message: 'GEMINI_API_KEY is not configured.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { prompt?: string; model?: string };
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'Improvement prompt is required.' });
+      return;
+    }
+    const requestedModel =
+      typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-3.5-flash-lite';
+    const repoFiles = getProjectFileTree(__dirname, 120);
+    const repoSet = new Set(repoFiles);
+
+    const evoSchema = {
+      type: 'object',
+      properties: {
+        track: { type: 'string', enum: ['memory', 'personality', 'workflow', 'source-code', 'apk-build'] },
+        summary: { type: 'string' },
+        affectedModules: { type: 'array', items: { type: 'string' } },
+        risks: { type: 'array', items: { type: 'string' } },
+        verificationSteps: { type: 'array', items: { type: 'string' } },
+        patchPreview: { type: 'string' },
+      },
+      required: ['track', 'summary', 'affectedModules', 'risks', 'verificationSteps', 'patchPreview'],
+    };
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: requestedModel,
+        input: [
+          `Requested NEXUS improvement:\n${prompt.slice(0, 1500)}`,
+          `ACTUAL EXISTING REPOSITORY FILES (choose real paths from this list whenever modifying existing code):\n${repoFiles.join('\n')}`,
+        ].join('\n\n'),
+        system_instruction:
+          'You are the NEXUS 2.0 Self-Evolution Coding & Architecture Agent. Classify whether this request is a memory, personality, workflow, source-code, or apk-build update. Use EXACT existing file paths from the repository file list provided. Only invent a new path when creating a brand-new module is truly necessary. Output compatibility risks, verification steps, and a concise reviewable diff preview. Never claim code is already deployed or executed.',
+        response_format: { type: 'text', mime_type: 'application/json', schema: evoSchema },
+        generation_config: { thinking_level: requestedModel === 'gemini-3.5-flash-lite' ? 'minimal' : 'low' },
+        store: false,
+      });
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+        track?: string;
+        summary?: string;
+        affectedModules?: unknown[];
+        risks?: unknown[];
+        verificationSteps?: unknown[];
+        patchPreview?: string;
+      };
+      const allPaths = Array.isArray(parsed.affectedModules)
+        ? parsed.affectedModules.map((p) => String(p).replace(/^\.?\//, '').trim()).filter(Boolean)
+        : [];
+      const existingFiles = allPaths.filter((p) => repoSet.has(p));
+      const proposedNewFiles = allPaths.filter((p) => !repoSet.has(p));
+
+      res.json({
+        track: parsed.track || 'source-code',
+        summary: parsed.summary || 'Proposal generated for controlled review.',
+        affectedModules: allPaths,
+        existingFiles,
+        proposedNewFiles,
+        repoFilesScanned: repoFiles.length,
+        risks: Array.isArray(parsed.risks) ? parsed.risks.map(String) : [],
+        verificationSteps: Array.isArray(parsed.verificationSteps) ? parsed.verificationSteps.map(String) : [],
+        patchPreview: typeof parsed.patchPreview === 'string' ? parsed.patchPreview : '',
+      });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
     }
   });
 

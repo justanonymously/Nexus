@@ -18,6 +18,8 @@ import { AppControlView } from './components/AppControlView';
 import { AppLockModal } from './components/AppLockModal';
 import { BrainDumpModal } from './components/BrainDumpModal';
 import { CodeBlackOverlay } from './components/CodeBlackOverlay';
+import { ControlHubView } from './components/ControlHubView';
+import { CustomizationStudio } from './components/CustomizationStudio';
 import { DeveloperConsole } from './components/DeveloperConsole';
 import { HeaderBar } from './components/HeaderBar';
 import { HomeView } from './components/HomeView';
@@ -120,10 +122,13 @@ import {
 import { createMacro } from './modules/automation/macroService';
 import {
   detectSensitiveAction,
+  evaluateTrustDecision,
   loadAppLockSettings,
   recordAuditLog,
   type PendingCriticalAction,
 } from './modules/safety/safetyGuardrails';
+import { isWithinQuietHours, resolveModelForTask } from './modules/ai/modelManager';
+import { recordTimelineEvent } from './modules/timeline/timelineStore';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useServerHealth } from './hooks/useServerHealth';
 import {
@@ -140,6 +145,7 @@ import {
 import {
   buildMemoryContextForAI,
   createMemoryEntry,
+  extractMemoriesFromTurn,
   loadMemories,
   persistAllMemories,
 } from './modules/memory/memoryService';
@@ -160,7 +166,7 @@ import {
   type PushToTalkSession,
 } from './modules/voice/voiceService';
 
-type SecondaryView = 'schedules' | 'vision' | 'appcontrol' | 'console' | null;
+type SecondaryView = 'schedules' | 'vision' | 'appcontrol' | 'console' | 'studio' | 'hub' | null;
 
 const NAV_ITEMS: {
   id: 'home' | 'skills' | 'macros' | 'memory' | 'settings';
@@ -604,13 +610,18 @@ export default function App() {
           return [...due.filter((d) => !seen.has(d.id)), ...current];
         });
 
+        const quietNow =
+          !settings.proactiveEnabled ||
+          isWithinQuietHours(new Date(), settings.quietHoursStart, settings.quietHoursEnd);
+
         for (const rem of due) {
           if (
+            !quietNow &&
             'Notification' in window &&
             Notification.permission === 'granted'
           ) {
             try {
-              new Notification(`NEXUS Reminder: ${rem.title}`, {
+              new Notification(`${settings.assistantName || 'NEXUS'} Reminder: ${rem.title}`, {
                 body: rem.note || 'Scheduled reminder is due now.',
                 icon: '/pwa-192x192.png',
               });
@@ -618,10 +629,24 @@ export default function App() {
               // Ignore notification errors in restricted contexts
             }
           }
-          appendLog('info', 'Schedules', `Reminder due: "${rem.title}"`);
+          appendLog(
+            'info',
+            'Schedules',
+            quietNow
+              ? `Reminder queued silently (quiet hours / proactive muted): "${rem.title}"`
+              : `Reminder due: "${rem.title}"`
+          );
+          recordTimelineEvent({
+            category: 'automation',
+            status: 'success',
+            title: quietNow ? 'Reminder queued (quiet hours)' : 'Reminder triggered',
+            summary: rem.title,
+            source: 'Schedules',
+            metadata: { quietHoursSuppressed: quietNow },
+          });
         }
 
-        if (settings.autoSpeakResponses) {
+        if (settings.autoSpeakResponses && !quietNow) {
           const first = due[0];
           speakText({
             text: `Reminder due: ${first.title}.`,
@@ -648,8 +673,12 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [
     appendLog,
+    settings.assistantName,
     settings.autoSpeakResponses,
     settings.geminiVoice,
+    settings.proactiveEnabled,
+    settings.quietHoursEnd,
+    settings.quietHoursStart,
     settings.selectedVoiceURI,
     settings.speechLanguage,
     settings.ttsEngine,
@@ -728,6 +757,14 @@ export default function App() {
       void persistAllMemories(next);
       return next;
     });
+    recordTimelineEvent({
+      category: 'memory',
+      status: 'success',
+      title: 'Memory created',
+      summary: `${entry.category}: ${entry.title}`,
+      source: 'MemoryVault',
+      metadata: { memoryId: entry.id, category: entry.category, pinned: entry.pinned },
+    });
   };
 
   const handleUpdateMemory = (updated: MemoryEntry) => {
@@ -736,6 +773,14 @@ export default function App() {
       void persistAllMemories(next);
       return next;
     });
+    recordTimelineEvent({
+      category: 'memory',
+      status: 'success',
+      title: 'Memory updated',
+      summary: `${updated.category}: ${updated.title}`,
+      source: 'MemoryVault',
+      metadata: { memoryId: updated.id, category: updated.category },
+    });
   };
 
   const handleDeleteMemory = (id: string) => {
@@ -743,6 +788,14 @@ export default function App() {
       const next = prev.filter((m) => m.id !== id);
       void persistAllMemories(next);
       return next;
+    });
+    recordTimelineEvent({
+      category: 'memory',
+      status: 'success',
+      title: 'Memory deleted',
+      summary: `Removed record ${id}`,
+      source: 'MemoryVault',
+      metadata: { memoryId: id },
     });
   };
 
@@ -926,7 +979,16 @@ export default function App() {
       if (!cmd) return;
 
       const lower = cmd.toLowerCase();
+      const cmdStart = Date.now();
       recordActivityEvent('interaction');
+      recordTimelineEvent({
+        category: 'command',
+        status: 'success',
+        title: 'User command received',
+        summary: cmd,
+        source: 'CommandBar',
+        metadata: { charCount: cmd.length },
+      });
       setCommandHistory((prev) => [...prev.slice(-19), { role: 'user', text: cmd }]);
 
       // Offline-first local skills (always work without backend server)
@@ -939,6 +1001,14 @@ export default function App() {
         const res = executeHardwareSkill(action);
         setCoreState(res.success ? 'success' : 'error');
         recordActivityEvent(res.success ? 'success' : 'failure');
+        recordTimelineEvent({
+          category: 'tool',
+          status: res.success ? 'success' : 'failure',
+          title: `Hardware tool: ${action}`,
+          summary: res.message,
+          source: 'LocalSkill',
+          durationMs: Date.now() - cmdStart,
+        });
         appendLog('info', 'LocalSkill', res.message);
         speakConfirmation(res.message);
         return;
@@ -1028,6 +1098,14 @@ export default function App() {
         const msg = ok ? `Launched ${appName}.` : `Could not launch "${appName}".`;
         setCoreState(ok ? 'success' : 'error');
         recordActivityEvent(ok ? 'success' : 'failure');
+        recordTimelineEvent({
+          category: 'device',
+          status: ok ? 'success' : 'failure',
+          title: `App launch: ${appName}`,
+          summary: msg,
+          source: 'AppLaunch',
+          durationMs: Date.now() - cmdStart,
+        });
         appendLog(ok ? 'info' : 'warn', 'AppLaunch', msg);
         speakConfirmation(msg);
         return;
@@ -1045,29 +1123,93 @@ export default function App() {
 
       setCoreState('thinking');
       const controller = new AbortController();
+      const routed = resolveModelForTask('chat', settings.selectedModel);
+      let usedModel = routed.model;
+      let usedFallback = false;
       try {
-        const result = await streamGeminiChat({
-          message: cmd,
-          model: settings.selectedModel,
-          thinkingLevel: settings.thinkingLevel,
-          memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
-          personaContext: buildProfileContextString(nexusProfile),
-          signal: controller.signal,
-          onDelta: () => {
-            // Final fullText is rendered and spoken on completion
-          },
-        });
+        let result;
+        try {
+          result = await streamGeminiChat({
+            message: cmd,
+            model: routed.model,
+            thinkingLevel: settings.thinkingLevel,
+            memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
+            personaContext: buildProfileContextString(nexusProfile),
+            assistantName: settings.assistantName,
+            personalityTone: settings.personalityTone,
+            responseVerbosity: settings.responseVerbosity,
+            customInstructions: settings.customInstructions,
+            signal: controller.signal,
+            onDelta: () => {},
+          });
+        } catch (primaryErr) {
+          usedModel = routed.fallback;
+          usedFallback = true;
+          appendLog('warn', 'ModelRouter', `Primary ${routed.model} failed — retrying fallback ${routed.fallback}.`);
+          result = await streamGeminiChat({
+            message: cmd,
+            model: routed.fallback,
+            thinkingLevel: settings.thinkingLevel,
+            memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
+            personaContext: buildProfileContextString(nexusProfile),
+            assistantName: settings.assistantName,
+            personalityTone: settings.personalityTone,
+            responseVerbosity: settings.responseVerbosity,
+            customInstructions: settings.customInstructions,
+            signal: controller.signal,
+            onDelta: () => {},
+          });
+          void primaryErr;
+        }
         const reply = result.fullText.trim() || 'Done.';
         setCoreState('success');
         recordActivityEvent('success');
+        recordTimelineEvent({
+          category: 'ai-response',
+          status: 'success',
+          title: usedFallback ? `AI response (fallback: ${usedModel})` : `AI response (${usedModel})`,
+          summary: reply.slice(0, 240),
+          source: 'ModelRouter',
+          durationMs: Date.now() - cmdStart,
+          metadata: {
+            model: usedModel,
+            usedFallback,
+            memoryContextCount: settings.shareMemoryWithAI ? memoryContext.length : 0,
+          },
+        });
         setLastAssistantReply(reply);
         setCommandHistory((prev) => [...prev.slice(-19), { role: 'nexus', text: reply }]);
         appendLog('info', 'AI', reply.slice(0, 140));
         speakConfirmation(reply);
+        if (settings.autoLearnMemories) {
+          void extractMemoriesFromTurn({
+            userMessage: cmd,
+            assistantReply: reply,
+            model: settings.selectedModel,
+          }).then((learned) => {
+            if (learned.length === 0) return;
+            setMemories((prev) => {
+              const merged = [...learned, ...prev];
+              void persistAllMemories(merged);
+              return merged;
+            });
+            appendLog('info', 'AutoMemory', `Learned ${learned.length} memory item(s) automatically.`);
+          });
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Network error reaching backend.';
         setCoreState('error');
         recordActivityEvent('failure');
+        recordTimelineEvent({
+          category: 'error',
+          status: 'failure',
+          title: 'AI request failed',
+          summary: msg,
+          source: 'ModelRouter',
+          durationMs: Date.now() - cmdStart,
+          errorMessage: msg,
+          metadata: { model: usedModel, usedFallback },
+        });
         setLastAssistantReply(msg);
         appendLog('error', 'AI', msg);
       }
@@ -1078,6 +1220,11 @@ export default function App() {
       memoryContext,
       nexusProfile,
       serverHealth.status,
+      settings.assistantName,
+      settings.autoLearnMemories,
+      settings.customInstructions,
+      settings.personalityTone,
+      settings.responseVerbosity,
       settings.selectedModel,
       settings.shareMemoryWithAI,
       settings.thinkingLevel,
@@ -1089,11 +1236,42 @@ export default function App() {
     (command: string) => {
       const sensitive = detectSensitiveAction(command);
       if (sensitive.sensitive && sensitive.type) {
+        const trustDecision = evaluateTrustDecision({
+          actionType: sensitive.type,
+        });
+
+        if (trustDecision.decision === 'deny') {
+          setCoreState('error');
+          setLastAssistantReply(trustDecision.reason);
+          appendLog('warn', 'TrustPolicy', trustDecision.reason);
+          recordAuditLog({
+            actionType: sensitive.type,
+            title: sensitive.label ?? 'Blocked Action',
+            target: command,
+            status: 'rejected',
+            executedBy: 'user',
+          });
+          return;
+        }
+
+        if (trustDecision.decision === 'allow') {
+          appendLog('info', 'TrustPolicy', trustDecision.reason);
+          recordAuditLog({
+            actionType: sensitive.type,
+            title: sensitive.label ?? 'Preauthorized Action',
+            target: command,
+            status: 'auto-allowed',
+            executedBy: 'user',
+          });
+          void executeQuickCommandCore(command);
+          return;
+        }
+
         setPendingSafetyAction({
           id: `safe-${Date.now()}`,
           type: sensitive.type,
-          title: `Confirm ${sensitive.label ?? 'Sensitive Action'}`,
-          description: `Review and approve executing: "${command}"`,
+          title: `Confirm ${sensitive.label ?? 'Sensitive Action'} (L${trustDecision.level})`,
+          description: trustDecision.reason,
           target: command,
           onConfirm: () => {
             void executeQuickCommandCore(command);
@@ -1103,7 +1281,7 @@ export default function App() {
       }
       void executeQuickCommandCore(command);
     },
-    [executeQuickCommandCore]
+    [appendLog, executeQuickCommandCore]
   );
 
   const handleToggleMic = useCallback(() => {
@@ -1557,6 +1735,30 @@ export default function App() {
               />
             )}
 
+            {secondaryView === 'studio' && (
+              <CustomizationStudio
+                settings={settings}
+                onApply={(next) => {
+                  setSettings(next);
+                  saveSettings(next);
+                  applyThemeVariables(next);
+                  appendLog('info', 'Studio', `Applied customization (${next.activeCustomPresetId}).`);
+                }}
+                onClose={() => setSecondaryView(null)}
+              />
+            )}
+
+            {secondaryView === 'hub' && (
+              <ControlHubView
+                selectedModel={settings.selectedModel}
+                serverOnline={serverHealth.status === 'online'}
+                memoryContext={memoryContext}
+                memories={memories}
+                onClose={() => setSecondaryView(null)}
+                onLogEvent={appendLog}
+              />
+            )}
+
             {!secondaryView && activeNav === 'home' && (
               <HomeView
                 coreState={coreState}
@@ -1595,6 +1797,7 @@ export default function App() {
                   }
                 }
                 settings={settings}
+                memoryCount={memories.length}
                 onNavigate={(section, tab) => handleNavigate(section, tab)}
                 onQuickCommand={handleQuickCommand}
               />
@@ -1655,6 +1858,8 @@ export default function App() {
                 onUpdateSettings={handleUpdateSettings}
                 onResetSettings={handleResetSettings}
                 onNavigateToConsole={() => setSecondaryView('console')}
+                onOpenStudio={() => setSecondaryView('studio')}
+                onOpenControlHub={() => setSecondaryView('hub')}
                 onRefreshServer={() => {
                   void serverHealth.retryNow();
                   void refreshProbes();

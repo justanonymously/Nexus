@@ -79,6 +79,8 @@ interface SettingsViewProps {
   onUpdateSettings: (partial: Partial<NexusSettings>) => void;
   onResetSettings: () => void;
   onNavigateToConsole: () => void;
+  onOpenStudio?: () => void;
+  onOpenControlHub?: () => void;
   onRefreshServer?: () => void;
   onRefreshPermissions?: () => void;
 }
@@ -116,6 +118,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateSettings,
   onResetSettings,
   onNavigateToConsole,
+  onOpenStudio,
+  onOpenControlHub,
   onRefreshServer,
   onRefreshPermissions,
 }) => {
@@ -299,6 +303,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Reset
         </button>
       </div>
+
+      {/* NEXUS 2.0 LAUNCHERS */}
+      {(onOpenStudio || onOpenControlHub) && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {onOpenStudio && (
+            <button
+              type="button"
+              onClick={onOpenStudio}
+              className="nexus-panel-interactive flex items-center justify-between gap-3 rounded-[24px] p-4 text-left"
+            >
+              <div>
+                <p className="font-display text-sm font-bold text-white">Customization Studio</p>
+                <p className="text-[11px] text-[#8995A3]">Themes, orb, widgets, persona & presets</p>
+              </div>
+              <Palette className="h-5 w-5 shrink-0 text-[#19E6D4]" />
+            </button>
+          )}
+          {onOpenControlHub && (
+            <button
+              type="button"
+              onClick={onOpenControlHub}
+              className="nexus-panel-interactive flex items-center justify-between gap-3 rounded-[24px] p-4 text-left"
+            >
+              <div>
+                <p className="font-display text-sm font-bold text-white">NEXUS 2.0 Control Center</p>
+                <p className="text-[11px] text-[#8995A3]">Agents, Evolution, Trust & Models</p>
+              </div>
+              <Cpu className="h-5 w-5 shrink-0 text-[#FF9F1C]" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 1. APPEARANCE */}
       <div className="nexus-panel space-y-4 rounded-[24px] p-5">

@@ -55,6 +55,8 @@ interface HomeViewProps {
   onOpenPermissionSetting: (id: PermissionSnapshot['id']) => void;
   telemetry: DeviceTelemetry;
   settings: NexusSettings;
+  memoryCount?: number;
+  tasksCount?: number;
   onNavigate: (section: NavSection, skillsTab?: string) => void;
   onQuickCommand: (command: string) => void;
 }
@@ -82,6 +84,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenPermissionSetting,
   telemetry,
   settings,
+  memoryCount = 0,
+  tasksCount = 0,
   onNavigate,
   onQuickCommand,
 }) => {
@@ -262,19 +266,98 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       )}
 
-      {/* AI CORE CENTERPIECE */}
-      <NexusCoreOrb
-        state={coreState}
-        density={settings.coreDensity}
-        voiceLevel={voiceLevel}
-        batteryLevel={telemetry.batteryLevel}
-        batteryCharging={telemetry.batteryCharging}
-        isOnline={serverStatus === 'online'}
-        onCycleState={onSetCoreState}
-      />
-
-      {/* PROMINENT VOICE & COMMAND CONTROLS */}
-      <div className="nexus-panel flex flex-col gap-3 rounded-[24px] p-4">
+      {/* CONFIGURABLE DASHBOARD WIDGETS (visibility, order, sizing) */}
+      {(settings.dashboardWidgets ?? []).filter((w) => w.visible).map((widget) => {
+        const sizePad =
+          widget.size === 'compact'
+            ? 'p-3'
+            : widget.size === 'large'
+              ? 'p-5'
+              : 'p-4';
+        if (widget.id === 'orb') {
+          const scaleFactor =
+            (settings.orbSizeScale ?? 1) *
+            (widget.size === 'compact' ? 0.85 : widget.size === 'large' ? 1.04 : 0.94);
+          return (
+            <div key={widget.id} style={{ transform: `scale(${scaleFactor})`, transformOrigin: 'center top' }}>
+              <NexusCoreOrb
+                state={coreState}
+                density={settings.coreDensity}
+                orbShape={settings.orbShape}
+                speedScale={settings.orbSpeedScale}
+                primaryColor={settings.customPrimaryColor}
+                amberColor={settings.customAmberColor}
+                assistantName={settings.assistantName}
+                voiceLevel={voiceLevel}
+                batteryLevel={telemetry.batteryLevel}
+                batteryCharging={telemetry.batteryCharging}
+                isOnline={serverStatus === 'online'}
+                onCycleState={onSetCoreState}
+              />
+            </div>
+          );
+        }
+        if (widget.id === 'status') {
+          return (
+            <div key={widget.id} className={`nexus-panel flex items-center justify-between gap-2 rounded-[24px] ${sizePad} text-xs`}>
+              <span className="font-mono uppercase tracking-wider text-[#8995A3]">
+                {settings.assistantName || 'NEXUS'} · {serverStatus}
+              </span>
+              <span className="font-mono text-[#19E6D4]">
+                BAT {telemetry.batteryLevel !== null ? `${telemetry.batteryLevel}%` : '—'} · {coreState.toUpperCase()}
+              </span>
+            </div>
+          );
+        }
+        if (widget.id === 'memory-peek') {
+          return (
+            <button
+              key={widget.id}
+              type="button"
+              onClick={() => onNavigate('memory')}
+              className={`nexus-panel-interactive flex w-full items-center justify-between rounded-[24px] ${sizePad} text-left text-xs`}
+            >
+              <span className="font-semibold text-white">Active Memory Vault</span>
+              <span className="font-mono text-[#19E6D4]">{memoryCount} saved</span>
+            </button>
+          );
+        }
+        if (widget.id === 'tasks-peek') {
+          return (
+            <button
+              key={widget.id}
+              type="button"
+              onClick={() => onNavigate('macros')}
+              className={`nexus-panel-interactive flex w-full items-center justify-between rounded-[24px] ${sizePad} text-left text-xs`}
+            >
+              <span className="font-semibold text-white">Tasks & Automation</span>
+              <span className="font-mono text-[#FF9F1C]">{tasksCount} queued · {agentState.status}</span>
+            </button>
+          );
+        }
+        if (widget.id === 'quick-actions') {
+          return (
+            <div key={widget.id} className={`nexus-panel grid grid-cols-3 gap-2 rounded-[24px] ${sizePad}`}>
+              {quickSkills.slice(0, 6).map((qa) => {
+                const Icon = qa.icon;
+                return (
+                  <button
+                    key={qa.id}
+                    type="button"
+                    onClick={qa.onClick}
+                    className="flex flex-col items-center gap-1 rounded-2xl border border-white/10 bg-black/25 p-2.5 text-center"
+                  >
+                    <Icon className="h-4 w-4 text-[#19E6D4]" />
+                    <span className="text-[10px] font-semibold text-white">{qa.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        }
+        return (
+          /* voice widget */
+          <div key={widget.id} className={`nexus-panel flex flex-col gap-3 rounded-[24px] ${sizePad}`}>
         <div className="flex items-center justify-between gap-3">
           {/* Status Indicator */}
           <div className="flex min-w-0 items-center gap-2.5">
@@ -359,6 +442,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         </form>
       </div>
+        );
+      })}
 
       {/* SWIPEABLE HUD CARDS */}
       <div className="space-y-2.5">

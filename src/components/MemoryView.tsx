@@ -20,8 +20,12 @@ import type {
 } from '../core/types';
 import { evolveNexusProfile } from '../modules/ai/nexusAdvancedService';
 import {
+  ALL_MEMORY_CATEGORIES,
   buildMemoryContextForAI,
+  consolidateMemories,
+  detectMemoryConflicts,
   parseImportedMemories,
+  saveMemoryBackup,
 } from '../modules/memory/memoryService';
 
 interface MemoryViewProps {
@@ -43,13 +47,7 @@ interface MemoryViewProps {
 
 const CATEGORIES: { id: 'all' | MemoryCategory; label: string }[] = [
   { id: 'all', label: 'All' },
-  { id: 'fact', label: 'Facts' },
-  { id: 'preference', label: 'Preferences' },
-  { id: 'shortcut', label: 'Shortcuts' },
-  { id: 'roblox', label: 'Roblox' },
-  { id: 'macro', label: 'Macros' },
-  { id: 'note', label: 'Notes' },
-  { id: 'vision', label: 'Vision' },
+  ...ALL_MEMORY_CATEGORIES,
 ];
 
 export const MemoryView: React.FC<MemoryViewProps> = ({
@@ -239,6 +237,42 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Export JSON</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const conflicts = detectMemoryConflicts(memories);
+              setStatusMessage(
+                conflicts.length === 0
+                  ? 'Memory health check: 0 duplicates or contradictions detected.'
+                  : `Detected ${conflicts.length} potential duplicate/contradiction item(s). Tap Consolidate to merge duplicates.`
+              );
+              onLogEvent('info', 'Memory', `Conflict scan: ${conflicts.length} finding(s).`);
+            }}
+            disabled={memories.length < 2}
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/12 px-3 text-xs font-medium text-slate-200 hover:border-amber-400/50 disabled:opacity-45"
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Scan</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              saveMemoryBackup(memories, 'Pre-consolidation backup');
+              const { entries: cleaned, removedCount } = consolidateMemories(memories);
+              if (removedCount > 0) {
+                onImportMemories(cleaned);
+                setStatusMessage(`Backed up vault and consolidated ${removedCount} duplicate memory record(s).`);
+              } else {
+                setStatusMessage('Backup saved. No high-overlap duplicates needed merging.');
+              }
+              onLogEvent('info', 'Memory', `Consolidated ${removedCount} duplicate(s).`);
+            }}
+            disabled={memories.length === 0}
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/12 px-3 text-xs font-medium text-slate-200 hover:border-emerald-400/50 disabled:opacity-45"
+          >
+            <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Consolidate</span>
           </button>
           <button
             type="button"
