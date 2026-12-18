@@ -128,12 +128,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onShowFileChooser(
-                webView: WebView,
-                filePathCallback: ValueCallback<Array<Uri>>,
-                fileChooserParams: FileChooserParams
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
+                if (filePathCallback == null || fileChooserParams == null) {
+                    return false
+                }
 
                 return try {
                     val intent = fileChooserParams.createIntent()
