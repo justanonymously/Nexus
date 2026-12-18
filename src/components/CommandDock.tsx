@@ -797,6 +797,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         return;
       }
 
+      const errorCode = err instanceof AiServiceError ? err.code : 'AI_ERROR';
       const rawErr =
         err instanceof AiServiceError
           ? err.message
@@ -804,13 +805,14 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             ? err.message
             : 'Unexpected error communicating with Gemini.';
       const isNetworkFailure =
+        errorCode === 'NETWORK_ERROR' ||
         rawErr.toLowerCase().includes('failed to fetch') ||
+        rawErr.toLowerCase().includes('could not reach') ||
         rawErr.toLowerCase().includes('network');
       const errorMessage =
         isNativeAndroidApk() && isNetworkFailure
           ? `Cannot reach AI server (${getApiBaseUrl()}). Private "ais-pre-..." preview URLs require Google sign-in. In AI Studio, tap Publish to get your public Cloud Run URL, then paste it into Settings → APK Backend Server URL. (Local commands like "turn on torch", "open WhatsApp", and "show floating orb" still work right now!)`
           : rawErr;
-      const errorCode = err instanceof AiServiceError ? err.code : 'AI_ERROR';
 
       onSetHistory((prev) =>
         prev.map((entry) =>
@@ -1047,6 +1049,18 @@ export const CommandDock: React.FC<CommandDockProps> = ({
               </div>
             )}
 
+            {item.isError && isNativeAndroidApk() && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings')}
+                  className="min-h-[36px] rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+                >
+                  Open Server Settings
+                </button>
+              </div>
+            )}
+
             {item.pendingAction && (
               <div className="mt-2.5 rounded-xl border border-slate-700/80 bg-[#060B16]/85 p-3 text-xs space-y-2">
                 <div className="flex items-center gap-1.5 font-medium text-sky-200">
@@ -1065,7 +1079,8 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                 {item.actionStatus === 'pending' ? (
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     {item.pendingAction.kind === 'open-url' &&
-                    item.pendingAction.launchUrl ? (
+                    item.pendingAction.launchUrl &&
+                    !item.pendingAction.launchUrl.startsWith('android-app://') ? (
                       <a
                         href={item.pendingAction.launchUrl}
                         target="_blank"
