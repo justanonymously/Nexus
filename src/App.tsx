@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Cpu,
@@ -106,6 +106,47 @@ const MODULE_TABS: { id: ModuleWorkspaceTab; label: string }[] = [
   { id: 'automation', label: 'Automation' },
   { id: 'specs', label: 'Specs & APK' },
 ];
+
+class ViewErrorBoundary extends Component<
+  { viewKey: string; onResetView: () => void; children: ReactNode },
+  { errorMessage: string | null }
+> {
+  state = { errorMessage: null as string | null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { errorMessage: error?.message || 'Unexpected UI error.' };
+  }
+
+  componentDidUpdate(prevProps: { viewKey: string }) {
+    if (prevProps.viewKey !== this.props.viewKey && this.state.errorMessage) {
+      this.setState({ errorMessage: null });
+    }
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <div className="nexus-panel rounded-2xl p-5 space-y-3 text-xs text-red-200 border border-red-400/35">
+          <p className="font-display text-sm font-semibold text-red-100">
+            View failed to render
+          </p>
+          <p className="text-red-200/90">{this.state.errorMessage}</p>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ errorMessage: null });
+              this.props.onResetView();
+            }}
+            className="min-h-[40px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950"
+          >
+            Return to Dashboard
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -647,6 +688,10 @@ export default function App() {
             </div>
           )}
 
+          <ViewErrorBoundary
+            viewKey={activeNav}
+            onResetView={() => setActiveNav('dashboard')}
+          >
           {activeNav === 'dashboard' && (
             <>
               <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-stretch">
@@ -868,6 +913,7 @@ export default function App() {
               onRefreshServer={() => void refreshProbes()}
             />
           )}
+          </ViewErrorBoundary>
         </main>
       </div>
 

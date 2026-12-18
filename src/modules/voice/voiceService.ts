@@ -308,23 +308,40 @@ export function unlockAudioPlayback(): void {
   }
 }
 
+function hasBrowserSpeechSynthesis(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    Boolean(window.speechSynthesis)
+  );
+}
+
 export function getAvailableVoices(): SpeechSynthesisVoice[] {
-  if (!isSpeechSynthesisSupported()) return [];
+  if (!hasBrowserSpeechSynthesis()) return [];
   try {
-    return window.speechSynthesis.getVoices();
+    const list = window.speechSynthesis.getVoices();
+    return Array.isArray(list) ? list : [];
   } catch {
     return [];
   }
 }
 
 export function subscribeVoicesChanged(callback: () => void): () => void {
-  if (!isSpeechSynthesisSupported()) return () => {};
-  const synth = window.speechSynthesis;
-  const handler = () => callback();
-  synth.addEventListener?.('voiceschanged', handler);
-  return () => {
-    synth.removeEventListener?.('voiceschanged', handler);
-  };
+  if (!hasBrowserSpeechSynthesis()) return () => {};
+  try {
+    const synth = window.speechSynthesis;
+    const handler = () => callback();
+    synth.addEventListener?.('voiceschanged', handler);
+    return () => {
+      try {
+        synth.removeEventListener?.('voiceschanged', handler);
+      } catch {
+        // Ignore listener removal errors
+      }
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 function isLikelyMaleVoice(voice: SpeechSynthesisVoice): boolean {
