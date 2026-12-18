@@ -1,6 +1,7 @@
 import {
   apiUrl,
   canDrawNativeOverlays,
+  canWriteNativeSettings,
   getNativeDeviceInfo,
   hasNativeRuntimePermission,
   isNativeAccessibilityEnabled,
@@ -166,10 +167,10 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
     },
     {
       id: 'camera',
-      label: 'Camera Access',
+      label: 'Camera & Torch Access',
       androidEquivalent: 'android.permission.CAMERA',
       state: resolvedCam,
-      requiredFor: 'Stage 5 live camera vision capture',
+      requiredFor: 'Stage 5 live vision & hardware flashlight',
       canTestInBrowser: true,
     },
     {
@@ -181,6 +182,18 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       canTestInBrowser: true,
     },
     {
+      id: 'call',
+      label: 'Direct Phone Calls',
+      androidEquivalent: 'android.permission.CALL_PHONE',
+      state: nativeActive
+        ? hasNativeRuntimePermission('call')
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Place direct calls without extra dialer tap',
+      canTestInBrowser: nativeActive,
+    },
+    {
       id: 'overlay',
       label: 'Display Over Other Apps',
       androidEquivalent: 'android.permission.SYSTEM_ALERT_WINDOW',
@@ -190,14 +203,26 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
     },
     {
       id: 'accessibility',
-      label: 'Accessibility Service',
+      label: 'Accessibility Automation',
       androidEquivalent: 'BIND_ACCESSIBILITY_SERVICE',
       state: nativeActive
         ? isNativeAccessibilityEnabled()
           ? 'granted'
           : 'prompt'
         : 'native-only',
-      requiredFor: 'Global Home / Back / Recents / Notifications control',
+      requiredFor: 'Auto-play videos, tap/type/scroll in apps, screenshot & lock',
+      canTestInBrowser: nativeActive,
+    },
+    {
+      id: 'write_settings',
+      label: 'Modify System Settings',
+      androidEquivalent: 'android.permission.WRITE_SETTINGS',
+      state: nativeActive
+        ? canWriteNativeSettings()
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Direct screen brightness & system display control',
       canTestInBrowser: nativeActive,
     },
     {
@@ -205,15 +230,15 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       label: 'Installed App Discovery',
       androidEquivalent: 'QUERY_ALL_PACKAGES (Native Android SDK)',
       state: nativeActive ? 'granted' : 'native-only',
-      requiredFor: 'Stage 4 native app list & launcher',
+      requiredFor: 'Stage 4 direct native app launcher',
       canTestInBrowser: nativeActive,
     },
     {
       id: 'background_work',
-      label: 'Background Alarms & Autostart',
-      androidEquivalent: 'AlarmManager / ColorOS Battery Exemption',
+      label: 'Alarms, Timers & Autostart',
+      androidEquivalent: 'AlarmManager / SET_ALARM / ColorOS Autostart',
       state: nativeActive ? 'granted' : 'native-only',
-      requiredFor: 'Stage 6 reliable background routines',
+      requiredFor: 'Stage 6 timers, alarms & reliable routines',
       canTestInBrowser: nativeActive,
     },
   ];

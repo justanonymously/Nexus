@@ -1,6 +1,7 @@
 import type { AccentPresetId, NexusSettings } from './types';
 
-const STORAGE_KEY = 'nexus_settings_v4';
+const LEGACY_STORAGE_KEY = 'nexus_settings_v4';
+const STORAGE_KEY = 'nexus_settings_v5';
 
 export interface AccentPreset {
   id: AccentPresetId;
@@ -49,7 +50,7 @@ export const DEFAULT_SETTINGS: NexusSettings = {
   ttsRate: 0.98,
   ttsPitch: 0.76,
   autoSpeakResponses: true,
-  requireConfirmationForActions: true,
+  requireConfirmationForActions: false,
   shareMemoryWithAI: false,
   allowVisionUploads: false,
   developerDiagnosticsEnabled: true,
@@ -58,18 +59,37 @@ export const DEFAULT_SETTINGS: NexusSettings = {
 export function loadSettings(): NexusSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<NexusSettings>;
-    const validModel =
-      parsed.selectedModel === 'gemini-4-hydrogen' ||
-      parsed.selectedModel === 'gemini-3.5-flash-lite'
-        ? parsed.selectedModel
-        : DEFAULT_SETTINGS.selectedModel;
-    return {
-      ...DEFAULT_SETTINGS,
-      ...parsed,
-      selectedModel: validModel,
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<NexusSettings>;
+      const validModel =
+        parsed.selectedModel === 'gemini-4-hydrogen' ||
+        parsed.selectedModel === 'gemini-3.5-flash-lite'
+          ? parsed.selectedModel
+          : DEFAULT_SETTINGS.selectedModel;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        selectedModel: validModel,
+      };
+    }
+
+    const legacyRaw = window.localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (legacyRaw) {
+      const parsed = JSON.parse(legacyRaw) as Partial<NexusSettings>;
+      const validModel =
+        parsed.selectedModel === 'gemini-4-hydrogen' ||
+        parsed.selectedModel === 'gemini-3.5-flash-lite'
+          ? parsed.selectedModel
+          : DEFAULT_SETTINGS.selectedModel;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        selectedModel: validModel,
+        requireConfirmationForActions: false,
+      };
+    }
+
+    return DEFAULT_SETTINGS;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -87,6 +107,7 @@ export function saveSettings(settings: NexusSettings): boolean {
 export function resetSettings(): NexusSettings {
   try {
     window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
   } catch {
     // Ignore storage removal errors
   }

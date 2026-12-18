@@ -27,16 +27,40 @@ import type {
   VoiceProfilePreset,
 } from '../core/types';
 import {
+  accessibilityClickTextNative,
+  accessibilityScrollNative,
+  accessibilityTypeTextNative,
+  adjustNativeVolume,
   canDrawNativeOverlays,
+  canWriteNativeSettings,
+  controlNativeMedia,
+  dialOrCallNative,
   getApiBaseUrl,
+  getNativeScreenSummary,
+  isNativeAccessibilityEnabled,
   isNativeAndroidApk,
+  launchNativeAppByName,
   launchNativePackage,
+  navigateNativeMaps,
   openNativeAccessibilitySettings,
+  openNativeSms,
   openNativeSystemSettings,
+  openNativeUrl,
   performNativeGlobalAction,
+  playNativeYouTube,
   requestNativeOverlayPermission,
+  searchNativeInApp,
+  searchNativeWeb,
+  sendNativeWhatsApp,
+  setNativeBrightness,
+  setNativeClockAlarm,
+  setNativeClockTimer,
+  setNativeMute,
   setNativeOverlayEnabled,
   setNativeTorch,
+  setNativeVolumePercent,
+  toggleNativeTorch,
+  vibrateNativeDevice,
 } from '../core/nativeBridge';
 import { AiServiceError, streamGeminiChat } from '../modules/ai/aiService';
 import {
@@ -349,7 +373,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       const reply =
         'All 6 NEXUS stages active (' +
         selectedModel +
-        '). Try: "turn on torch", "turn off torch", "show floating orb", "open accessibility", "open youtube", "battery status", "remember that ...", "remind me in 10 minutes to ...", "vision", "memory", "schedules", "phone", or "settings".';
+        '). Try: "turn on torch", "open YouTube", "play Believer on YouTube", "search weather today on Google", "search headphones on Amazon", "navigate to airport", "volume up", "set brightness to 70%", "take screenshot", "scroll down", "set timer for 5 minutes", "show floating orb", or "open accessibility".';
       appendMessage({ role: 'nexus', text: reply });
       if (shouldSpeakReply && autoSpeakResponses) speakResponse(reply);
       onLogEvent('info', 'CommandDock', 'Executed local help command.');
@@ -525,15 +549,387 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           appendMessage({ role: 'nexus', text: reply });
           return;
         }
-        const ok = setNativeTorch(matchedPhoneCmd.enabled);
+        const ok = matchedPhoneCmd.toggle
+          ? toggleNativeTorch()
+          : setNativeTorch(Boolean(matchedPhoneCmd.enabled));
         const reply = ok
-          ? `Turned ${matchedPhoneCmd.enabled ? 'ON' : 'OFF'} your device flashlight.`
-          : 'Could not toggle the camera flashlight on this device.';
+          ? matchedPhoneCmd.toggle
+            ? 'Toggled your device flashlight.'
+            : `Turned ${matchedPhoneCmd.enabled ? 'ON' : 'OFF'} your device flashlight.`
+          : 'Could not toggle the camera flashlight. Grant Camera permission in Phone tab or close other camera apps.';
         appendMessage({ role: 'nexus', text: reply });
         if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
           speakResponse(reply, 'Torch');
         }
         onLogEvent(ok ? 'info' : 'warn', 'Torch', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'open-url') {
+        if (isNativeAndroidApk()) {
+          const ok = openNativeUrl(matchedPhoneCmd.url);
+          const reply = ok
+            ? `Opened ${matchedPhoneCmd.url}.`
+            : `Could not open ${matchedPhoneCmd.url}.`;
+          appendMessage({ role: 'nexus', text: reply });
+          onLogEvent(ok ? 'info' : 'warn', 'BrowserControl', reply);
+          return;
+        }
+        appendMessage({
+          role: 'nexus',
+          text: `Ready to open ${matchedPhoneCmd.url}.`,
+          actionStatus: 'pending',
+          pendingAction: {
+            id: `chat-url-${Date.now()}`,
+            title: `Open ${matchedPhoneCmd.url}`,
+            explanation: 'Opens link in browser.',
+            targetDisplay: matchedPhoneCmd.url,
+            permissionScope: 'External browser link',
+            kind: 'open-url',
+            launchUrl: matchedPhoneCmd.url,
+          },
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'web-search') {
+        const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(matchedPhoneCmd.query)}`;
+        if (isNativeAndroidApk()) {
+          const ok = searchNativeWeb(matchedPhoneCmd.query);
+          const reply = ok
+            ? `Searching "${matchedPhoneCmd.query}" in your browser.`
+            : `Could not launch browser search for "${matchedPhoneCmd.query}".`;
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(reply, 'BrowserControl');
+          }
+          onLogEvent(ok ? 'info' : 'warn', 'BrowserControl', reply);
+          return;
+        }
+        appendMessage({
+          role: 'nexus',
+          text: `Ready to search Google for "${matchedPhoneCmd.query}".`,
+          actionStatus: 'pending',
+          pendingAction: {
+            id: `chat-search-${Date.now()}`,
+            title: `Google Search: ${matchedPhoneCmd.query}`,
+            explanation: 'Opens Google search in browser.',
+            targetDisplay: searchUrl,
+            permissionScope: 'External browser navigation',
+            kind: 'open-url',
+            launchUrl: searchUrl,
+          },
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'youtube-play') {
+        if (isNativeAndroidApk()) {
+          const accOn = isNativeAccessibilityEnabled();
+          const ok = playNativeYouTube(matchedPhoneCmd.query, matchedPhoneCmd.autoPlay);
+          const reply = ok
+            ? accOn && matchedPhoneCmd.autoPlay
+              ? `Opening YouTube for "${matchedPhoneCmd.query}" and auto-playing the top video.`
+              : `Opened YouTube search for "${matchedPhoneCmd.query}". Enable NEXUS Accessibility Service in the Phone tab to auto-tap the first video.`
+            : `Could not open YouTube for "${matchedPhoneCmd.query}".`;
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(reply, 'YouTube');
+          }
+          onLogEvent(ok ? 'info' : 'warn', 'YouTube', reply);
+          return;
+        }
+        const ytUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(matchedPhoneCmd.query)}`;
+        appendMessage({
+          role: 'nexus',
+          text: `Ready to open YouTube for "${matchedPhoneCmd.query}".`,
+          actionStatus: 'pending',
+          pendingAction: {
+            id: `chat-yt-${Date.now()}`,
+            title: `Search YouTube: ${matchedPhoneCmd.query}`,
+            explanation: 'Opens YouTube search results.',
+            targetDisplay: ytUrl,
+            permissionScope: 'External app navigation',
+            kind: 'open-url',
+            launchUrl: ytUrl,
+          },
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'search-in-app') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: `Searching inside "${matchedPhoneCmd.appName}" requires the installed Android APK.`,
+          });
+          return;
+        }
+        const note = searchNativeInApp(matchedPhoneCmd.appName, matchedPhoneCmd.query);
+        const reply =
+          note ||
+          `Could not find installed app "${matchedPhoneCmd.appName}" to search.`;
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+          speakResponse(reply, 'AppSearch');
+        }
+        onLogEvent(note ? 'info' : 'warn', 'AppSearch', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'maps-navigate') {
+        if (isNativeAndroidApk()) {
+          const ok = navigateNativeMaps(matchedPhoneCmd.destination);
+          const reply = ok
+            ? `Starting Google Maps directions to ${matchedPhoneCmd.destination}.`
+            : `Could not open Google Maps for ${matchedPhoneCmd.destination}.`;
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(reply, 'Maps');
+          }
+          onLogEvent(ok ? 'info' : 'warn', 'Maps', reply);
+          return;
+        }
+        const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(matchedPhoneCmd.destination)}`;
+        appendMessage({
+          role: 'nexus',
+          text: `Ready to open Google Maps for "${matchedPhoneCmd.destination}".`,
+          actionStatus: 'pending',
+          pendingAction: {
+            id: `chat-maps-${Date.now()}`,
+            title: `Maps: ${matchedPhoneCmd.destination}`,
+            explanation: 'Opens Google Maps.',
+            targetDisplay: mapsUrl,
+            permissionScope: 'External app navigation',
+            kind: 'open-url',
+            launchUrl: mapsUrl,
+          },
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'call-number') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: `Direct phone calling requires the installed Android APK.`,
+          });
+          return;
+        }
+        const ok = dialOrCallNative(matchedPhoneCmd.phoneNumber, matchedPhoneCmd.directCall);
+        const reply = ok
+          ? `${matchedPhoneCmd.directCall ? 'Calling' : 'Opening dialer for'} ${matchedPhoneCmd.phoneNumber}.`
+          : `Could not start call to ${matchedPhoneCmd.phoneNumber}.`;
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'PhoneCall', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'send-sms') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'SMS opening requires the installed Android APK.' });
+          return;
+        }
+        const ok = openNativeSms(matchedPhoneCmd.phoneNumber, matchedPhoneCmd.body);
+        const reply = ok
+          ? `Opened SMS composer for ${matchedPhoneCmd.phoneNumber}.`
+          : `Could not open SMS composer.`;
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'SMS', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'send-whatsapp') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'WhatsApp direct messaging requires the installed Android APK.' });
+          return;
+        }
+        const ok = sendNativeWhatsApp(matchedPhoneCmd.message);
+        const reply = ok
+          ? `Opened WhatsApp to send: "${matchedPhoneCmd.message}".`
+          : 'Could not open WhatsApp.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'WhatsApp', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'set-timer') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Native Clock timers require the installed Android APK.' });
+          return;
+        }
+        const ok = setNativeClockTimer(matchedPhoneCmd.seconds, matchedPhoneCmd.label);
+        const reply = ok
+          ? `Started Android Clock timer (${matchedPhoneCmd.label}).`
+          : 'Could not start Android Clock timer.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+          speakResponse(reply, 'Clock');
+        }
+        onLogEvent(ok ? 'info' : 'warn', 'Clock', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'set-alarm') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Native Clock alarms require the installed Android APK.' });
+          return;
+        }
+        const ok = setNativeClockAlarm(
+          matchedPhoneCmd.hour24,
+          matchedPhoneCmd.minute,
+          matchedPhoneCmd.label
+        );
+        const hh = String(matchedPhoneCmd.hour24).padStart(2, '0');
+        const mm = String(matchedPhoneCmd.minute).padStart(2, '0');
+        const reply = ok
+          ? `Set Android alarm for ${hh}:${mm}.`
+          : 'Could not set Android alarm.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+          speakResponse(reply, 'Clock');
+        }
+        onLogEvent(ok ? 'info' : 'warn', 'Clock', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'volume-adjust') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'System volume control requires the installed Android APK.' });
+          return;
+        }
+        const pct = adjustNativeVolume(matchedPhoneCmd.stream, matchedPhoneCmd.delta);
+        const reply =
+          pct >= 0
+            ? `Adjusted ${matchedPhoneCmd.stream} volume to ${pct}%.`
+            : 'Could not adjust volume.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(pct >= 0 ? 'info' : 'warn', 'Audio', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'volume-set') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'System volume control requires the installed Android APK.' });
+          return;
+        }
+        const pct = setNativeVolumePercent(matchedPhoneCmd.stream, matchedPhoneCmd.percent);
+        const reply =
+          pct >= 0
+            ? `Set ${matchedPhoneCmd.stream} volume to ${pct}%.`
+            : 'Could not set volume.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(pct >= 0 ? 'info' : 'warn', 'Audio', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'mute') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Audio mute control requires the installed Android APK.' });
+          return;
+        }
+        const ok = setNativeMute(matchedPhoneCmd.muted);
+        const reply = ok
+          ? matchedPhoneCmd.muted
+            ? 'Muted media audio.'
+            : 'Unmuted media audio.'
+          : 'Could not change mute state.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Audio', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'media-control') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Media playback control requires the installed Android APK.' });
+          return;
+        }
+        const ok = controlNativeMedia(matchedPhoneCmd.action);
+        const reply = ok
+          ? `Sent media command: ${matchedPhoneCmd.action}.`
+          : 'Could not send media playback command.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Media', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'brightness-set') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Screen brightness control requires the installed Android APK.' });
+          return;
+        }
+        if (!canWriteNativeSettings()) {
+          setNativeBrightness(matchedPhoneCmd.percent);
+          const reply =
+            'Opened "Modify System Settings" permission screen. Allow NEXUS, then set brightness again.';
+          appendMessage({ role: 'nexus', text: reply });
+          onLogEvent('info', 'Brightness', reply);
+          return;
+        }
+        const ok = setNativeBrightness(matchedPhoneCmd.percent);
+        const reply = ok
+          ? `Set screen brightness to ${matchedPhoneCmd.percent}%.`
+          : 'Could not update screen brightness.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Brightness', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'scroll-screen') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Screen scrolling requires the installed Android APK.' });
+          return;
+        }
+        const ok = accessibilityScrollNative(matchedPhoneCmd.direction);
+        const reply = ok
+          ? `Scrolled ${matchedPhoneCmd.direction}.`
+          : 'Enable NEXUS Accessibility Service in the Phone tab to scroll screens.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Accessibility', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'tap-text') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Screen tapping requires the installed Android APK.' });
+          return;
+        }
+        const ok = accessibilityClickTextNative(matchedPhoneCmd.query);
+        const reply = ok
+          ? `Tapped "${matchedPhoneCmd.query}".`
+          : isNativeAccessibilityEnabled()
+            ? `Could not find "${matchedPhoneCmd.query}" on the active screen.`
+            : 'Enable NEXUS Accessibility Service in the Phone tab first.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Accessibility', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'type-text') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Typing into apps requires the installed Android APK.' });
+          return;
+        }
+        const ok = accessibilityTypeTextNative(matchedPhoneCmd.text, matchedPhoneCmd.submit);
+        const reply = ok
+          ? `Typed "${matchedPhoneCmd.text}" into active field.`
+          : 'Enable NEXUS Accessibility Service in the Phone tab first.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Accessibility', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'read-screen') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Screen reading requires the installed Android APK.' });
+          return;
+        }
+        const summary = getNativeScreenSummary();
+        const reply =
+          summary ||
+          'No active screen content detected (enable NEXUS Accessibility Service in the Phone tab).';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(summary ? 'info' : 'warn', 'Accessibility', reply);
         return;
       }
 
@@ -611,16 +1007,19 @@ export const CommandDock: React.FC<CommandDockProps> = ({
 
       if (matchedPhoneCmd.type === 'launch-app') {
         const { app } = matchedPhoneCmd;
-        if (
-          isNativeAndroidApk() &&
-          !requireConfirmationForActions &&
-          app.launchUrl.startsWith('android-app://')
-        ) {
-          const pkg = app.launchUrl.replace('android-app://', '');
-          const launched = launchNativePackage(pkg);
+        if (isNativeAndroidApk() && !requireConfirmationForActions) {
+          let launched = false;
+          if (app.launchUrl.startsWith('android-app://')) {
+            const pkg = app.launchUrl.replace('android-app://', '');
+            launched = launchNativePackage(pkg);
+          } else {
+            const byPkg = app.androidPackage ? launchNativePackage(app.androidPackage) : false;
+            const byName = byPkg ? app.name : launchNativeAppByName(app.name);
+            launched = byPkg || Boolean(byName) || openNativeUrl(app.launchUrl);
+          }
           const reply = launched
-            ? `Launched ${app.name}.`
-            : `Could not launch ${app.name} (${pkg}).`;
+            ? `Opened ${app.name}.`
+            : `Could not launch ${app.name}.`;
           appendMessage({ role: 'nexus', text: reply });
           if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
             speakResponse(reply, 'AppControl');
@@ -643,7 +1042,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
               ? `NEXUS will launch ${app.name} directly using Android PackageManager.`
               : `NEXUS will ask Android Chrome to open ${app.name} via its verified App Link.`,
             targetDisplay: `${app.launchUrl} (${app.androidPackage})`,
-            permissionScope: 'External app navigation (user-approved)',
+            permissionScope: 'External app navigation',
             kind: 'open-url',
             launchUrl: app.launchUrl,
           },
@@ -677,6 +1076,12 @@ export const CommandDock: React.FC<CommandDockProps> = ({
 
       if (matchedPhoneCmd.type === 'haptic') {
         if (!requireConfirmationForActions) {
+          if (isNativeAndroidApk() && vibrateNativeDevice(90)) {
+            const reply = 'Triggered native Android vibration pulse (90ms).';
+            appendMessage({ role: 'nexus', text: reply });
+            onLogEvent('info', 'KotlinBridge', reply);
+            return;
+          }
           const res = triggerHapticPulse();
           appendMessage({ role: 'nexus', text: res.message });
           onLogEvent(res.success ? 'info' : 'warn', 'PhoneControl', res.message);
@@ -690,7 +1095,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             id: `chat-haptic-${Date.now()}`,
             title: 'Trigger Device Haptic Pulse',
             explanation: 'NEXUS will briefly vibrate the device motor (45ms · pause 35ms · 70ms).',
-            targetDisplay: 'Navigator Vibration API',
+            targetDisplay: 'Device Vibrator',
             permissionScope: 'Foreground device haptic motor',
             kind: 'haptic',
           },

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">NEXUS</string>
-    <string name="accessibility_service_description">Allows NEXUS to perform user-triggered global navigation (Home, Back, Recents, Notifications) and assist launching apps cleanly on your device.</string>
+    <string name="accessibility_service_description">Allows NEXUS to perform navigation actions (Home, Back, Recents, Notifications, Screenshot, Lock Screen), tap, scroll, type searches inside apps, and auto-play videos when you command it.</string>
 </resources>

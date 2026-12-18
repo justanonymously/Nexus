@@ -5,22 +5,37 @@ import {
   CheckCircle2,
   ExternalLink,
   Flashlight,
+  Globe,
   Info,
   Layers,
+  Lock,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Search,
   Share2,
   ShieldCheck,
+  SkipBack,
+  SkipForward,
   Smartphone,
+  Sun,
   Trash2,
   Vibrate,
+  Volume2,
+  VolumeX,
   Wifi,
   X,
 } from 'lucide-react';
 import {
+  accessibilityScrollNative,
+  adjustNativeVolume,
   canDrawNativeOverlays,
+  canWriteNativeSettings,
+  controlNativeMedia,
+  getNativeDeviceInfo,
   getNativeInstalledApps,
+  hasNativeRuntimePermission,
   hasNativeTorch,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
@@ -29,10 +44,18 @@ import {
   launchNativePackage,
   openNativeAccessibilitySettings,
   openNativeSystemSettings,
+  openNativeUrl,
   performNativeGlobalAction,
+  playNativeYouTube,
   requestNativeOverlayPermission,
+  requestNativeRuntimePermission,
+  requestNativeWriteSettingsPermission,
+  searchNativeWeb,
+  setNativeBrightness,
+  setNativeMute,
   setNativeOverlayEnabled,
   setNativeTorch,
+  vibrateNativeDevice,
   type NativeGlobalAction,
   type SystemSettingsScreen,
 } from '../core/nativeBridge';
@@ -64,6 +87,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   onLogEvent,
 }) => {
   const [search, setSearch] = useState('');
+  const [quickQuery, setQuickQuery] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
@@ -90,6 +114,23 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   const [accessibilityActive, setAccessibilityActive] = useState(() =>
     nativeMode ? isNativeAccessibilityEnabled() : false
   );
+  const [writeSettingsGranted, setWriteSettingsGranted] = useState(() =>
+    nativeMode ? canWriteNativeSettings() : false
+  );
+  const [micGranted, setMicGranted] = useState(() =>
+    nativeMode ? hasNativeRuntimePermission('microphone') : false
+  );
+  const [camGranted, setCamGranted] = useState(() =>
+    nativeMode ? hasNativeRuntimePermission('camera') : false
+  );
+  const [notifGranted, setNotifGranted] = useState(() =>
+    nativeMode ? hasNativeRuntimePermission('notifications') : false
+  );
+  const [callGranted, setCallGranted] = useState(() =>
+    nativeMode ? hasNativeRuntimePermission('call') : false
+  );
+  const [mediaVolPct, setMediaVolPct] = useState<number>(60);
+  const [brightnessPct, setBrightnessPct] = useState<number>(60);
 
   const [snapshot, setSnapshot] = useState<
     | (DeviceTelemetry & {
@@ -108,6 +149,18 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     setOverlayGranted(canDrawNativeOverlays());
     setOverlayActive(isNativeOverlayRunning());
     setAccessibilityActive(isNativeAccessibilityEnabled());
+    setWriteSettingsGranted(canWriteNativeSettings());
+    setMicGranted(hasNativeRuntimePermission('microphone'));
+    setCamGranted(hasNativeRuntimePermission('camera'));
+    setNotifGranted(hasNativeRuntimePermission('notifications'));
+    setCallGranted(hasNativeRuntimePermission('call'));
+    const info = getNativeDeviceInfo();
+    if (typeof info?.mediaVolumePct === 'number') {
+      setMediaVolPct(info.mediaVolumePct);
+    }
+    if (typeof info?.brightnessPct === 'number') {
+      setBrightnessPct(info.brightnessPct);
+    }
   }, [nativeMode]);
 
   const refreshTelemetry = useCallback(async () => {
@@ -168,75 +221,70 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
       hour12: false,
     });
 
+  const recordResult = (success: boolean, source: string, message: string) => {
+    setLastResult({ success, message, timestamp: nowStamp() });
+    onLogEvent(success ? 'info' : 'warn', source, message);
+  };
+
   const handleToggleTorch = (nextState: boolean) => {
     const ok = setNativeTorch(nextState);
     if (ok) {
       setTorchOn(nextState);
     }
-    const res: ActionExecutionResult = {
-      success: ok,
-      message: ok
+    recordResult(
+      ok,
+      'Torch',
+      ok
         ? `Turned ${nextState ? 'ON' : 'OFF'} OPPO rear camera flashlight.`
         : nativeMode
-          ? 'Could not toggle flashlight on this device.'
-          : 'Flashlight control requires the native Kotlin APK.',
-      timestamp: nowStamp(),
-    };
-    setLastResult(res);
-    onLogEvent(ok ? 'info' : 'warn', 'Torch', res.message);
+          ? 'Could not toggle flashlight. Grant Camera permission or close other camera apps.'
+          : 'Flashlight control requires the native Kotlin APK.'
+    );
   };
 
   const handleOverlayToggle = (enable: boolean) => {
     if (enable && !canDrawNativeOverlays()) {
       requestNativeOverlayPermission();
-      const res: ActionExecutionResult = {
-        success: true,
-        message: 'Opened Display Over Other Apps permission screen. Enable NEXUS then return here.',
-        timestamp: nowStamp(),
-      };
-      setLastResult(res);
-      onLogEvent('info', 'Overlay', res.message);
+      recordResult(
+        true,
+        'Overlay',
+        'Opened Display Over Other Apps permission screen. Enable NEXUS then return here.'
+      );
       return;
     }
     const ok = setNativeOverlayEnabled(enable);
     refreshNativeStatuses();
-    const res: ActionExecutionResult = {
-      success: ok,
-      message: ok
+    recordResult(
+      ok,
+      'Overlay',
+      ok
         ? enable
           ? 'Floating NEXUS orb is now active over other apps.'
           : 'Stopped floating NEXUS orb overlay.'
-        : 'Overlay permission is required before showing the floating orb.',
-      timestamp: nowStamp(),
-    };
-    setLastResult(res);
-    onLogEvent(ok ? 'info' : 'warn', 'Overlay', res.message);
+        : 'Overlay permission is required before showing the floating orb.'
+    );
   };
 
   const handleOpenAccessibility = () => {
     const ok = openNativeAccessibilitySettings();
-    const res: ActionExecutionResult = {
-      success: ok,
-      message: ok
+    recordResult(
+      ok,
+      'Accessibility',
+      ok
         ? 'Opened Android Accessibility Settings. Find "NEXUS Assistant Control" and turn it ON.'
-        : 'Accessibility settings require the native Kotlin APK.',
-      timestamp: nowStamp(),
-    };
-    setLastResult(res);
-    onLogEvent(ok ? 'info' : 'warn', 'Accessibility', res.message);
+        : 'Accessibility settings require the native Kotlin APK.'
+    );
   };
 
   const handleGlobalAction = (action: NativeGlobalAction, label: string) => {
     const ok = performNativeGlobalAction(action);
-    const res: ActionExecutionResult = {
-      success: ok,
-      message: ok
-        ? `Executed Accessibility global action: ${label}.`
-        : 'Enable "NEXUS Assistant Control" in Accessibility Settings first.',
-      timestamp: nowStamp(),
-    };
-    setLastResult(res);
-    onLogEvent(ok ? 'info' : 'warn', 'Accessibility', res.message);
+    recordResult(
+      ok,
+      'Accessibility',
+      ok
+        ? `Executed Accessibility action: ${label}.`
+        : 'Enable "NEXUS Assistant Control" in Accessibility Settings first.'
+    );
   };
 
   const handleCreateShortcut = (e: React.FormEvent) => {
@@ -270,18 +318,21 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   };
 
   const requestLaunchApp = (app: AppShortcut) => {
-    if (nativeMode && !requireConfirmation && app.launchUrl.startsWith('android-app://')) {
-      const pkg = app.launchUrl.replace('android-app://', '');
-      const launched = launchNativePackage(pkg);
-      const res: ActionExecutionResult = {
-        success: launched,
-        message: launched
+    if (nativeMode && !requireConfirmation) {
+      let launched = false;
+      if (app.launchUrl.startsWith('android-app://')) {
+        const pkg = app.launchUrl.replace('android-app://', '');
+        launched = launchNativePackage(pkg);
+      } else {
+        launched = openNativeUrl(app.launchUrl);
+      }
+      recordResult(
+        launched,
+        'KotlinBridge',
+        launched
           ? `Launched ${app.name} directly.`
-          : `Could not launch package ${pkg}.`,
-        timestamp: nowStamp(),
-      };
-      setLastResult(res);
-      onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', res.message);
+          : `Could not launch ${app.name}.`
+      );
       return;
     }
 
@@ -292,7 +343,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
         ? `NEXUS will launch ${app.name} directly on your Android device.`
         : `NEXUS will ask Android Chrome to open ${app.name} using its verified link.`,
       targetDisplay: `${app.launchUrl} (${app.androidPackage})`,
-      permissionScope: 'External app navigation (user-approved)',
+      permissionScope: 'External app navigation',
       kind: 'open-url',
       launchUrl: app.launchUrl,
     });
@@ -318,6 +369,10 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
 
   const handleRequestHaptic = () => {
     if (!requireConfirmation) {
+      if (nativeMode && vibrateNativeDevice(90)) {
+        recordResult(true, 'KotlinBridge', 'Triggered native Android vibration pulse (90ms).');
+        return;
+      }
       const res = triggerHapticPulse();
       setLastResult(res);
       onLogEvent(res.success ? 'info' : 'warn', 'PhoneControl', res.message);
@@ -326,9 +381,9 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     setPendingAction({
       id: `haptic-${Date.now()}`,
       title: 'Trigger Device Haptic Pulse',
-      explanation: 'NEXUS will vibrate your device briefly using the Vibration API.',
-      targetDisplay: 'Pattern: 45ms · pause 35ms · 70ms',
-      permissionScope: 'Device vibration motor (foreground tab only)',
+      explanation: 'NEXUS will vibrate your device briefly.',
+      targetDisplay: 'Device Vibrator',
+      permissionScope: 'Device vibration motor',
       kind: 'haptic',
     });
   };
@@ -346,6 +401,10 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     }
 
     if (action.kind === 'haptic') {
+      if (nativeMode && vibrateNativeDevice(90)) {
+        recordResult(true, 'KotlinBridge', 'Triggered native Android vibration pulse (90ms).');
+        return;
+      }
       const res = triggerHapticPulse();
       setLastResult(res);
       onLogEvent(res.success ? 'info' : 'warn', 'PhoneControl', res.message);
@@ -356,39 +415,43 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
       if (nativeMode && action.launchUrl?.startsWith('android-app://')) {
         const pkg = action.launchUrl.replace('android-app://', '');
         const launched = launchNativePackage(pkg);
-        const res: ActionExecutionResult = {
-          success: launched,
-          message: launched
+        recordResult(
+          launched,
+          'KotlinBridge',
+          launched
             ? `Launched ${action.title} natively via Android PackageManager.`
-            : `Could not launch package ${pkg}.`,
-          timestamp: nowStamp(),
-        };
-        setLastResult(res);
-        onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', res.message);
+            : `Could not launch package ${pkg}.`
+        );
         return;
       }
 
-      const res: ActionExecutionResult = {
-        success: true,
-        message: `Approved & opened ${action.title}. If the native app is installed, Android handles the deep link.`,
-        timestamp: nowStamp(),
-      };
-      setLastResult(res);
-      onLogEvent('info', 'AppControl', res.message);
+      if (nativeMode && action.launchUrl) {
+        const opened = openNativeUrl(action.launchUrl);
+        recordResult(
+          opened,
+          'KotlinBridge',
+          opened ? `Opened ${action.title}.` : `Could not open ${action.title}.`
+        );
+        return;
+      }
+
+      recordResult(
+        true,
+        'AppControl',
+        `Approved & opened ${action.title}. If the native app is installed, Android handles the deep link.`
+      );
     }
   };
 
   const handleOpenSystemSettings = (screen: SystemSettingsScreen, label: string) => {
     const ok = openNativeSystemSettings(screen);
-    const res: ActionExecutionResult = {
-      success: ok,
-      message: ok
+    recordResult(
+      ok,
+      'KotlinBridge',
+      ok
         ? `Opened Android ${label} screen via Kotlin Intent.`
-        : `Direct ${label} Intent requires the compiled Kotlin APK.`,
-      timestamp: nowStamp(),
-    };
-    setLastResult(res);
-    onLogEvent(ok ? 'info' : 'warn', 'KotlinBridge', res.message);
+        : `Direct ${label} Intent requires the compiled Kotlin APK.`
+    );
   };
 
   return (
@@ -399,7 +462,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             Phone & App Control
           </h2>
           <p className="text-xs text-slate-400">
-            Stage 4 · User-approved Android deep links, hardware telemetry, and system actions
+            Full OPPO / Android native controls · Direct apps, Torch, YouTube Auto-Play, Browser Search, Media & Accessibility
           </p>
         </div>
 
@@ -417,7 +480,6 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
         </button>
       </div>
 
-      {/* Step 4 Execution Result Banner */}
       {lastResult && (
         <div
           className={`flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
@@ -444,6 +506,165 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </button>
         </div>
       )}
+
+      {/* Full Phone Access & Permissions Hub */}
+      {nativeMode && (
+        <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                Full Android Phone Permissions
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenSystemSettings('app-details', 'App Info')}
+              className="text-xs font-medium text-sky-300 hover:text-sky-200"
+            >
+              Open OPPO App Info →
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+            {[
+              {
+                id: 'mic',
+                label: 'Microphone',
+                granted: micGranted,
+                onGrant: () => {
+                  requestNativeRuntimePermission('microphone');
+                  setTimeout(refreshNativeStatuses, 500);
+                },
+              },
+              {
+                id: 'cam',
+                label: 'Camera/Torch',
+                granted: camGranted,
+                onGrant: () => {
+                  requestNativeRuntimePermission('camera');
+                  setTimeout(refreshNativeStatuses, 500);
+                },
+              },
+              {
+                id: 'notif',
+                label: 'Notifications',
+                granted: notifGranted,
+                onGrant: () => {
+                  requestNativeRuntimePermission('notifications');
+                  setTimeout(refreshNativeStatuses, 500);
+                },
+              },
+              {
+                id: 'call',
+                label: 'Direct Calls',
+                granted: callGranted,
+                onGrant: () => {
+                  requestNativeRuntimePermission('call');
+                  setTimeout(refreshNativeStatuses, 500);
+                },
+              },
+              {
+                id: 'overlay',
+                label: 'Over Apps',
+                granted: overlayGranted,
+                onGrant: () => requestNativeOverlayPermission(),
+              },
+              {
+                id: 'acc',
+                label: 'Accessibility',
+                granted: accessibilityActive,
+                onGrant: () => handleOpenAccessibility(),
+              },
+              {
+                id: 'write',
+                label: 'System Write',
+                granted: writeSettingsGranted,
+                onGrant: () => requestNativeWriteSettingsPermission(),
+              },
+            ].map((perm) => (
+              <button
+                key={perm.id}
+                type="button"
+                onClick={perm.onGrant}
+                className={`flex min-h-[54px] flex-col items-start justify-center rounded-xl border px-3 py-2 text-left transition-colors ${
+                  perm.granted
+                    ? 'border-sky-400/40 bg-sky-500/12 text-sky-100'
+                    : 'border-amber-400/40 bg-amber-500/10 text-amber-100 hover:bg-amber-500/20'
+                }`}
+              >
+                <span className="text-[11px] font-semibold truncate w-full">{perm.label}</span>
+                <span className="text-[10px] opacity-80 mt-0.5">
+                  {perm.granted ? 'Granted' : 'Tap to Allow'}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Quick Browser Search & YouTube Auto-Play Launcher */}
+      <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex items-center gap-2">
+          <Globe className="h-4 w-4 text-sky-400" aria-hidden="true" />
+          <h3 className="font-display text-sm font-semibold text-slate-100">
+            Quick Browser Search & YouTube Auto-Play
+          </h3>
+        </div>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            type="text"
+            value={quickQuery}
+            onChange={(e) => setQuickQuery(e.target.value)}
+            placeholder="Enter song, video, topic, or website..."
+            aria-label="Quick YouTube or Google search query"
+            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const q = quickQuery.trim();
+              if (!q) return;
+              if (nativeMode) {
+                const ok = playNativeYouTube(q, true);
+                recordResult(
+                  ok,
+                  'YouTube',
+                  ok
+                    ? accessibilityActive
+                      ? `Searching YouTube for "${q}" & auto-playing first video.`
+                      : `Opened YouTube for "${q}" (enable Accessibility for auto-play tap).`
+                    : 'Could not launch YouTube.'
+                );
+              } else {
+                recordResult(false, 'YouTube', 'Direct YouTube auto-play requires the installed Android APK.');
+              }
+            }}
+            className="min-h-[44px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+          >
+            Play on YouTube
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const q = quickQuery.trim();
+              if (!q) return;
+              if (nativeMode) {
+                const ok = searchNativeWeb(q);
+                recordResult(
+                  ok,
+                  'BrowserControl',
+                  ok ? `Opened Google search for "${q}".` : 'Could not open browser search.'
+                );
+              } else {
+                recordResult(false, 'BrowserControl', 'Direct browser search launch requires the installed Android APK.');
+              }
+            }}
+            className="min-h-[44px] rounded-xl border border-sky-400/35 bg-sky-500/15 px-4 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+          >
+            Search Google
+          </button>
+        </div>
+      </div>
 
       {/* Live Device Telemetry & Supported Hardware Actions */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
@@ -477,7 +698,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           <p className="mt-1 text-xs text-slate-400">
             {snapshot?.connectionType
               ? `Link: ${snapshot.connectionType.toUpperCase()}`
-              : 'Standard browser network check'}
+              : 'Standard network check'}
             {' · '}
             {snapshot?.screenLabel ?? ''}
           </p>
@@ -510,9 +731,11 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             <span>Haptic Feedback</span>
           </div>
           <p className="text-xs text-slate-400">
-            {snapshot?.vibrateSupported
-              ? 'Vibration motor API available'
-              : 'Requires Android Chrome'}
+            {nativeMode
+              ? 'Native Android Vibrator ready'
+              : snapshot?.vibrateSupported
+                ? 'Vibration motor API available'
+                : 'Requires Android Chrome'}
           </p>
           <button
             type="button"
@@ -524,9 +747,126 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
         </div>
       </div>
 
+      {/* Volume, Media & Brightness Controls */}
+      {nativeMode && (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="nexus-panel rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <div className="flex items-center gap-2">
+                <Volume2 className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Audio & Media Playback</span>
+              </div>
+              <span className="font-mono-tabular text-sky-200">Media {mediaVolPct}%</span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const pct = adjustNativeVolume('media', -1);
+                  if (pct >= 0) setMediaVolPct(pct);
+                  recordResult(pct >= 0, 'Audio', pct >= 0 ? `Media volume: ${pct}%` : 'Failed to adjust volume.');
+                }}
+                className="min-h-[38px] rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs text-slate-200 hover:border-sky-400/50"
+              >
+                Vol -
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pct = adjustNativeVolume('media', 1);
+                  if (pct >= 0) setMediaVolPct(pct);
+                  recordResult(pct >= 0, 'Audio', pct >= 0 ? `Media volume: ${pct}%` : 'Failed to adjust volume.');
+                }}
+                className="min-h-[38px] rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs text-slate-200 hover:border-sky-400/50"
+              >
+                Vol +
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = setNativeMute(true);
+                  recordResult(ok, 'Audio', ok ? 'Muted media audio.' : 'Could not mute.');
+                }}
+                className="flex min-h-[38px] items-center gap-1 rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs text-slate-200"
+              >
+                <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Mute</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = controlNativeMedia('previous');
+                  recordResult(ok, 'Media', ok ? 'Previous track sent.' : 'Failed.');
+                }}
+                className="flex min-h-[38px] items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 text-xs text-sky-100"
+                aria-label="Previous Track"
+              >
+                <SkipBack className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = controlNativeMedia('play-pause');
+                  recordResult(ok, 'Media', ok ? 'Play/Pause toggled.' : 'Failed.');
+                }}
+                className="flex min-h-[38px] items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 text-xs text-sky-100"
+                aria-label="Play or Pause"
+              >
+                <Play className="h-3.5 w-3.5" />
+                <Pause className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = controlNativeMedia('next');
+                  recordResult(ok, 'Media', ok ? 'Next track sent.' : 'Failed.');
+                }}
+                className="flex min-h-[38px] items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 text-xs text-sky-100"
+                aria-label="Next Track"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="nexus-panel rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <div className="flex items-center gap-2">
+                <Sun className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Display Brightness</span>
+              </div>
+              <span className="font-mono-tabular text-sky-200">{brightnessPct}%</span>
+            </div>
+            <input
+              type="range"
+              min="5"
+              max="100"
+              step="5"
+              value={brightnessPct}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setBrightnessPct(next);
+                if (!canWriteNativeSettings()) {
+                  requestNativeWriteSettingsPermission();
+                  recordResult(
+                    false,
+                    'Brightness',
+                    'Opened Modify System Settings screen. Allow NEXUS to adjust brightness.'
+                  );
+                  return;
+                }
+                const ok = setNativeBrightness(next);
+                recordResult(ok, 'Brightness', ok ? `Brightness set to ${next}%.` : 'Failed to set brightness.');
+              }}
+              aria-label="Screen brightness percentage"
+              className="w-full accent-sky-400 h-10 cursor-pointer"
+            />
+          </div>
+        </div>
+      )}
+
       {/* Native Android Hardware, Overlay & Accessibility Controls */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        {/* Flashlight / Torch */}
         <div className="nexus-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -549,7 +889,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               </span>
             </div>
             <p className="mt-1.5 text-xs text-slate-400">
-              Toggle rear LED flashlight directly or say &quot;turn on torch&quot; / &quot;turn off torch&quot;.
+              Toggle rear LED flashlight directly or say &quot;torch on&quot; / &quot;torch off&quot;.
             </p>
           </div>
           <div className="flex gap-2">
@@ -574,7 +914,6 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </div>
         </div>
 
-        {/* Display Over Other Apps (Floating Orb) */}
         <div className="nexus-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -620,7 +959,6 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </div>
         </div>
 
-        {/* Accessibility Service & Global Navigation */}
         <div className="nexus-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -641,7 +979,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               </span>
             </div>
             <p className="mt-1.5 text-xs text-slate-400">
-              Enable &quot;NEXUS Assistant Control&quot; for global Home, Back, Recents & Notifications actions.
+              Enables YouTube auto-play, in-app search typing, tapping, scrolling, screenshot &amp; lock.
             </p>
           </div>
 
@@ -653,24 +991,46 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             >
               {accessibilityActive ? 'Accessibility Settings' : 'Enable Accessibility'}
             </button>
-            {accessibilityActive &&
-              (
-                [
-                  { id: 'home', label: 'Home' },
-                  { id: 'back', label: 'Back' },
-                  { id: 'recents', label: 'Recents' },
-                  { id: 'notifications', label: 'Notifs' },
-                ] as { id: NativeGlobalAction; label: string }[]
-              ).map((act) => (
+            {accessibilityActive && (
+              <>
+                {(
+                  [
+                    { id: 'home', label: 'Home' },
+                    { id: 'back', label: 'Back' },
+                    { id: 'recents', label: 'Recents' },
+                    { id: 'notifications', label: 'Notifs' },
+                    { id: 'screenshot', label: 'Screenshot' },
+                  ] as { id: NativeGlobalAction; label: string }[]
+                ).map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onClick={() => handleGlobalAction(act.id, act.label)}
+                    className="min-h-[36px] rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 text-xs font-medium text-slate-200 hover:border-sky-400/40"
+                  >
+                    {act.label}
+                  </button>
+                ))}
                 <button
-                  key={act.id}
                   type="button"
-                  onClick={() => handleGlobalAction(act.id, act.label)}
-                  className="min-h-[38px] rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 text-xs font-medium text-slate-200 hover:border-sky-400/40"
+                  onClick={() => handleGlobalAction('lock-screen', 'Lock Screen')}
+                  className="flex min-h-[36px] items-center gap-1 rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 text-xs font-medium text-slate-200"
                 >
-                  {act.label}
+                  <Lock className="h-3 w-3" aria-hidden="true" />
+                  <span>Lock</span>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ok = accessibilityScrollNative('down');
+                    recordResult(ok, 'Accessibility', ok ? 'Scrolled down.' : 'Scroll failed.');
+                  }}
+                  className="min-h-[36px] rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 text-xs font-medium text-slate-200"
+                >
+                  Scroll ↓
+                </button>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -681,7 +1041,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           <div className="flex items-center gap-2">
             <Smartphone className="h-4 w-4 text-sky-400" aria-hidden="true" />
             <h3 className="font-display text-sm font-semibold text-slate-100">
-              Android App Links & Custom Shortcuts
+              Installed Android Apps & Custom Shortcuts
             </h3>
           </div>
 
@@ -703,9 +1063,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
             <p className="text-xs font-medium text-slate-200">
               Register Custom App Link or URI Scheme
             </p>
-            {formError && (
-              <p className="text-xs text-red-300">{formError}</p>
-            )}
+            {formError && <p className="text-xs text-red-300">{formError}</p>}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <input
                 type="text"
@@ -809,8 +1167,14 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
                 { id: 'wifi', label: 'Wi-Fi' },
                 { id: 'bluetooth', label: 'Bluetooth' },
                 { id: 'display', label: 'Display' },
+                { id: 'sound', label: 'Sound' },
+                { id: 'battery', label: 'Battery' },
+                { id: 'storage', label: 'Storage' },
+                { id: 'location', label: 'Location' },
+                { id: 'apps', label: 'Apps' },
                 { id: 'overlay', label: 'Overlay' },
                 { id: 'accessibility', label: 'Accessibility' },
+                { id: 'write-settings', label: 'Modify Settings' },
                 { id: 'app-details', label: 'App Info' },
                 { id: 'settings', label: 'All Settings' },
               ] as { id: SystemSettingsScreen; label: string }[]
@@ -832,12 +1196,12 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           <span>
             {nativeMode
               ? `Native Kotlin APK bridge active: ${nativeApps.length} installed OPPO/Android apps discovered via PackageManager.`
-              : 'Browser PWAs launch apps via verified Android App Links & URI schemes with your approval. When packaged with the Kotlin Android project, NEXUS automatically scans all installed apps via PackageManager and opens ColorOS settings screens.'}
+              : 'Install the compiled Android APK to unlock direct app launching, multi-camera torch, YouTube auto-play, in-app search, volume/brightness control, floating overlay, and full Accessibility automation.'}
           </span>
         </div>
       </div>
 
-      {/* 4-Step Confirmation Modal */}
+      {/* Confirmation Modal (only shown when enabled in Settings) */}
       {pendingAction && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-4 backdrop-blur-sm"

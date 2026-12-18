@@ -8,33 +8,74 @@ export interface NativeDeviceInfo {
   androidVersion?: string;
   batteryLevel?: number;
   batteryCharging?: boolean;
+  mediaVolumePct?: number;
+  brightnessPct?: number;
+  torchOn?: boolean;
+  overlayGranted?: boolean;
+  accessibilityEnabled?: boolean;
+  writeSettingsGranted?: boolean;
 }
 
 export type SystemSettingsScreen =
   | 'wifi'
   | 'bluetooth'
-  | 'settings'
   | 'display'
+  | 'sound'
+  | 'battery'
+  | 'storage'
+  | 'location'
+  | 'apps'
+  | 'notifications'
   | 'accessibility'
   | 'overlay'
-  | 'app-details';
+  | 'write-settings'
+  | 'app-details'
+  | 'settings';
 
 export type NativeGlobalAction =
   | 'home'
   | 'back'
   | 'recents'
   | 'notifications'
-  | 'quick-settings';
+  | 'quick-settings'
+  | 'lock-screen'
+  | 'screenshot'
+  | 'power-dialog'
+  | 'split-screen';
+
+export type AudioStreamType = 'media' | 'ring' | 'alarm' | 'notification' | 'call';
+export type MediaControlAction = 'play-pause' | 'next' | 'previous' | 'stop';
+export type ScrollDirection = 'up' | 'down' | 'left' | 'right';
+export type NativeRuntimePermissionType = 'microphone' | 'camera' | 'notifications' | 'call';
 
 interface NexusNativeInterface {
   isNativeAndroid?: () => boolean;
   getInstalledApps?: () => string;
   launchAppByPackage?: (packageName: string) => boolean;
   launchAppByName?: (query: string) => string;
+  openUrl?: (rawUrl: string) => boolean;
+  searchWeb?: (query: string) => boolean;
+  playYouTube?: (query: string, autoPlay: boolean) => boolean;
+  searchInApp?: (appQuery: string, searchQuery: string) => string;
+  navigateMaps?: (destination: string) => boolean;
+  dialOrCall?: (phoneNumber: string, directCall: boolean) => boolean;
+  openSms?: (phoneNumber: string, body: string) => boolean;
+  sendWhatsApp?: (message: string) => boolean;
+  setClockTimer?: (seconds: number, label: string) => boolean;
+  setClockAlarm?: (hour24: number, minute: number, label: string) => boolean;
+  adjustVolume?: (stream: string, delta: number) => number;
+  setVolumePercent?: (stream: string, percent: number) => number;
+  setMute?: (muted: boolean) => boolean;
+  mediaControl?: (action: string) => boolean;
+  canWriteSettings?: () => boolean;
+  requestWriteSettingsPermission?: () => boolean;
+  setBrightnessPercent?: (percent: number) => boolean;
+  vibrate?: (durationMs: number) => boolean;
   openSystemSettings?: (screen: string) => boolean;
   hasTorch?: () => boolean;
   isTorchEnabled?: () => boolean;
   setTorchEnabled?: (enabled: boolean) => boolean;
+  toggleTorch?: () => boolean;
   canDrawOverlays?: () => boolean;
   requestOverlayPermission?: () => boolean;
   isOverlayRunning?: () => boolean;
@@ -42,6 +83,11 @@ interface NexusNativeInterface {
   isAccessibilityEnabled?: () => boolean;
   openAccessibilitySettings?: () => boolean;
   performGlobalAction?: (action: string) => boolean;
+  accessibilityScroll?: (direction: string) => boolean;
+  accessibilityClickText?: (query: string) => boolean;
+  accessibilityTypeText?: (text: string, submit: boolean) => boolean;
+  accessibilityTapPercent?: (xPct: number, yPct: number) => boolean;
+  getScreenSummary?: () => string;
   requestRuntimePermission?: (permissionType: string) => boolean;
   hasRuntimePermission?: (permissionType: string) => boolean;
   isNativeTtsAvailable?: () => boolean;
@@ -148,6 +194,186 @@ export function launchNativeAppByName(query: string): string {
   }
 }
 
+export function openNativeUrl(url: string): boolean {
+  const bridge = getBridge();
+  if (!bridge?.openUrl) return false;
+  try {
+    return Boolean(bridge.openUrl(url));
+  } catch {
+    return false;
+  }
+}
+
+export function searchNativeWeb(query: string): boolean {
+  const bridge = getBridge();
+  if (!bridge?.searchWeb) return false;
+  try {
+    return Boolean(bridge.searchWeb(query));
+  } catch {
+    return false;
+  }
+}
+
+export function playNativeYouTube(query: string, autoPlay = true): boolean {
+  const bridge = getBridge();
+  if (!bridge?.playYouTube) return false;
+  try {
+    return Boolean(bridge.playYouTube(query, autoPlay));
+  } catch {
+    return false;
+  }
+}
+
+export function searchNativeInApp(appQuery: string, searchQuery: string): string {
+  const bridge = getBridge();
+  if (!bridge?.searchInApp) return '';
+  try {
+    return bridge.searchInApp(appQuery, searchQuery) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function navigateNativeMaps(destination: string): boolean {
+  const bridge = getBridge();
+  if (!bridge?.navigateMaps) return false;
+  try {
+    return Boolean(bridge.navigateMaps(destination));
+  } catch {
+    return false;
+  }
+}
+
+export function dialOrCallNative(phoneNumber: string, directCall = false): boolean {
+  const bridge = getBridge();
+  if (!bridge?.dialOrCall) return false;
+  try {
+    return Boolean(bridge.dialOrCall(phoneNumber, directCall));
+  } catch {
+    return false;
+  }
+}
+
+export function openNativeSms(phoneNumber: string, body = ''): boolean {
+  const bridge = getBridge();
+  if (!bridge?.openSms) return false;
+  try {
+    return Boolean(bridge.openSms(phoneNumber, body));
+  } catch {
+    return false;
+  }
+}
+
+export function sendNativeWhatsApp(message: string): boolean {
+  const bridge = getBridge();
+  if (!bridge?.sendWhatsApp) return false;
+  try {
+    return Boolean(bridge.sendWhatsApp(message));
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeClockTimer(seconds: number, label = ''): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setClockTimer) return false;
+  try {
+    return Boolean(bridge.setClockTimer(seconds, label));
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeClockAlarm(hour24: number, minute: number, label = ''): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setClockAlarm) return false;
+  try {
+    return Boolean(bridge.setClockAlarm(hour24, minute, label));
+  } catch {
+    return false;
+  }
+}
+
+export function adjustNativeVolume(stream: AudioStreamType, delta: number): number {
+  const bridge = getBridge();
+  if (!bridge?.adjustVolume) return -1;
+  try {
+    return Number(bridge.adjustVolume(stream, delta));
+  } catch {
+    return -1;
+  }
+}
+
+export function setNativeVolumePercent(stream: AudioStreamType, percent: number): number {
+  const bridge = getBridge();
+  if (!bridge?.setVolumePercent) return -1;
+  try {
+    return Number(bridge.setVolumePercent(stream, percent));
+  } catch {
+    return -1;
+  }
+}
+
+export function setNativeMute(muted: boolean): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setMute) return false;
+  try {
+    return Boolean(bridge.setMute(muted));
+  } catch {
+    return false;
+  }
+}
+
+export function controlNativeMedia(action: MediaControlAction): boolean {
+  const bridge = getBridge();
+  if (!bridge?.mediaControl) return false;
+  try {
+    return Boolean(bridge.mediaControl(action));
+  } catch {
+    return false;
+  }
+}
+
+export function canWriteNativeSettings(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.canWriteSettings) return false;
+  try {
+    return Boolean(bridge.canWriteSettings());
+  } catch {
+    return false;
+  }
+}
+
+export function requestNativeWriteSettingsPermission(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.requestWriteSettingsPermission) return false;
+  try {
+    return Boolean(bridge.requestWriteSettingsPermission());
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeBrightness(percent: number): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setBrightnessPercent) return false;
+  try {
+    return Boolean(bridge.setBrightnessPercent(percent));
+  } catch {
+    return false;
+  }
+}
+
+export function vibrateNativeDevice(durationMs = 80): boolean {
+  const bridge = getBridge();
+  if (!bridge?.vibrate) return false;
+  try {
+    return Boolean(bridge.vibrate(durationMs));
+  } catch {
+    return false;
+  }
+}
+
 export function openNativeSystemSettings(screen: SystemSettingsScreen): boolean {
   const bridge = getBridge();
   if (!bridge?.openSystemSettings) return false;
@@ -186,6 +412,18 @@ export function setNativeTorch(enabled: boolean): boolean {
   } catch {
     return false;
   }
+}
+
+export function toggleNativeTorch(): boolean {
+  const bridge = getBridge();
+  if (bridge?.toggleTorch) {
+    try {
+      return Boolean(bridge.toggleTorch());
+    } catch {
+      return false;
+    }
+  }
+  return setNativeTorch(!isNativeTorchOn());
 }
 
 export function canDrawNativeOverlays(): boolean {
@@ -258,8 +496,58 @@ export function performNativeGlobalAction(action: NativeGlobalAction): boolean {
   }
 }
 
+export function accessibilityScrollNative(direction: ScrollDirection): boolean {
+  const bridge = getBridge();
+  if (!bridge?.accessibilityScroll) return false;
+  try {
+    return Boolean(bridge.accessibilityScroll(direction));
+  } catch {
+    return false;
+  }
+}
+
+export function accessibilityClickTextNative(query: string): boolean {
+  const bridge = getBridge();
+  if (!bridge?.accessibilityClickText) return false;
+  try {
+    return Boolean(bridge.accessibilityClickText(query));
+  } catch {
+    return false;
+  }
+}
+
+export function accessibilityTypeTextNative(text: string, submit = true): boolean {
+  const bridge = getBridge();
+  if (!bridge?.accessibilityTypeText) return false;
+  try {
+    return Boolean(bridge.accessibilityTypeText(text, submit));
+  } catch {
+    return false;
+  }
+}
+
+export function accessibilityTapPercentNative(xPct: number, yPct: number): boolean {
+  const bridge = getBridge();
+  if (!bridge?.accessibilityTapPercent) return false;
+  try {
+    return Boolean(bridge.accessibilityTapPercent(xPct, yPct));
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeScreenSummary(): string {
+  const bridge = getBridge();
+  if (!bridge?.getScreenSummary) return '';
+  try {
+    return bridge.getScreenSummary() || '';
+  } catch {
+    return '';
+  }
+}
+
 export function requestNativeRuntimePermission(
-  permissionType: 'microphone' | 'camera' | 'notifications'
+  permissionType: NativeRuntimePermissionType
 ): boolean {
   const bridge = getBridge();
   if (!bridge?.requestRuntimePermission) return false;
@@ -271,7 +559,7 @@ export function requestNativeRuntimePermission(
 }
 
 export function hasNativeRuntimePermission(
-  permissionType: 'microphone' | 'camera' | 'notifications'
+  permissionType: NativeRuntimePermissionType
 ): boolean {
   const bridge = getBridge();
   if (!bridge?.hasRuntimePermission) return false;

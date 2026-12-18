@@ -3,7 +3,10 @@ import { probeDeviceTelemetry } from '../../core/diagnostics';
 import {
   getNativeInstalledApps,
   isNativeAndroidApk,
+  type AudioStreamType,
+  type MediaControlAction,
   type NativeGlobalAction,
+  type ScrollDirection,
   type SystemSettingsScreen,
 } from '../../core/nativeBridge';
 
@@ -99,7 +102,7 @@ export const BUILTIN_ANDROID_SHORTCUTS: AppShortcut[] = [
     category: 'Communication',
     launchUrl: 'tel:',
     androidPackage: 'com.android.dialer',
-    description: 'Opens native Android phone dialer without auto-calling',
+    description: 'Opens native Android phone dialer',
   },
   {
     id: 'messages',
@@ -110,6 +113,37 @@ export const BUILTIN_ANDROID_SHORTCUTS: AppShortcut[] = [
     description: 'Opens native Android SMS composer',
   },
 ];
+
+const APP_ALIASES: Record<string, string[]> = {
+  yt: ['youtube', 'com.google.android.youtube'],
+  youtube: ['youtube', 'com.google.android.youtube'],
+  wa: ['whatsapp', 'com.whatsapp'],
+  whatsapp: ['whatsapp', 'com.whatsapp'],
+  ig: ['instagram', 'com.instagram.android'],
+  insta: ['instagram', 'com.instagram.android'],
+  instagram: ['instagram', 'com.instagram.android'],
+  fb: ['facebook', 'com.facebook.katana'],
+  facebook: ['facebook', 'com.facebook.katana'],
+  chrome: ['chrome', 'com.android.chrome'],
+  browser: ['chrome', 'browser'],
+  playstore: ['google play store', 'play store', 'com.android.vending'],
+  'play store': ['google play store', 'play store', 'com.android.vending'],
+  calc: ['calculator'],
+  cam: ['camera'],
+  snap: ['snapchat', 'com.snapchat.android'],
+  snapchat: ['snapchat', 'com.snapchat.android'],
+  tg: ['telegram', 'org.telegram.messenger'],
+  telegram: ['telegram', 'org.telegram.messenger'],
+};
+
+function cleanTargetPhrase(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(/\b(?:directly|right\s+now|now|please|pls|quickly|automatically|auto|for\s+me|my|the|app|application)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export function loadCustomShortcuts(): AppShortcut[] {
   try {
@@ -232,13 +266,32 @@ export function triggerHapticPulse(): ActionExecutionResult {
 
 export type MatchedPhoneCommand =
   | { type: 'launch-app'; app: AppShortcut }
+  | { type: 'open-url'; url: string }
+  | { type: 'web-search'; query: string }
+  | { type: 'youtube-play'; query: string; autoPlay: boolean }
+  | { type: 'search-in-app'; appName: string; query: string }
+  | { type: 'maps-navigate'; destination: string }
+  | { type: 'call-number'; phoneNumber: string; directCall: boolean }
+  | { type: 'send-sms'; phoneNumber: string; body: string }
+  | { type: 'send-whatsapp'; message: string }
+  | { type: 'set-timer'; seconds: number; label: string }
+  | { type: 'set-alarm'; hour24: number; minute: number; label: string }
+  | { type: 'volume-adjust'; stream: AudioStreamType; delta: number }
+  | { type: 'volume-set'; stream: AudioStreamType; percent: number }
+  | { type: 'mute'; muted: boolean }
+  | { type: 'media-control'; action: MediaControlAction }
+  | { type: 'brightness-set'; percent: number }
   | { type: 'battery-info' }
   | { type: 'network-info' }
   | { type: 'share-text'; text: string }
   | { type: 'haptic' }
-  | { type: 'torch'; enabled: boolean }
+  | { type: 'torch'; enabled?: boolean; toggle?: boolean }
   | { type: 'overlay'; enabled?: boolean; openSettings?: boolean }
   | { type: 'accessibility'; action?: NativeGlobalAction; openSettings?: boolean }
+  | { type: 'scroll-screen'; direction: ScrollDirection }
+  | { type: 'tap-text'; query: string }
+  | { type: 'type-text'; text: string; submit: boolean }
+  | { type: 'read-screen' }
   | { type: 'system-settings'; screen: SystemSettingsScreen; label: string }
   | { type: 'native-restricted'; requestedName: string; reason: string };
 
@@ -246,29 +299,24 @@ export function matchStage4Command(
   rawText: string,
   allShortcuts: AppShortcut[]
 ): MatchedPhoneCommand | null {
-  const lower = rawText.trim().toLowerCase();
+  const trimmed = rawText.trim();
+  const lower = trimmed.toLowerCase();
+  const nativeMode = isNativeAndroidApk();
 
-  // Torch / Flashlight controls
-  if (
-    /(?:turn\s+on|enable|start|switch\s+on)\s+(?:the\s+)?(?:torch|flashlight|flash\s*light)/.test(
-      lower
-    ) ||
-    lower === 'torch on' ||
-    lower === 'flashlight on'
-  ) {
-    return { type: 'torch', enabled: true };
-  }
-  if (
-    /(?:turn\s+off|disable|stop|switch\s+off)\s+(?:the\s+)?(?:torch|flashlight|flash\s*light)/.test(
-      lower
-    ) ||
-    lower === 'torch off' ||
-    lower === 'flashlight off'
-  ) {
-    return { type: 'torch', enabled: false };
+  // 1. Torch / Flashlight (flexible natural phrasing)
+  if (/\b(?:torch|flashlight|flash\s*light)\b/.test(lower)) {
+    if (/\b(?:off|disable|stop|close|kill|down)\b/.test(lower)) {
+      return { type: 'torch', enabled: false };
+    }
+    if (/\b(?:toggle|switch)\b/.test(lower) && !/\b(?:on|off)\b/.test(lower)) {
+      return { type: 'torch', toggle: true };
+    }
+    if (/\b(?:on|enable|start|open|activate|light)\b/.test(lower) || lower === 'torch' || lower === 'flashlight') {
+      return { type: 'torch', enabled: true };
+    }
   }
 
-  // Floating overlay / Display over other apps
+  // 2. Display Over Apps / Floating Orb
   if (
     lower.includes('display over apps') ||
     lower.includes('overlay permission') ||
@@ -277,23 +325,17 @@ export function matchStage4Command(
     return { type: 'overlay', openSettings: true };
   }
   if (
-    lower.includes('show floating orb') ||
-    lower.includes('turn on overlay') ||
-    lower.includes('enable overlay') ||
-    lower.includes('start overlay')
+    /(?:show|enable|start|turn\s+on|open)\s+(?:the\s+)?(?:floating\s+orb|overlay)/.test(lower)
   ) {
     return { type: 'overlay', enabled: true };
   }
   if (
-    lower.includes('hide floating orb') ||
-    lower.includes('turn off overlay') ||
-    lower.includes('disable overlay') ||
-    lower.includes('stop overlay')
+    /(?:hide|disable|stop|turn\s+off|close)\s+(?:the\s+)?(?:floating\s+orb|overlay)/.test(lower)
   ) {
     return { type: 'overlay', enabled: false };
   }
 
-  // Accessibility & global Android actions
+  // 3. Accessibility Settings & Global System Controls
   if (
     lower.includes('accessibility permission') ||
     lower.includes('accessibility settings') ||
@@ -302,19 +344,217 @@ export function matchStage4Command(
   ) {
     return { type: 'accessibility', openSettings: true };
   }
-  if (lower === 'go home' || lower === 'home screen') {
+  if (/\b(?:take|capture)\s+(?:a\s+)?screenshot\b/.test(lower) || lower === 'screenshot') {
+    return { type: 'accessibility', action: 'screenshot' };
+  }
+  if (/\block\s+(?:the\s+)?(?:screen|phone|device)\b/.test(lower) || lower === 'lock screen') {
+    return { type: 'accessibility', action: 'lock-screen' };
+  }
+  if (/\b(?:power\s+menu|power\s+dialog)\b/.test(lower)) {
+    return { type: 'accessibility', action: 'power-dialog' };
+  }
+  if (/\bsplit\s+screen\b/.test(lower)) {
+    return { type: 'accessibility', action: 'split-screen' };
+  }
+  if (/^(?:go\s+home|home\s+screen)$/.test(lower)) {
     return { type: 'accessibility', action: 'home' };
   }
-  if (lower === 'open notifications' || lower === 'show notifications') {
+  if (/^(?:go\s+back|navigate\s+back)$/.test(lower)) {
+    return { type: 'accessibility', action: 'back' };
+  }
+  if (lower.includes('open notifications') || lower.includes('show notifications')) {
     return { type: 'accessibility', action: 'notifications' };
   }
-  if (lower === 'open quick settings' || lower === 'show quick settings') {
+  if (lower.includes('quick settings')) {
     return { type: 'accessibility', action: 'quick-settings' };
   }
-  if (lower === 'show recents' || lower === 'recent apps') {
+  if (lower === 'show recents' || lower === 'recent apps' || lower === 'open recents') {
     return { type: 'accessibility', action: 'recents' };
   }
 
+  // 4. Screen Automation: Scroll, Tap, Type, Read Screen
+  const scrollMatch = /^scroll\s+(up|down|left|right)\b/i.exec(lower);
+  if (scrollMatch) {
+    return { type: 'scroll-screen', direction: scrollMatch[1] as ScrollDirection };
+  }
+
+  const tapMatch = /^(?:tap|click|press)\s+(?:on\s+)?["']?(.+?)["']?$/i.exec(trimmed);
+  if (tapMatch && tapMatch[1].trim()) {
+    return { type: 'tap-text', query: tapMatch[1].trim() };
+  }
+
+  const typeMatch = /^type\s+["']?(.+?)["']?$/i.exec(trimmed);
+  if (typeMatch && typeMatch[1].trim()) {
+    return { type: 'type-text', text: typeMatch[1].trim(), submit: true };
+  }
+
+  if (
+    lower === 'what is on screen' ||
+    lower === "what's on screen" ||
+    lower === 'read screen'
+  ) {
+    return { type: 'read-screen' };
+  }
+
+  // 5. Volume, Mute, Media Playback & Brightness
+  const volSetMatch =
+    /(?:set\s+)?(?:(media|ring|alarm|notification|call)\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?/i.exec(
+      lower
+    );
+  if (volSetMatch) {
+    const stream = (volSetMatch[1] as AudioStreamType | undefined) ?? 'media';
+    const pct = Math.max(0, Math.min(100, Number(volSetMatch[2])));
+    return { type: 'volume-set', stream, percent: pct };
+  }
+  if (/\b(?:volume\s+up|increase\s+volume|louder|turn\s+up\s+(?:the\s+)?volume)\b/.test(lower)) {
+    return { type: 'volume-adjust', stream: 'media', delta: 1 };
+  }
+  if (/\b(?:volume\s+down|decrease\s+volume|quieter|lower\s+volume|turn\s+down\s+(?:the\s+)?volume)\b/.test(lower)) {
+    return { type: 'volume-adjust', stream: 'media', delta: -1 };
+  }
+  if (lower === 'mute' || /\bmute\s+(?:phone|media|audio|sound|volume)\b/.test(lower)) {
+    return { type: 'mute', muted: true };
+  }
+  if (lower === 'unmute' || /\bunmute\s+(?:phone|media|audio|sound|volume)\b/.test(lower)) {
+    return { type: 'mute', muted: false };
+  }
+  if (/\b(?:pause\s+(?:music|video|media|playback)|resume\s+(?:music|video|media)|play\s+pause)\b/.test(lower)) {
+    return { type: 'media-control', action: 'play-pause' };
+  }
+  if (/\b(?:next\s+(?:song|track|video)|skip\s+(?:song|track))\b/.test(lower)) {
+    return { type: 'media-control', action: 'next' };
+  }
+  if (/\b(?:previous\s+(?:song|track|video)|prev\s+(?:song|track))\b/.test(lower)) {
+    return { type: 'media-control', action: 'previous' };
+  }
+
+  const brightMatch =
+    /(?:set\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?/i.exec(lower);
+  if (brightMatch) {
+    return {
+      type: 'brightness-set',
+      percent: Math.max(1, Math.min(100, Number(brightMatch[1]))),
+    };
+  }
+
+  // 6. Native Android Clock Timer & Alarm
+  const timerMatch =
+    /(?:set|start)\s+(?:a\s+)?timer\s+(?:for\s+)?(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)/i.exec(
+      lower
+    );
+  if (timerMatch) {
+    const num = Number(timerMatch[1]);
+    const unit = timerMatch[2];
+    const seconds = unit.startsWith('h')
+      ? num * 3600
+      : unit.startsWith('m')
+        ? num * 60
+        : num;
+    return { type: 'set-timer', seconds, label: `NEXUS Timer (${num} ${unit})` };
+  }
+
+  const alarmMatch =
+    /(?:set|create)\s+(?:an?\s+)?alarm\s+(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i.exec(
+      lower
+    );
+  if (alarmMatch) {
+    let hour = Number(alarmMatch[1]);
+    const minute = alarmMatch[2] ? Number(alarmMatch[2]) : 0;
+    const ampm = alarmMatch[3];
+    if (ampm === 'pm' && hour < 12) hour += 12;
+    if (ampm === 'am' && hour === 12) hour = 0;
+    return { type: 'set-alarm', hour24: hour, minute, label: 'NEXUS Alarm' };
+  }
+
+  // 7. YouTube Auto-Search & Auto-Play
+  const ytPlayMatch1 =
+    /^(?:open\s+youtube\s+and\s+)?(?:play|watch|search|find)\s+(.+?)\s+(?:on|in)\s+(?:youtube|yt)(?:\s+automatically|\s+directly)?$/i.exec(
+      trimmed
+    );
+  if (ytPlayMatch1) {
+    const q = ytPlayMatch1[1].replace(/\b(?:video|song|automatically|directly)\b/gi, ' ').trim();
+    return { type: 'youtube-play', query: q || ytPlayMatch1[1].trim(), autoPlay: true };
+  }
+
+  const ytPlayMatch2 =
+    /^(?:youtube|yt)\s+(?:play|search|watch)\s+(.+)$/i.exec(trimmed);
+  if (ytPlayMatch2) {
+    return { type: 'youtube-play', query: ytPlayMatch2[1].trim(), autoPlay: true };
+  }
+
+  const autoVideoMatch =
+    /^(?:play\s+(?:the\s+)?video|auto\s*play\s+video)\s+(.+)$/i.exec(trimmed);
+  if (autoVideoMatch) {
+    return { type: 'youtube-play', query: autoVideoMatch[1].trim(), autoPlay: true };
+  }
+
+  // 8. Browser / Google Search & Search Inside Any App
+  const searchOnAppMatch =
+    /^(?:open\s+(.+?)\s+and\s+search(?:\s+for)?\s+(.+)|search(?:\s+for)?\s+(.+?)\s+(?:on|in)\s+(.+))$/i.exec(
+      trimmed
+    );
+  if (searchOnAppMatch) {
+    const appRaw = (searchOnAppMatch[1] || searchOnAppMatch[4] || '').trim();
+    const qRaw = (searchOnAppMatch[2] || searchOnAppMatch[3] || '').trim();
+    const appClean = cleanTargetPhrase(appRaw).toLowerCase();
+    if (
+      appClean === 'google' ||
+      appClean === 'browser' ||
+      appClean === 'chrome' ||
+      appClean === 'web' ||
+      appClean === 'internet'
+    ) {
+      return { type: 'web-search', query: qRaw };
+    }
+    if (appClean === 'youtube' || appClean === 'yt') {
+      return { type: 'youtube-play', query: qRaw, autoPlay: true };
+    }
+    return { type: 'search-in-app', appName: appClean || appRaw, query: qRaw };
+  }
+
+  const googleSearchMatch =
+    /^(?:google|search\s+web|web\s+search|browser\s+search|search\s+for|search)\s+(.+)$/i.exec(
+      trimmed
+    );
+  if (googleSearchMatch && googleSearchMatch[1].trim()) {
+    return { type: 'web-search', query: googleSearchMatch[1].trim() };
+  }
+
+  // 9. Maps Navigation
+  const mapsMatch =
+    /^(?:navigate\s+to|directions\s+to|route\s+to|open\s+maps\s+(?:to|for))\s+(.+)$/i.exec(
+      trimmed
+    );
+  if (mapsMatch && mapsMatch[1].trim()) {
+    return { type: 'maps-navigate', destination: mapsMatch[1].trim() };
+  }
+
+  // 10. Direct Phone Call, Dialer, SMS & WhatsApp
+  const callMatch = /^(call|dial)\s+([+\d][\d\s-]{2,})$/i.exec(trimmed);
+  if (callMatch) {
+    return {
+      type: 'call-number',
+      phoneNumber: callMatch[2].trim(),
+      directCall: callMatch[1].toLowerCase() === 'call',
+    };
+  }
+
+  const smsMatch = /^(?:send\s+)?(?:sms|text)\s+([+\d][\d\s-]{2,})(?:\s+(.+))?$/i.exec(trimmed);
+  if (smsMatch) {
+    return {
+      type: 'send-sms',
+      phoneNumber: smsMatch[1].trim(),
+      body: (smsMatch[2] || '').trim(),
+    };
+  }
+
+  const waMsgMatch =
+    /^(?:send\s+)?whatsapp\s+(?:message\s+)?(.+)$/i.exec(trimmed);
+  if (waMsgMatch && !/^whatsapp\s*(?:directly|now|please|app)?$/i.test(trimmed)) {
+    return { type: 'send-whatsapp', message: waMsgMatch[1].trim() };
+  }
+
+  // 11. Telemetry & Haptics & Share
   if (
     lower.includes('battery') ||
     lower === 'power status' ||
@@ -337,156 +577,95 @@ export function matchStage4Command(
   }
 
   if (lower.startsWith('share ')) {
-    const shareBody = rawText.trim().slice(6).trim();
+    const shareBody = trimmed.slice(6).trim();
     if (shareBody) {
       return { type: 'share-text', text: shareBody };
     }
   }
 
-  const openMatch = /^(?:open|launch|start|run)\s+(.+)$/i.exec(rawText.trim());
+  // 12. Open System Settings, Websites, or Any Installed App
+  const openMatch = /^(?:open|launch|start|run|go\s+to)\s+(.+)$/i.exec(trimmed);
   if (openMatch) {
-    const target = openMatch[1].trim().replace(/[.!?]+$/, '');
-    const targetLower = target.toLowerCase();
-    const nativeMode = isNativeAndroidApk();
+    const rawTarget = openMatch[1].trim().replace(/[.!?]+$/, '');
+    const targetClean = cleanTargetPhrase(rawTarget);
+    const targetLower = (targetClean || rawTarget).toLowerCase();
 
-    if (targetLower === 'wifi settings' || targetLower === 'wi-fi settings') {
-      if (nativeMode) {
-        return { type: 'system-settings', screen: 'wifi', label: 'Wi-Fi Settings' };
-      }
-      return {
-        type: 'native-restricted',
-        requestedName: target,
-        reason:
-          'Opening Android / ColorOS Wi-Fi settings requires the native Kotlin APK.',
-      };
+    // Direct website URL like "open youtube.com" or "go to https://github.com"
+    if (/^(?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?:\/.*)?$/i.test(rawTarget) && !rawTarget.includes(' ')) {
+      const url = /^https?:\/\//i.test(rawTarget) ? rawTarget : `https://${rawTarget}`;
+      return { type: 'open-url', url };
     }
 
-    if (targetLower === 'bluetooth settings') {
-      if (nativeMode) {
+    const settingsRoutes: { keys: string[]; screen: SystemSettingsScreen; label: string }[] = [
+      { keys: ['wifi', 'wi-fi', 'wifi settings', 'wi-fi settings'], screen: 'wifi', label: 'Wi-Fi Settings' },
+      { keys: ['bluetooth', 'bluetooth settings'], screen: 'bluetooth', label: 'Bluetooth Settings' },
+      { keys: ['display settings', 'screen settings'], screen: 'display', label: 'Display Settings' },
+      { keys: ['sound settings', 'volume settings', 'audio settings'], screen: 'sound', label: 'Sound Settings' },
+      { keys: ['battery settings', 'power settings'], screen: 'battery', label: 'Battery Settings' },
+      { keys: ['storage settings'], screen: 'storage', label: 'Storage Settings' },
+      { keys: ['location settings', 'gps settings'], screen: 'location', label: 'Location Settings' },
+      { keys: ['app settings', 'app info', 'app permissions'], screen: 'app-details', label: 'NEXUS App Info & Permissions' },
+      { keys: ['android settings', 'system settings', 'phone settings'], screen: 'settings', label: 'Android Settings' },
+    ];
+
+    for (const route of settingsRoutes) {
+      if (route.keys.includes(targetLower)) {
+        if (nativeMode) {
+          return { type: 'system-settings', screen: route.screen, label: route.label };
+        }
         return {
-          type: 'system-settings',
-          screen: 'bluetooth',
-          label: 'Bluetooth Settings',
+          type: 'native-restricted',
+          requestedName: rawTarget,
+          reason: `Opening Android / ColorOS ${route.label} requires the native Kotlin APK.`,
         };
       }
-      return {
-        type: 'native-restricted',
-        requestedName: target,
-        reason:
-          'Opening Android / ColorOS Bluetooth settings requires the native Kotlin APK.',
-      };
     }
 
-    if (targetLower === 'display settings') {
-      if (nativeMode) {
-        return {
-          type: 'system-settings',
-          screen: 'display',
-          label: 'Display Settings',
-        };
-      }
-      return {
-        type: 'native-restricted',
-        requestedName: target,
-        reason:
-          'Opening Android / ColorOS Display settings requires the native Kotlin APK.',
-      };
-    }
-
-    if (
-      targetLower === 'app settings' ||
-      targetLower === 'app info' ||
-      targetLower === 'app permissions'
-    ) {
-      if (nativeMode) {
-        return {
-          type: 'system-settings',
-          screen: 'app-details',
-          label: 'NEXUS App Info & Permissions',
-        };
-      }
-      return {
-        type: 'native-restricted',
-        requestedName: target,
-        reason:
-          'Opening Android App Info & Permissions directly requires the native Kotlin APK.',
-      };
-    }
-
-    if (
-      targetLower === 'android settings' ||
-      targetLower === 'system settings'
-    ) {
-      if (nativeMode) {
-        return {
-          type: 'system-settings',
-          screen: 'settings',
-          label: 'Android Settings',
-        };
-      }
-      return {
-        type: 'native-restricted',
-        requestedName: target,
-        reason:
-          'Opening Android / ColorOS system settings screens directly requires native Kotlin Android SDK Intents (Settings.ACTION_*) which browsers cannot invoke.',
-      };
-    }
+    const aliasCandidates = APP_ALIASES[targetLower] ?? [targetLower];
 
     if (nativeMode) {
       const installed = getNativeInstalledApps();
-      const nativeHit =
-        installed.find((app) => app.name.toLowerCase() === targetLower) ??
-        installed.find((app) => app.name.toLowerCase().includes(targetLower));
-      if (nativeHit) {
-        return {
-          type: 'launch-app',
-          app: {
-            id: `pkg-${nativeHit.packageName}`,
-            name: nativeHit.name,
-            category: 'Utilities',
-            launchUrl: `android-app://${nativeHit.packageName}`,
-            androidPackage: nativeHit.packageName,
-            description: `Installed Android app (${nativeHit.packageName})`,
-          },
-        };
+      for (const candidate of aliasCandidates) {
+        const nativeHit =
+          installed.find((app) => app.name.toLowerCase() === candidate) ??
+          installed.find((app) => app.packageName.toLowerCase() === candidate) ??
+          installed.find((app) => app.name.toLowerCase().includes(candidate)) ??
+          installed.find((app) => candidate.includes(app.name.toLowerCase()) && app.name.length >= 3);
+        if (nativeHit) {
+          return {
+            type: 'launch-app',
+            app: {
+              id: `pkg-${nativeHit.packageName}`,
+              name: nativeHit.name,
+              category: 'Utilities',
+              launchUrl: `android-app://${nativeHit.packageName}`,
+              androidPackage: nativeHit.packageName,
+              description: `Installed Android app (${nativeHit.packageName})`,
+            },
+          };
+        }
       }
     }
 
-    if (targetLower === 'camera') {
-      return {
-        type: 'native-restricted',
-        requestedName: target,
-        reason:
-          'Direct camera launch & image capture activates in Stage 5 (Vision) after explicit camera permission.',
-      };
-    }
-
-    if (targetLower === 'chrome' && !nativeMode) {
-      return {
-        type: 'native-restricted',
-        requestedName: 'Chrome',
-        reason:
-          'NEXUS is already running inside Android Chrome. Opening external system settings or switching to another app by package name requires native Kotlin Android Intents.',
-      };
-    }
-
-    const found = allShortcuts.find(
-      (s) =>
-        s.name.toLowerCase() === targetLower ||
-        s.id.toLowerCase() === targetLower ||
-        s.name.toLowerCase().includes(targetLower)
-    );
-
-    if (found) {
-      return { type: 'launch-app', app: found };
+    for (const candidate of aliasCandidates) {
+      const found = allShortcuts.find(
+        (s) =>
+          s.name.toLowerCase() === candidate ||
+          s.id.toLowerCase() === candidate ||
+          s.androidPackage.toLowerCase() === candidate ||
+          s.name.toLowerCase().includes(candidate)
+      );
+      if (found) {
+        return { type: 'launch-app', app: found };
+      }
     }
 
     return {
       type: 'native-restricted',
-      requestedName: target,
+      requestedName: rawTarget,
       reason: nativeMode
-        ? `Could not find "${target}" among installed Android apps. Open the Phone tab to search all installed apps.`
-        : `"${target}" is not in your verified Stage 4 App Shortcuts list. Automatic scanning of all installed Android apps requires the native Kotlin APK with QUERY_ALL_PACKAGES, or you can add a custom shortcut URL in the Phone tab.`,
+        ? `Could not find "${rawTarget}" among installed Android apps. Open the Phone tab to search all installed apps.`
+        : `"${rawTarget}" is not in your verified Stage 4 App Shortcuts list. Sync & install the latest APK build to launch any installed app directly.`,
     };
   }
 

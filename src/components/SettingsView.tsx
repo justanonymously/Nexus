@@ -610,10 +610,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 py-1">
           <div>
             <span className="text-sm font-medium text-slate-200">
-              Confirm Sensitive Phone Actions
+              Ask Confirmation Before Opening Apps
             </span>
             <p className="text-xs text-slate-400">
-              Always explain intent and require explicit approval before executing device actions
+              Off by default so YouTube, apps, torch, and web searches launch directly without extra prompts
             </p>
           </div>
           <input
@@ -737,8 +737,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     { id: 'app-details', label: 'App Info & Permissions' },
                     { id: 'overlay', label: 'Display Over Apps' },
                     { id: 'accessibility', label: 'Accessibility' },
+                    { id: 'write-settings', label: 'Modify Settings' },
                     { id: 'wifi', label: 'Wi-Fi' },
                     { id: 'bluetooth', label: 'Bluetooth' },
+                    { id: 'sound', label: 'Sound' },
                     { id: 'settings', label: 'All Settings' },
                   ] as { id: SystemSettingsScreen; label: string }[]
                 ).map((item) => (

@@ -32,6 +32,7 @@ import {
   openNativeAccessibilitySettings,
   requestNativeOverlayPermission,
   requestNativeRuntimePermission,
+  requestNativeWriteSettingsPermission,
   scheduleNativeAlarm,
 } from './core/nativeBridge';
 import {
@@ -547,11 +548,15 @@ export default function App() {
       } else if (permissionId === 'accessibility' && isNativeAndroidApk()) {
         openNativeAccessibilitySettings();
         appendLog('info', 'Permissions', 'Opened Android Accessibility settings.');
+      } else if (permissionId === 'write_settings' && isNativeAndroidApk()) {
+        requestNativeWriteSettingsPermission();
+        appendLog('info', 'Permissions', 'Opened Android Modify System Settings permission.');
       } else if (
         isNativeAndroidApk() &&
         (permissionId === 'microphone' ||
           permissionId === 'camera' ||
-          permissionId === 'notifications')
+          permissionId === 'notifications' ||
+          permissionId === 'call')
       ) {
         const alreadyGranted = requestNativeRuntimePermission(permissionId);
         appendLog(

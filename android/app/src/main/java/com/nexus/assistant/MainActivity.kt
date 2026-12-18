@@ -29,6 +29,7 @@ import java.net.URLConnection
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var nativeBridge: NexusNativeBridge
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -60,8 +61,9 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = false
         }
 
-        val rootContainer = FrameLayout(this).apply {
+        rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#060B16"))
+            fitsSystemWindows = false
         }
 
         webView = WebView(this).apply {
@@ -79,11 +81,14 @@ class MainActivity : AppCompatActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
             val insets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
             WindowInsetsCompat.CONSUMED
         }
+        ViewCompat.requestApplyInsets(rootContainer)
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/") { path ->
@@ -133,7 +138,13 @@ class MainActivity : AppCompatActivity() {
                     return false
                 }
                 return try {
-                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    val intent = if (uri.scheme == "intent") {
+                        Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                    } else {
+                        Intent(Intent.ACTION_VIEW, uri)
+                    }
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
                     true
                 } catch (_: Exception) {
                     false
@@ -206,6 +217,13 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
+        }
+    }
+
     override fun onDestroy() {
         nativeBridge.shutdown()
         webView.destroy()
@@ -246,6 +264,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (!hasPermission(Manifest.permission.CAMERA)) {
             missing.add(Manifest.permission.CAMERA)
+        }
+        if (!hasPermission(Manifest.permission.CALL_PHONE)) {
+            missing.add(Manifest.permission.CALL_PHONE)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
