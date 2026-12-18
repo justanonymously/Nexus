@@ -55,13 +55,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#12171F]/75 backdrop-blur-xl">
+      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#0B0F14]/85 backdrop-blur-xl">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
           <button
             type="button"
             onClick={onLogoClick}
-            className="flex min-h-[44px] items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-400"
-            aria-label="NEXUS Dashboard Home"
+            className="flex min-h-[44px] items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#19E6D4]"
+            aria-label="NEXUS Home"
           >
             <svg
               viewBox="0 0 36 36"
@@ -72,7 +72,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 cx="18"
                 cy="18"
                 r="14.5"
-                fill="rgba(255,255,255,0.04)"
+                fill="rgba(25,230,212,0.06)"
                 stroke="rgba(255,255,255,0.16)"
                 strokeWidth="1.2"
               />
@@ -81,8 +81,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 cy="18"
                 r="10"
                 fill="none"
-                stroke="var(--nexus-accent)"
-                strokeOpacity="0.65"
+                stroke="#19E6D4"
+                strokeOpacity="0.8"
                 strokeWidth="1.5"
                 strokeDasharray="24 10"
                 strokeLinecap="round"
@@ -91,10 +91,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 cx="18"
                 cy="18"
                 r="3.5"
-                fill="var(--nexus-hud-amber)"
+                fill="#FF9F1C"
               />
             </svg>
-            <span className="font-display text-base font-bold tracking-[0.1em] text-slate-50 whitespace-nowrap shrink-0">
+            <span className="font-display text-base font-bold tracking-[0.12em] text-white whitespace-nowrap shrink-0">
               NEXUS
             </span>
           </button>
@@ -102,20 +102,20 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <div className="flex items-center gap-3 sm:gap-5 shrink-0">
             <div
               className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
-              aria-label={isOnline ? 'Network online' : 'Network offline'}
+              aria-label={isOnline ? 'Server online' : 'Server offline'}
             >
               {isOnline ? (
-                <Wifi className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
+                <Wifi className="h-3.5 w-3.5 text-[#19E6D4]" aria-hidden="true" />
               ) : (
-                <WifiOff className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                <WifiOff className="h-3.5 w-3.5 text-[#FF9F1C]" aria-hidden="true" />
               )}
-              <span className={isOnline ? 'text-slate-200' : 'text-amber-300'}>
+              <span className={isOnline ? 'text-[#19E6D4]' : 'text-[#FF9F1C]'}>
                 {isOnline ? 'Online' : 'Offline'}
               </span>
             </div>
 
             <span
-              className="font-mono-tabular text-[11px] sm:text-xs text-slate-400 whitespace-nowrap shrink-0"
+              className="font-mono text-[11px] sm:text-xs text-[#8995A3] whitespace-nowrap shrink-0"
               aria-label="Current local time"
             >
               {timeText}

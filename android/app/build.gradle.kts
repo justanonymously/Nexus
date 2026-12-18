@@ -15,9 +15,36 @@ android {
         versionName = "1.0.0"
     }
 
+    signingConfigs {
+        create("release") {
+            val keystoreFile = rootProject.file("keystore.properties")
+            val envStore = System.getenv("NEXUS_KEYSTORE_PATH")
+            if (keystoreFile.exists()) {
+                val props = java.util.Properties()
+                props.load(java.io.FileInputStream(keystoreFile))
+                storeFile = rootProject.file(props.getProperty("storeFile", "nexus-release.jks"))
+                storePassword = props.getProperty("storePassword", "")
+                keyAlias = props.getProperty("keyAlias", "nexus")
+                keyPassword = props.getProperty("keyPassword", "")
+            } else if (!envStore.isNullOrBlank()) {
+                storeFile = file(envStore)
+                storePassword = System.getenv("NEXUS_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("NEXUS_KEY_ALIAS") ?: "nexus"
+                keyPassword = System.getenv("NEXUS_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            val relSigning = signingConfigs.getByName("release")
+            signingConfig = if (relSigning.storeFile?.exists() == true) {
+                relSigning
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

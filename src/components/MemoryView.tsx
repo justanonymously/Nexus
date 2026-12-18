@@ -43,9 +43,12 @@ interface MemoryViewProps {
 
 const CATEGORIES: { id: 'all' | MemoryCategory; label: string }[] = [
   { id: 'all', label: 'All' },
-  { id: 'note', label: 'Notes' },
-  { id: 'preference', label: 'Preferences' },
   { id: 'fact', label: 'Facts' },
+  { id: 'preference', label: 'Preferences' },
+  { id: 'shortcut', label: 'Shortcuts' },
+  { id: 'roblox', label: 'Roblox' },
+  { id: 'macro', label: 'Macros' },
+  { id: 'note', label: 'Notes' },
   { id: 'vision', label: 'Vision' },
 ];
 
@@ -404,6 +407,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
               <option value="note">Note</option>
               <option value="preference">Preference</option>
               <option value="fact">Fact</option>
+              <option value="shortcut">App Shortcut</option>
+              <option value="roblox">Roblox Game</option>
+              <option value="macro">Learned Macro</option>
               <option value="vision">Vision</option>
             </select>
           </div>

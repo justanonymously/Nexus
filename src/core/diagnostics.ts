@@ -277,6 +277,18 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       canTestInBrowser: nativeActive,
     },
     {
+      id: 'read_contacts',
+      label: 'Contacts Access',
+      androidEquivalent: 'android.permission.READ_CONTACTS',
+      state: nativeActive
+        ? hasNativeRuntimePermission('read_contacts')
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Voice & text calling and messaging by contact name',
+      canTestInBrowser: nativeActive,
+    },
+    {
       id: 'query_all_packages',
       label: 'Installed App Discovery',
       androidEquivalent: 'QUERY_ALL_PACKAGES (Native Android SDK)',

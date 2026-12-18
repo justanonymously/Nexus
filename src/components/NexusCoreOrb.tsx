@@ -5,6 +5,7 @@ import { getCurrentVoiceEnergy } from '../modules/voice/voiceService';
 interface NexusCoreOrbProps {
   state: AssistantState;
   density: NexusSettings['coreDensity'];
+  voiceLevel?: number;
   batteryLevel?: number | null;
   batteryCharging?: boolean | null;
   isOnline?: boolean;
@@ -20,51 +21,111 @@ const STATE_META: Record<
     dispAmp: number;
     rgb: [number, number, number];
     secondaryRgb: [number, number, number];
+    ringColor: string;
+    accentRingColor: string;
+    badgeClass: string;
   }
 > = {
   idle: {
-    label: 'Standby',
-    description: 'Ambient neural core calm and ready for voice or touch commands',
+    label: 'Idle',
+    description: 'Core standing by for voice, wake phrase, or touch commands',
     speed: 0.42,
-    dispAmp: 0.11,
-    rgb: [226, 236, 245],
-    secondaryRgb: [34, 227, 212],
+    dispAmp: 0.1,
+    rgb: [220, 236, 245],
+    secondaryRgb: [25, 230, 212],
+    ringColor: '#19E6D4',
+    accentRingColor: '#FF9F1C',
+    badgeClass: 'text-[#19E6D4]',
   },
   listening: {
     label: 'Listening',
-    description: 'Microphone stream open and capturing your spoken command',
-    speed: 0.88,
+    description: 'Microphone active — audio-reactive capture in progress',
+    speed: 0.92,
     dispAmp: 0.15,
-    rgb: [34, 227, 212],
-    secondaryRgb: [226, 250, 248],
+    rgb: [25, 230, 212],
+    secondaryRgb: [224, 255, 251],
+    ringColor: '#19E6D4',
+    accentRingColor: '#19E6D4',
+    badgeClass: 'text-[#19E6D4]',
   },
   thinking: {
     label: 'Thinking',
-    description: 'Neural waves processing reasoning & context stream',
+    description: 'Reasoning over your request and planning the next action',
     speed: 1.55,
     dispAmp: 0.18,
-    rgb: [245, 166, 35],
-    secondaryRgb: [34, 227, 212],
+    rgb: [255, 159, 28],
+    secondaryRgb: [25, 230, 212],
+    ringColor: '#FF9F1C',
+    accentRingColor: '#19E6D4',
+    badgeClass: 'text-[#FF9F1C]',
+  },
+  executing: {
+    label: 'Executing',
+    description: 'Autonomous screen agent running Observe → Think → Act',
+    speed: 1.85,
+    dispAmp: 0.19,
+    rgb: [25, 230, 212],
+    secondaryRgb: [255, 159, 28],
+    ringColor: '#19E6D4',
+    accentRingColor: '#FF9F1C',
+    badgeClass: 'text-[#19E6D4]',
   },
   speaking: {
     label: 'Speaking',
-    description: 'Core Brain reactive pulse synchronized with NEXUS voice output',
+    description: 'Voice output synchronized with neural core telemetry',
     speed: 1.25,
     dispAmp: 0.21,
-    rgb: [34, 227, 212],
-    secondaryRgb: [245, 166, 35],
+    rgb: [25, 230, 212],
+    secondaryRgb: [255, 159, 28],
+    ringColor: '#19E6D4',
+    accentRingColor: '#FF9F1C',
+    badgeClass: 'text-[#19E6D4]',
+  },
+  success: {
+    label: 'Success',
+    description: 'Task completed and verified on device',
+    speed: 0.65,
+    dispAmp: 0.11,
+    rgb: [52, 211, 153],
+    secondaryRgb: [25, 230, 212],
+    ringColor: '#34D399',
+    accentRingColor: '#19E6D4',
+    badgeClass: 'text-emerald-400',
   },
   error: {
-    label: 'Alert',
-    description: 'Attention needed · Check alert banner or Developer Console',
-    speed: 0.55,
+    label: 'Error',
+    description: 'Action failed or requires permission — inspect activity log',
+    speed: 0.58,
     dispAmp: 0.19,
     rgb: [248, 113, 113],
-    secondaryRgb: [254, 202, 202],
+    secondaryRgb: [255, 159, 28],
+    ringColor: '#F87171',
+    accentRingColor: '#FF9F1C',
+    badgeClass: 'text-rose-400',
+  },
+  offline: {
+    label: 'Offline',
+    description: 'Server unreachable — local device skills remain available',
+    speed: 0.25,
+    dispAmp: 0.06,
+    rgb: [137, 149, 163],
+    secondaryRgb: [255, 159, 28],
+    ringColor: '#8995A3',
+    accentRingColor: '#FF9F1C',
+    badgeClass: 'text-[#FF9F1C]',
   },
 };
 
-const ALL_STATES: AssistantState[] = ['idle', 'listening', 'thinking', 'speaking', 'error'];
+const ALL_STATES: AssistantState[] = [
+  'idle',
+  'listening',
+  'thinking',
+  'executing',
+  'speaking',
+  'success',
+  'error',
+  'offline',
+];
 
 interface SphereParticle {
   nx: number;
@@ -77,7 +138,7 @@ interface SphereParticle {
 }
 
 function buildParticleSphere(density: NexusSettings['coreDensity']): SphereParticle[] {
-  const shellCount = density === 'minimal' ? 1350 : density === 'detailed' ? 2750 : 2050;
+  const shellCount = density === 'minimal' ? 1200 : density === 'detailed' ? 2400 : 1800;
   const coronaCount = Math.round(shellCount * 0.22);
   const total = shellCount + coronaCount;
   const particles: SphereParticle[] = [];
@@ -93,7 +154,6 @@ function buildParticleSphere(density: NexusSettings['coreDensity']): SphereParti
     const r = Math.sqrt(Math.max(0, 1 - y * y));
     const theta = goldenAngle * idx + (isCorona ? 1.37 : 0);
 
-    // Slight organic jitter so lattice moire disappears while preserving dense ridges
     const jitter = isCorona ? 0.11 : 0.032;
     const jx = (Math.sin(i * 12.9898) * 43758.5453) % 1;
     const jy = (Math.sin(i * 78.233) * 19341.123) % 1;
@@ -112,7 +172,7 @@ function buildParticleSphere(density: NexusSettings['coreDensity']): SphereParti
       ny,
       nz,
       radiusScale: isCorona ? 1.03 + frac * 0.16 : 0.96 + frac * 0.06,
-      dotSize: isCorona ? 0.65 + frac * 0.8 : 0.72 + frac * 0.95,
+      dotSize: isCorona ? 0.65 + frac * 0.78 : 0.7 + frac * 0.92,
       seed: frac * Math.PI * 2,
       isCorona,
     });
@@ -124,6 +184,7 @@ function buildParticleSphere(density: NexusSettings['coreDensity']): SphereParti
 export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   state,
   density,
+  voiceLevel = 0,
   batteryLevel = null,
   batteryCharging = null,
   isOnline = true,
@@ -131,10 +192,14 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<AssistantState>(state);
+  const voicePropRef = useRef<number>(voiceLevel);
   stateRef.current = state;
+  voicePropRef.current = voiceLevel;
 
-  const meta = STATE_META[state];
+  const meta = STATE_META[state] ?? STATE_META.idle;
   const isError = state === 'error';
+  const isActivePulse = state === 'listening' || state === 'speaking' || state === 'executing';
+  const ringScale = 1 + Math.min(0.08, Math.max(0, voiceLevel) * 0.08);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -176,7 +241,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
       const activeState = stateRef.current;
-      const target = STATE_META[activeState];
+      const target = STATE_META[activeState] ?? STATE_META.idle;
       const lerp = reduced ? 1 : Math.min(1, dt * 6);
 
       curSpeed += (target.speed - curSpeed) * lerp;
@@ -186,20 +251,18 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         curSecRgb[c] += (target.secondaryRgb[c] - curSecRgb[c]) * lerp;
       }
 
-      // Live voice energy from WebAudio / SpeechSynthesis / Native TTS + preview cadence when 'speaking' selected
-      const liveVoice = getCurrentVoiceEnergy();
+      const liveVoice = Math.max(getCurrentVoiceEnergy(), voicePropRef.current);
       const previewVoice =
         activeState === 'speaking' && !reduced
           ? Math.max(
               0.24,
-              0.46 +
-                0.28 * Math.sin(now * 0.0105) +
-                0.18 * Math.sin(now * 0.0195 + 1.1) +
-                0.08 * Math.cos(now * 0.031)
+              0.44 + 0.26 * Math.sin(now * 0.0105) + 0.16 * Math.sin(now * 0.0195 + 1.1)
             )
           : activeState === 'listening' && !reduced
-            ? 0.22 + 0.1 * Math.sin(now * 0.0055)
-            : 0;
+            ? 0.22 + 0.12 * Math.sin(now * 0.006)
+            : activeState === 'executing' && !reduced
+              ? 0.18 + 0.08 * Math.cos(now * 0.008)
+              : 0;
       const targetVoice = Math.max(liveVoice, previewVoice);
       curVoice += (targetVoice - curVoice) * (reduced ? 1 : Math.min(1, dt * 14));
 
@@ -217,7 +280,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       const cx = w * 0.5;
       const cy = h * 0.5;
       const minDim = Math.min(w, h);
-      const R = minDim * 0.345 * (1 + curVoice * 0.068);
+      const R = minDim * 0.34 * (1 + curVoice * 0.075);
       const fov = minDim * 1.38;
 
       const rMain = Math.round(curRgb[0]);
@@ -229,30 +292,29 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
 
       ctx.clearRect(0, 0, w, h);
 
-      // Deep dark circular core backdrop matching photo 2 contrast inside glass container
+      // Deep slate inner vignette
       const voidGrad = ctx.createRadialGradient(cx, cy, R * 0.15, cx, cy, minDim * 0.49);
-      voidGrad.addColorStop(0, 'rgba(6, 9, 14, 0.96)');
-      voidGrad.addColorStop(0.76, 'rgba(5, 7, 12, 0.92)');
-      voidGrad.addColorStop(1, 'rgba(5, 7, 12, 0)');
+      voidGrad.addColorStop(0, 'rgba(11, 15, 20, 0.96)');
+      voidGrad.addColorStop(0.76, 'rgba(8, 12, 17, 0.92)');
+      voidGrad.addColorStop(1, 'rgba(8, 12, 17, 0)');
       ctx.fillStyle = voidGrad;
       ctx.beginPath();
       ctx.arc(cx, cy, minDim * 0.49, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle voice-reactive outer glow behind the particle shell
-      const glowAlpha = activeState === 'idle' ? 0.09 + curVoice * 0.25 : 0.16 + curVoice * 0.32;
-      const auraGrad = ctx.createRadialGradient(cx, cy, R * 0.72, cx, cy, R * (1.38 + curVoice * 0.22));
-      auraGrad.addColorStop(0, `rgba(${rSec}, ${gSec}, ${bSec}, ${(glowAlpha * 0.45).toFixed(3)})`);
-      auraGrad.addColorStop(0.55, `rgba(${rMain}, ${gMain}, ${bMain}, ${(glowAlpha * 0.28).toFixed(3)})`);
+      // Subtle atmospheric aura
+      const glowAlpha = activeState === 'idle' ? 0.1 + curVoice * 0.25 : 0.17 + curVoice * 0.32;
+      const auraGrad = ctx.createRadialGradient(cx, cy, R * 0.72, cx, cy, R * (1.42 + curVoice * 0.24));
+      auraGrad.addColorStop(0, `rgba(${rSec}, ${gSec}, ${bSec}, ${(glowAlpha * 0.42).toFixed(3)})`);
+      auraGrad.addColorStop(0.55, `rgba(${rMain}, ${gMain}, ${bMain}, ${(glowAlpha * 0.26).toFixed(3)})`);
       auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = auraGrad;
       ctx.beginPath();
-      ctx.arc(cx, cy, R * 1.6, 0, Math.PI * 2);
+      ctx.arc(cx, cy, R * 1.65, 0, Math.PI * 2);
       ctx.fill();
 
-      // 3D rotation angles
-      const rotY = simTime * 0.26;
-      const rotX = 0.24 * Math.sin(simTime * 0.18) + 0.18;
+      const rotY = simTime * 0.28;
+      const rotX = 0.24 * Math.sin(simTime * 0.18) + 0.16;
       const cosY = Math.cos(rotY);
       const sinY = Math.sin(rotY);
       const cosX = Math.cos(rotX);
@@ -264,13 +326,12 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       const phaseC = simTime * 1.65;
       const scaleNorm = minDim / 320;
 
-      // Blend factor toward vibrant accent colors when speaking/listening/thinking
       const accentWeight =
         activeState === 'idle'
           ? Math.min(0.8, curVoice * 0.9)
-          : activeState === 'speaking'
-            ? 0.45 + curVoice * 0.45
-            : 0.58;
+          : activeState === 'offline'
+            ? 0.25
+            : 0.56 + curVoice * 0.35;
 
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
@@ -278,7 +339,6 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
 
-        // Multi-octave 3D harmonic wave displacement forming organic folds/ridges
         const w1 = Math.sin(p.nx * 4.5 + phaseA) * Math.cos(p.ny * 4.2 - phaseB);
         const w2 =
           Math.sin((p.nx + p.nz) * 6.8 - phaseC) *
@@ -286,7 +346,6 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         const w3 = Math.sin(p.nz * 10.5 + phaseB * 1.5) * Math.cos(p.nx * 9.2 - phaseC);
         const organicWave = w1 * 0.55 + w2 * 0.31 + w3 * 0.14;
 
-        // Voice-synchronized outward harmonic ripples
         const speechSpike =
           curVoice > 0.01
             ? Math.sin(p.ny * 8.5 + p.nx * 6.2 - now * 0.019 + p.seed * 0.3) *
@@ -299,9 +358,8 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
           (p.radiusScale +
             organicWave * waveAmp +
             speechSpike +
-            (p.isCorona ? curVoice * 0.08 : 0));
+            (p.isCorona ? curVoice * 0.09 : 0));
 
-        // Rotate around Y then X
         const x1 = p.nx * cosY - p.nz * sinY;
         const z1 = p.nx * sinY + p.nz * cosY;
         const y2 = p.ny * cosX - z1 * sinX;
@@ -315,34 +373,30 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         const sx = cx + px * persp;
         const sy = cy + py * persp;
 
-        // Grazing edge & ridge highlights create photo 2's luminous silver shell
-        const frontFactor = (z2 + 1) * 0.5; // 0 = far back, 1 = front center
-        const rimFactor = Math.pow(1 - Math.abs(z2), 1.65); // high along silhouette rim
+        const frontFactor = (z2 + 1) * 0.5;
+        const rimFactor = Math.pow(1 - Math.abs(z2), 1.65);
         const ridgeCrest = Math.max(0, organicWave + 0.25);
 
         let alpha =
-          (0.11 + frontFactor * 0.36 + rimFactor * 0.62 + ridgeCrest * 0.24) *
+          (0.11 + frontFactor * 0.35 + rimFactor * 0.62 + ridgeCrest * 0.24) *
           (p.isCorona ? 0.62 + curVoice * 0.35 : 0.94);
-        if (curVoice > 0.04) {
-          alpha *= 0.88 + curVoice * 0.36;
-        }
+        if (curVoice > 0.04) alpha *= 0.88 + curVoice * 0.36;
         alpha = Math.min(0.98, Math.max(0.06, alpha));
 
         const dotRadius =
           p.dotSize *
           scaleNorm *
           persp *
-          (0.75 + rimFactor * 0.38 + curVoice * 0.28);
+          (0.75 + rimFactor * 0.36 + curVoice * 0.28);
 
-        // Silver-white core with crisp accent shimmer on wave crests & speech swells
         const shimmer = Math.min(1, accentWeight * (0.35 + rimFactor * 0.65 + ridgeCrest * 0.45));
         const useSec = p.isCorona || organicWave > 0.32;
         const tR = useSec ? rSec : rMain;
         const tG = useSec ? gSec : gMain;
         const tB = useSec ? bSec : bMain;
 
-        const cr = Math.round(244 + (tR - 244) * shimmer);
-        const cg = Math.round(248 + (tG - 248) * shimmer);
+        const cr = Math.round(240 + (tR - 240) * shimmer);
+        const cg = Math.round(246 + (tG - 246) * shimmer);
         const cb = Math.round(252 + (tB - 252) * shimmer);
 
         ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
@@ -368,63 +422,130 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
 
   return (
     <section
-      aria-label="NEXUS Core Visualizer"
-      className="nexus-panel relative flex h-full flex-col justify-between overflow-hidden rounded-3xl px-5 py-5 sm:px-6 sm:py-6"
+      aria-label="NEXUS AI Core"
+      className="nexus-panel relative flex w-full flex-col items-center overflow-hidden rounded-[24px] px-4 py-5 sm:px-6 sm:py-6"
     >
-      {/* Clean unboxed top metadata */}
-      <div className="flex items-center justify-between gap-3 text-xs font-mono-tabular text-slate-400">
+      {/* Minimal top telemetry row */}
+      <div className="flex w-full items-center justify-between gap-3 text-[11px] font-mono text-[#8995A3]">
         <span className="whitespace-nowrap">
-          Power{' '}
-          <span className="text-slate-100 font-medium">
+          PWR{' '}
+          <span className="font-semibold text-white">
             {batteryLevel !== null ? `${batteryLevel}%` : 'AC'}
-            {batteryCharging ? ' +' : ''}
+            {batteryCharging ? '+' : ''}
           </span>
         </span>
         <span className="flex items-center gap-2 whitespace-nowrap">
-          <span className={isOnline ? 'text-teal-300' : 'text-amber-300'}>
-            {isOnline ? 'Link Ready' : 'Offline'}
+          <span className={isOnline ? 'text-[#19E6D4]' : 'text-[#FF9F1C]'}>
+            {isOnline ? 'LINK OK' : 'LOCAL'}
           </span>
           <span aria-hidden="true" className="text-slate-600">
             ·
           </span>
-          <span className={isError ? 'text-red-300' : 'text-amber-300 font-medium'}>
+          <span className={`font-semibold uppercase tracking-wider ${meta.badgeClass}`}>
             {meta.label}
           </span>
         </span>
       </div>
 
-      {/* Organic 3D Particle Brain Stage */}
-      <div className="relative my-3 flex w-full items-center justify-center">
-        <div className="relative w-full max-w-[300px] aspect-square flex items-center justify-center rounded-full border border-white/[0.06] bg-[#070A0F]/70 shadow-[inset_0_0_40px_rgba(0,0,0,0.85)]">
-          <canvas
-            ref={canvasRef}
-            className="h-full w-full rounded-full"
-            role="img"
-            aria-label={`NEXUS Particle Brain in ${meta.label} state`}
+      {/* Concentric animated Teal & Orange HUD Rings + 3D Particle Core */}
+      <div className="relative my-4 flex w-full items-center justify-center">
+        <div
+          className="relative flex aspect-square w-full max-w-[272px] items-center justify-center transition-transform duration-150 sm:max-w-[296px]"
+          style={{ transform: `scale(${ringScale})` }}
+        >
+          {/* SVG Animated Telemetry Rings */}
+          <svg
+            className="pointer-events-none absolute inset-0 h-full w-full"
+            viewBox="0 0 320 320"
+            aria-hidden="true"
+          >
+            {/* Outer subtle static ring */}
+            <circle
+              cx="160"
+              cy="160"
+              r="152"
+              fill="none"
+              stroke="rgba(255,255,255,0.06)"
+              strokeWidth="1"
+            />
+            {/* Slow rotating dashed Teal ring */}
+            <circle
+              cx="160"
+              cy="160"
+              r="142"
+              fill="none"
+              stroke={meta.ringColor}
+              strokeWidth="2"
+              strokeOpacity="0.65"
+              strokeDasharray="48 16 12 16"
+              strokeLinecap="round"
+              className="origin-center animate-[spin_22s_linear_infinite]"
+            />
+            {/* Counter-rotating Orange accent arc ring */}
+            <circle
+              cx="160"
+              cy="160"
+              r="130"
+              fill="none"
+              stroke={meta.accentRingColor}
+              strokeWidth="1.5"
+              strokeOpacity="0.5"
+              strokeDasharray="24 44 64 52"
+              strokeLinecap="round"
+              className="origin-center animate-[spin_16s_linear_infinite_reverse]"
+            />
+            {/* Inner subtle tick ring */}
+            <circle
+              cx="160"
+              cy="160"
+              r="118"
+              fill="none"
+              stroke={meta.ringColor}
+              strokeWidth="1"
+              strokeOpacity={isActivePulse ? '0.55' : '0.22'}
+              strokeDasharray="2 8"
+            />
+          </svg>
+
+          {/* Subtle pulse glow ring behind canvas */}
+          <div
+            className={`pointer-events-none absolute inset-9 rounded-full transition-opacity duration-500 ${
+              isActivePulse ? 'animate-pulse opacity-100' : 'opacity-50'
+            }`}
+            style={{
+              boxShadow: `inset 0 0 42px ${meta.ringColor}26, 0 0 36px ${meta.ringColor}1A`,
+            }}
           />
+
+          <div className="relative flex h-[74%] w-[74%] items-center justify-center rounded-full border border-white/[0.08] bg-[#0B0F14]/80 shadow-[inset_0_0_32px_rgba(0,0,0,0.85)]">
+            <canvas
+              ref={canvasRef}
+              className="h-full w-full rounded-full"
+              role="img"
+              aria-label={`NEXUS AI Core in ${meta.label} state`}
+            />
+          </div>
         </div>
       </div>
 
-      <div className="hud-horizon-bar w-full" aria-hidden="true" />
-
-      <div className="mt-3 text-center">
+      <div className="text-center">
         <p
           className={`font-display text-lg font-semibold tracking-tight ${
-            isError ? 'text-red-300' : 'text-slate-50'
+            isError ? 'text-rose-300' : 'text-white'
           }`}
         >
-          NEXUS Brain · {meta.label}
+          NEXUS · {meta.label}
         </p>
-        <p className="mt-1 text-xs leading-relaxed text-slate-400">
+        <p className="mt-0.5 max-w-xs text-xs leading-relaxed text-[#8995A3]">
           {meta.description}
         </p>
       </div>
 
-      {/* Smooth Glass Segmented Mode Selector */}
+      {/* 4x2 State Preview Switcher (8 states) */}
       <div
-        className="mt-4 grid grid-cols-5 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1"
+        className="mt-4 grid w-full grid-cols-4 gap-1 rounded-2xl border border-white/[0.08] bg-black/30 p-1"
         role="group"
-        aria-label="Preview Core Visual States"
+        aria-label="Core Visual State Selector"
       >
         {ALL_STATES.map((item) => {
           const active = state === item;
@@ -433,14 +554,16 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
               key={item}
               type="button"
               onClick={() => onCycleState(item)}
-              className={`min-h-[38px] rounded-xl px-1.5 text-[11px] font-medium capitalize transition-all whitespace-nowrap truncate ${
+              className={`min-h-[32px] rounded-xl px-1 text-[10px] font-medium capitalize transition-all ${
                 active
                   ? item === 'error'
-                    ? 'bg-red-500/25 text-red-100 border border-red-400/40 shadow-sm'
-                    : item === 'thinking'
-                      ? 'bg-amber-400/20 text-amber-100 border border-amber-400/45 shadow-sm'
-                      : 'bg-teal-400/20 text-teal-100 border border-teal-300/45 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-100 border border-transparent'
+                    ? 'border border-rose-400/45 bg-rose-500/20 text-rose-100'
+                    : item === 'thinking' || item === 'offline'
+                      ? 'border border-[#FF9F1C]/45 bg-[#FF9F1C]/15 text-[#FFD294]'
+                      : item === 'success'
+                        ? 'border border-emerald-400/45 bg-emerald-500/20 text-emerald-100'
+                        : 'border border-[#19E6D4]/45 bg-[#19E6D4]/15 text-[#BFFAF4]'
+                  : 'border border-transparent text-[#8995A3] hover:text-white'
               }`}
             >
               {item}

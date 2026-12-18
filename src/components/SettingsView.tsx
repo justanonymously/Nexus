@@ -1,220 +1,297 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   Cpu,
   Download,
-  Info,
+  ExternalLink,
   KeyRound,
+  Lock,
   Mic,
   Palette,
+  RefreshCw,
   RotateCcw,
   Shield,
-  Smartphone,
+  ShieldAlert,
+  Trash2,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { fetchServerStatus } from '../core/diagnostics';
 import {
+  clearRecentBridgeErrors,
   DEFAULT_HOSTED_SERVER_URL,
   getApiBaseUrl,
+  getNativeBridgeStatus,
+  getRecentBridgeErrors,
   isNativeAndroidApk,
   openNativeSystemSettings,
   setApiBaseUrl,
+  subscribeBridgeErrors,
+  type BridgeErrorEvent,
   type SystemSettingsScreen,
 } from '../core/nativeBridge';
 import { ACCENT_PRESETS } from '../core/settingsStore';
 import type {
   AccentPresetId,
+  AnimationIntensity,
   GeminiMaleVoice,
   GeminiModelId,
   NexusSettings,
   PermissionSnapshot,
   SystemStatusResponse,
-  ThinkingLevelPreset,
-  TtsEngineMode,
   VoiceProfilePreset,
 } from '../core/types';
-import { usePWAInstall } from '../hooks/usePWAInstall';
+import {
+  clearAuditLogs,
+  loadAppLockSettings,
+  loadAuditLogs,
+  saveAppLockSettings,
+  subscribeAuditLogs,
+  type ActionAuditLogEntry,
+  type AppLockSettings,
+} from '../modules/safety/safetyGuardrails';
 import {
   getAvailableVoices,
-  isSpeechRecognitionSupported,
-  isSpeechSynthesisSupported,
-  pickPreferredVoice,
   speakText,
   stopSpeaking,
   subscribeVoicesChanged,
   unlockAudioPlayback,
 } from '../modules/voice/voiceService';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface SettingsViewProps {
   settings: NexusSettings;
   permissions: PermissionSnapshot[];
   serverStatus: SystemStatusResponse | null;
+  serverHealthState?: 'checking' | 'online' | 'offline';
+  serverHealthError?: string | null;
   onUpdateSettings: (partial: Partial<NexusSettings>) => void;
   onResetSettings: () => void;
   onNavigateToConsole: () => void;
   onRefreshServer?: () => void;
+  onRefreshPermissions?: () => void;
 }
 
-const MODELS: { id: GeminiModelId; label: string; note: string }[] = [
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite (Fast Default)',
-    note: 'Lowest latency for responsive mobile chat and quick commands',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen (Deeper Reasoning)',
-    note: 'Higher reasoning capability; noticeably slower response time',
-  },
+const MODELS: { id: GeminiModelId; label: string }[] = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Fast Default)' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Deep Reasoning)' },
 ];
 
-const LANGUAGES = [
-  { code: 'en-US', label: 'English (US)' },
-  { code: 'en-IN', label: 'English (India)' },
-  { code: 'en-GB', label: 'English (UK)' },
-  { code: 'hi-IN', label: 'Hindi (India)' },
-];
+function mapPermissionToSettingsScreen(id: PermissionSnapshot['id']): SystemSettingsScreen {
+  switch (id) {
+    case 'accessibility':
+      return 'accessibility';
+    case 'notification_listener':
+      return 'notification-listener';
+    case 'overlay':
+      return 'overlay';
+    case 'usage_stats':
+      return 'usage-access';
+    case 'manage_storage':
+      return 'storage-manage';
+    case 'write_settings':
+      return 'write-settings';
+    default:
+      return 'app-details';
+  }
+}
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   permissions,
   serverStatus,
+  serverHealthState = 'checking',
+  serverHealthError,
   onUpdateSettings,
   onResetSettings,
   onNavigateToConsole,
   onRefreshServer,
+  onRefreshPermissions,
 }) => {
   const { isInstallable, isInstalled, install } = usePWAInstall();
-  const [apkServerUrl, setApkServerUrl] = useState<string>(
+  const [backendUrl, setBackendUrl] = useState(
     () => getApiBaseUrl() || DEFAULT_HOSTED_SERVER_URL
   );
-  const [apkServerSaved, setApkServerSaved] = useState(false);
-  const [serverTestNote, setServerTestNote] = useState<string | null>(null);
+  const [urlSaved, setUrlSaved] = useState(false);
   const [testingServer, setTestingServer] = useState(false);
+  const [serverTestNote, setServerTestNote] = useState<string | null>(null);
   const [voiceTestNote, setVoiceTestNote] = useState<string | null>(null);
-  const [blueprintNote, setBlueprintNote] = useState<string | null>(null);
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() =>
-    getAvailableVoices()
-  );
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => getAvailableVoices());
+
+  // App Lock state
+  const [appLock, setAppLock] = useState<AppLockSettings>(() => loadAppLockSettings());
+  const [pinInput, setPinInput] = useState('');
+  const [lockMessage, setLockMessage] = useState<string | null>(null);
+
+  // Diagnostics & Audit Logs
+  const [bridgeErrors, setBridgeErrors] = useState<BridgeErrorEvent[]>(() => getRecentBridgeErrors());
+  const [auditLogs, setAuditLogs] = useState<ActionAuditLogEntry[]>(() => loadAuditLogs());
+  const bridgeStatus = getNativeBridgeStatus();
 
   useEffect(() => {
     setVoices(getAvailableVoices());
-    return subscribeVoicesChanged(() => {
-      setVoices(getAvailableVoices());
-    });
+    const unsubVoices = subscribeVoicesChanged(() => setVoices(getAvailableVoices()));
+    const unsubErrors = subscribeBridgeErrors(() => setBridgeErrors(getRecentBridgeErrors()));
+    const unsubAudit = subscribeAuditLogs(setAuditLogs);
+    return () => {
+      unsubVoices();
+      unsubErrors();
+      unsubAudit();
+    };
   }, []);
 
-  const resolvedVoice = pickPreferredVoice(
-    voices,
-    settings.speechLanguage,
-    settings.selectedVoiceURI,
-    settings.voiceProfile !== 'custom'
-  );
+  const handleSaveBackendUrl = () => {
+    setApiBaseUrl(backendUrl);
+    setUrlSaved(true);
+    setServerTestNote('Saved backend URL.');
+    onRefreshServer?.();
+  };
+
+  const handleTestBackend = async () => {
+    setApiBaseUrl(backendUrl);
+    setUrlSaved(true);
+    setTestingServer(true);
+    const { data, error } = await fetchServerStatus();
+    setTestingServer(false);
+    onRefreshServer?.();
+    if (data?.serverOnline) {
+      setServerTestNote(
+        `Connected. ${data.geminiKeyConfigured ? 'Gemini API ready on server.' : 'Server online (GEMINI_API_KEY missing).'}`
+      );
+    } else {
+      setServerTestNote(`Offline (${error ?? 'unreachable'}). Local device actions still work.`);
+    }
+  };
+
+  const handleUpdatePin = () => {
+    if (pinInput.length < 4) {
+      setLockMessage('PIN must be at least 4 digits.');
+      return;
+    }
+    const next: AppLockSettings = { ...appLock, enabled: true, pin: pinInput };
+    saveAppLockSettings(next);
+    setAppLock(next);
+    setPinInput('');
+    setLockMessage('App Lock PIN updated and enabled.');
+  };
+
+  const handleToggleLock = (enabled: boolean) => {
+    if (enabled && !appLock.pin && pinInput.length < 4) {
+      setLockMessage('Set a 4+ digit PIN first before enabling App Lock.');
+      return;
+    }
+    const next: AppLockSettings = {
+      ...appLock,
+      enabled,
+      pin: enabled && pinInput.length >= 4 ? pinInput : appLock.pin,
+    };
+    saveAppLockSettings(next);
+    setAppLock(next);
+    setPinInput('');
+    setLockMessage(enabled ? 'App Lock enabled.' : 'App Lock disabled.');
+  };
 
   const handleSelectVoiceProfile = (profile: VoiceProfilePreset) => {
     if (profile === 'jarvis-male') {
-      onUpdateSettings({
-        voiceProfile: profile,
-        ttsPitch: 0.76,
-        ttsRate: 0.98,
-      });
+      onUpdateSettings({ voiceProfile: profile, ttsPitch: 0.78, ttsRate: 0.98 });
     } else if (profile === 'synthetic-robotic') {
-      onUpdateSettings({
-        voiceProfile: profile,
-        ttsPitch: 0.62,
-        ttsRate: 1.04,
-      });
+      onUpdateSettings({ voiceProfile: profile, ttsPitch: 0.62, ttsRate: 1.04 });
     } else {
       onUpdateSettings({ voiceProfile: profile });
     }
   };
 
+  const badgeForPermission = (state: PermissionSnapshot['state']) => {
+    if (state === 'granted') {
+      return 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300';
+    }
+    if (state === 'native-only') {
+      return 'border-white/10 bg-white/5 text-[#8995A3]';
+    }
+    return 'border-[#FF9F1C]/40 bg-[#FF9F1C]/15 text-[#FF9F1C]';
+  };
+
+  const labelForPermission = (state: PermissionSnapshot['state']) => {
+    if (state === 'granted') return 'Granted';
+    if (state === 'native-only') return 'APK Only';
+    if (state === 'denied') return 'Denied';
+    return 'Missing';
+  };
+
   return (
-    <section aria-label="Settings" className="space-y-5">
+    <section aria-label="Settings" className="mx-auto max-w-2xl space-y-5 pb-24 text-white">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-lg font-semibold text-slate-100">
-            NEXUS Settings
-          </h2>
-          <p className="text-xs text-slate-400">
-            Stored locally on your device · All 6 NEXUS stages configured
-          </p>
+          <h2 className="font-display text-lg font-bold text-white">Settings & Diagnostics</h2>
+          <p className="text-xs text-[#8995A3]">com.nexus.assistant · Private single-user build</p>
         </div>
-
         <button
           type="button"
           onClick={onResetSettings}
-          className="flex min-h-[44px] items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 py-2 text-xs font-medium text-slate-300 hover:border-amber-400/45 hover:text-amber-200 transition-colors"
+          className="flex items-center gap-1.5 rounded-2xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-[#FF9F1C]/40 hover:text-[#FF9F1C]"
         >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Reset Defaults</span>
+          <RotateCcw className="h-3.5 w-3.5" />
+          Reset
         </button>
       </div>
 
-      {/* Theme Customization */}
-      <div className="nexus-panel rounded-3xl p-5 space-y-4">
+      {/* 1. APPEARANCE */}
+      <div className="nexus-panel space-y-4 rounded-[24px] p-5">
         <div className="flex items-center gap-2.5">
-          <Palette className="h-4 w-4 text-teal-300" aria-hidden="true" />
-          <h3 className="font-display text-sm font-semibold text-slate-100">
-            Theme & Core Appearance
-          </h3>
+          <Palette className="h-4 w-4 text-[#19E6D4]" />
+          <h3 className="font-display text-sm font-bold text-white">Appearance</h3>
         </div>
 
-        <div>
-          <p className="text-xs text-slate-400 mb-2">Accent Spectrum</p>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            {(Object.keys(ACCENT_PRESETS) as AccentPresetId[]).map((presetId) => {
-              const preset = ACCENT_PRESETS[presetId];
-              const active = settings.accentPreset === presetId;
-              return (
-                <button
-                  key={presetId}
-                  type="button"
-                  onClick={() => onUpdateSettings({ accentPreset: presetId })}
-                  className={`flex min-h-[44px] items-center gap-3 rounded-2xl border px-3.5 py-2 text-left text-xs font-medium transition-colors ${
-                    active
-                      ? 'border-teal-300/45 bg-teal-400/15 text-slate-50'
-                      : 'border-white/10 bg-black/25 text-slate-300 hover:border-white/20'
-                  }`}
-                >
-                  <span
-                    className="h-4 w-4 rounded-full shrink-0 border border-white/20"
-                    style={{
-                      background: `linear-gradient(135deg, ${preset.primary} 55%, ${preset.amber} 55%)`,
-                    }}
-                  />
-                  <span>{preset.name}</span>
-                </button>
-              );
-            })}
-          </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {(Object.keys(ACCENT_PRESETS) as AccentPresetId[]).map((presetId) => {
+            const preset = ACCENT_PRESETS[presetId];
+            const active = settings.accentPreset === presetId;
+            return (
+              <button
+                key={presetId}
+                type="button"
+                onClick={() => onUpdateSettings({ accentPreset: presetId })}
+                className={`flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left text-xs font-medium ${
+                  active
+                    ? 'border-[#19E6D4]/45 bg-[#19E6D4]/15 text-white'
+                    : 'border-white/10 bg-[#0B0F14] text-[#8995A3]'
+                }`}
+              >
+                <span
+                  className="h-4 w-4 shrink-0 rounded-full border border-white/20"
+                  style={{ background: `linear-gradient(135deg, ${preset.primary} 55%, ${preset.amber} 55%)` }}
+                />
+                <span className="truncate">{preset.name}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
-            <p className="text-xs text-slate-400 mb-2">Core Brain Particle Density</p>
-            <div className="flex gap-1.5 rounded-2xl border border-white/10 bg-black/25 p-1">
-              {(['minimal', 'standard', 'detailed'] as const).map((density) => (
+            <p className="mb-1.5 text-xs text-[#8995A3]">Animation Intensity</p>
+            <div className="flex gap-1 rounded-2xl border border-white/10 bg-[#0B0F14] p-1">
+              {(['subtle', 'balanced', 'high'] as AnimationIntensity[]).map((lvl) => (
                 <button
-                  key={density}
+                  key={lvl}
                   type="button"
-                  onClick={() => onUpdateSettings({ coreDensity: density })}
-                  className={`flex-1 min-h-[38px] rounded-xl text-xs font-medium capitalize transition-colors ${
-                    settings.coreDensity === density
-                      ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
-                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  onClick={() => onUpdateSettings({ animationIntensity: lvl })}
+                  className={`flex-1 rounded-xl py-1.5 text-[11px] font-medium capitalize ${
+                    settings.animationIntensity === lvl
+                      ? 'bg-[#19E6D4]/20 text-[#19E6D4]'
+                      : 'text-[#8995A3]'
                   }`}
                 >
-                  {density}
+                  {lvl}
                 </button>
               ))}
             </div>
           </div>
 
           <div>
-            <div className="flex items-center justify-between text-xs mb-2">
-              <span className="text-slate-400">Glass Panel Opacity</span>
-              <span className="font-mono-tabular text-slate-200">
-                {Math.round(settings.panelOpacity * 100)}%
-              </span>
+            <div className="mb-1.5 flex justify-between text-xs">
+              <span className="text-[#8995A3]">Glass Opacity</span>
+              <span className="font-mono text-white">{Math.round(settings.panelOpacity * 100)}%</span>
             </div>
             <input
               type="range"
@@ -222,343 +299,198 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               max="0.92"
               step="0.02"
               value={settings.panelOpacity}
-              onChange={(e) =>
-                onUpdateSettings({ panelOpacity: Number(e.target.value) })
-              }
-              aria-label="Glass panel opacity"
-              className="w-full accent-teal-400 h-10 cursor-pointer"
+              onChange={(e) => onUpdateSettings({ panelOpacity: Number(e.target.value) })}
+              className="w-full accent-[#19E6D4]"
             />
           </div>
         </div>
 
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
+        <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3">
           <div>
-            <span className="text-sm font-medium text-slate-200">
-              Reduced Motion
-            </span>
-            <p className="text-xs text-slate-400">
-              Disables continuous rotation animations on the NEXUS core
-            </p>
+            <p className="text-xs font-medium text-white">Reduced Motion</p>
+            <p className="text-[11px] text-[#8995A3]">Minimize continuous ring & particle animations</p>
           </div>
           <input
             type="checkbox"
             checked={settings.reducedMotion}
-            onChange={(e) =>
-              onUpdateSettings({ reducedMotion: e.target.checked })
-            }
-            className="h-5 w-5 accent-teal-400"
+            onChange={(e) => onUpdateSettings({ reducedMotion: e.target.checked })}
+            className="h-5 w-5 accent-[#19E6D4]"
           />
         </label>
       </div>
 
-      {/* Gemini AI & API Security Architecture */}
-      <div className="nexus-panel rounded-2xl p-5 space-y-4">
-        <div className="flex items-center gap-2.5">
-          <KeyRound className="h-4 w-4 text-sky-400" aria-hidden="true" />
-          <h3 className="font-display text-sm font-semibold text-slate-100">
-            Gemini AI Configuration & Key Security
-          </h3>
+      {/* 2. AI & BACKEND */}
+      <div className="nexus-panel space-y-4 rounded-[24px] p-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <KeyRound className="h-4 w-4 text-[#19E6D4]" />
+            <h3 className="font-display text-sm font-bold text-white">AI & Backend</h3>
+          </div>
+          <span
+            className={`flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
+              serverHealthState === 'online'
+                ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                : 'border-[#FF9F1C]/40 bg-[#FF9F1C]/15 text-[#FF9F1C]'
+            }`}
+          >
+            {serverHealthState === 'online' ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+            {serverHealthState === 'online'
+              ? 'Online'
+              : serverHealthState === 'checking'
+                ? 'Checking'
+                : 'Offline'}
+          </span>
         </div>
 
         <div>
-          <label
-            htmlFor="model-select"
-            className="block text-xs text-slate-400 mb-1.5"
-          >
+          <label htmlFor="nexus-backend-url" className="mb-1.5 block text-xs text-[#8995A3]">
+            Editable Backend Server URL
+          </label>
+          <input
+            id="nexus-backend-url"
+            type="url"
+            value={backendUrl}
+            onChange={(e) => {
+              setBackendUrl(e.target.value);
+              setUrlSaved(false);
+              setServerTestNote(null);
+            }}
+            placeholder={DEFAULT_HOSTED_SERVER_URL}
+            className="w-full rounded-2xl border border-white/10 bg-[#0B0F14] px-3.5 py-2.5 font-mono text-xs text-white focus:border-[#19E6D4]/50 focus:outline-none"
+          />
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={handleSaveBackendUrl}
+              className="rounded-xl bg-[#19E6D4] px-4 py-2 text-xs font-bold text-[#0B0F14]"
+            >
+              {urlSaved ? 'Saved' : 'Save URL'}
+            </button>
+            <button
+              type="button"
+              disabled={testingServer}
+              onClick={() => void handleTestBackend()}
+              className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-xs font-medium text-white"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${testingServer ? 'animate-spin' : ''}`} />
+              Health Check
+            </button>
+          </div>
+          {(serverTestNote || serverHealthError) && (
+            <p className="mt-2 rounded-xl border border-white/10 bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#FF9F1C]">
+              {serverTestNote || serverHealthError}
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label htmlFor="nexus-model-select" className="mb-1.5 block text-xs text-[#8995A3]">
             Active Gemini Model
           </label>
           <select
-            id="model-select"
+            id="nexus-model-select"
             value={settings.selectedModel}
-            onChange={(e) =>
-              onUpdateSettings({
-                selectedModel: e.target.value as GeminiModelId,
-              })
-            }
-            className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 focus:border-teal-300/60 focus:outline-none"
+            onChange={(e) => onUpdateSettings({ selectedModel: e.target.value as GeminiModelId })}
+            className="w-full rounded-2xl border border-white/10 bg-[#0B0F14] px-3.5 py-2.5 text-xs text-white"
           >
             {MODELS.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.label} — {m.note}
+                {m.label}
               </option>
             ))}
           </select>
         </div>
 
-        {settings.selectedModel === 'gemini-4-hydrogen' && (
-          <div>
-            <p className="text-xs text-slate-400 mb-2">
-              Response Speed & Reasoning Depth
-            </p>
-            <div className="flex gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
-              {(
-                [
-                  { id: 'low', label: 'Fast (Low)' },
-                  { id: 'medium', label: 'Balanced' },
-                  { id: 'high', label: 'Deep (High)' },
-                ] as { id: ThinkingLevelPreset; label: string }[]
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => onUpdateSettings({ thinkingLevel: opt.id })}
-                  className={`flex-1 min-h-[38px] rounded-lg text-xs font-medium transition-colors ${
-                    settings.thinkingLevel === opt.id
-                      ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
-                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="rounded-xl border border-white/[0.08] bg-black/25 p-4 text-xs leading-relaxed text-slate-300 space-y-2">
-          <p className="font-medium text-slate-100">
-            Server Proxy Status:{' '}
-            {serverStatus?.geminiKeyConfigured
-              ? 'Connected (GEMINI_API_KEY active on server)'
-              : 'Waiting for GEMINI_API_KEY in AI Studio Settings > Secrets'}
-          </p>
-          <p className="text-slate-400">
-            API keys are never embedded in client source code, logs, or UI forms. Stage 2 routes Gemini requests through the Express backend proxy (/api/ai/chat). For a standalone native Android APK, use Android Keystore for session tokens and route Gemini traffic through a secure backend proxy, because any API key shipped inside a client APK can potentially be extracted.
-          </p>
-        </div>
+        <p className="rounded-2xl border border-white/[0.06] bg-[#0B0F14] p-3 text-[11px] leading-relaxed text-[#8995A3]">
+          API keys stay strictly server-side ({serverStatus?.geminiKeyConfigured ? 'GEMINI_API_KEY configured' : 'awaiting GEMINI_API_KEY on backend'}). Zero keys are embedded inside the APK or client bundle.
+        </p>
       </div>
 
-      {/* Voice & Speech */}
-      <div className="nexus-panel rounded-2xl p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <Mic className="h-4 w-4 text-sky-400" aria-hidden="true" />
-            <h3 className="font-display text-sm font-semibold text-slate-100">
-              Voice & Speech Settings (Stage 3 Active)
-            </h3>
-          </div>
-          <span className="text-xs text-slate-400">
-            STT: {isSpeechRecognitionSupported() ? 'Available' : 'Unavailable'} · TTS:{' '}
-            {settings.ttsEngine === 'gemini-male' ? `Gemini (${settings.geminiVoice})` : 'Device TTS'}
-          </span>
+      {/* 3. VOICE */}
+      <div className="nexus-panel space-y-4 rounded-[24px] p-5">
+        <div className="flex items-center gap-2.5">
+          <Mic className="h-4 w-4 text-[#19E6D4]" />
+          <h3 className="font-display text-sm font-bold text-white">Voice & Wake Word</h3>
         </div>
 
-        <div>
-          <p className="text-xs text-slate-400 mb-2">Voice Synthesis Engine</p>
-          <div className="flex gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
-            {(
-              [
-                { id: 'device-tts', label: 'Instant Male Voice (Zero Delay)' },
-                { id: 'gemini-male', label: 'Gemini Studio Voice (2–4s Cloud)' },
-              ] as { id: TtsEngineMode; label: string }[]
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onUpdateSettings({ ttsEngine: opt.id })}
-                className={`flex-1 min-h-[38px] rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                  settings.ttsEngine === opt.id
-                    ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {settings.ttsEngine === 'gemini-male' && (
+        <label className="flex cursor-pointer items-center justify-between">
           <div>
-            <p className="text-xs text-slate-400 mb-2">Male Voice Character</p>
-            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
-              {(
-                [
-                  { id: 'Charon', label: 'Charon · Calm Male' },
-                  { id: 'Fenrir', label: 'Fenrir · Deep Male' },
-                  { id: 'Puck', label: 'Puck · Crisp Male' },
-                ] as { id: GeminiMaleVoice; label: string }[]
-              ).map((v) => (
-                <button
-                  key={v.id}
-                  type="button"
-                  onClick={() => onUpdateSettings({ geminiVoice: v.id })}
-                  className={`min-h-[38px] rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap truncate ${
-                    settings.geminiVoice === v.id
-                      ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
-                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                  }`}
-                >
-                  {v.label}
-                </button>
-              ))}
-            </div>
+            <p className="text-xs font-medium text-white">Wake Word Activation</p>
+            <p className="text-[11px] text-[#8995A3]">Listen for phrase when continuous mode is active</p>
           </div>
+          <input
+            type="checkbox"
+            checked={settings.wakeWordEnabled}
+            onChange={(e) => onUpdateSettings({ wakeWordEnabled: e.target.checked })}
+            className="h-5 w-5 accent-[#19E6D4]"
+          />
+        </label>
+
+        {settings.wakeWordEnabled && (
+          <input
+            type="text"
+            value={settings.wakeWordPhrase}
+            onChange={(e) => onUpdateSettings({ wakeWordPhrase: e.target.value })}
+            placeholder="hey nexus"
+            className="w-full rounded-2xl border border-white/10 bg-[#0B0F14] px-3.5 py-2 font-mono text-xs text-white"
+          />
         )}
 
-        <div>
-          <p className="text-xs text-slate-400 mb-2">Voice Tone Profile</p>
-          <div className="flex flex-wrap gap-1.5 rounded-xl border border-white/[0.08] bg-black/25 p-1">
-            {(
-              [
-                { id: 'jarvis-male', label: 'Male Assistant' },
-                { id: 'synthetic-robotic', label: 'Robotic Precision' },
-                { id: 'custom', label: 'Custom' },
-              ] as { id: VoiceProfilePreset; label: string }[]
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => handleSelectVoiceProfile(opt.id)}
-                className={`flex-1 min-h-[38px] rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                  settings.voiceProfile === opt.id
-                    ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3">
           <div>
-            <label
-              htmlFor="speech-lang"
-              className="block text-xs text-slate-400 mb-1.5"
-            >
-              Speech Language
-            </label>
-            <select
-              id="speech-lang"
-              value={settings.speechLanguage}
-              onChange={(e) =>
-                onUpdateSettings({ speechLanguage: e.target.value })
-              }
-              className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 focus:border-teal-300/60 focus:outline-none"
-            >
-              {LANGUAGES.map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
+            <p className="text-xs font-medium text-white">Continuous Voice Mode</p>
+            <p className="text-[11px] text-[#8995A3]">Re-arm microphone automatically after spoken responses</p>
           </div>
+          <input
+            type="checkbox"
+            checked={settings.continuousVoiceMode}
+            onChange={(e) => onUpdateSettings({ continuousVoiceMode: e.target.checked })}
+            className="h-5 w-5 accent-[#19E6D4]"
+          />
+        </label>
 
+        <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3">
           <div>
-            <label
-              htmlFor="device-voice"
-              className="block text-xs text-slate-400 mb-1.5"
-            >
-              Offline Fallback Voice ({voices.length} detected)
-            </label>
-            <select
-              id="device-voice"
-              value={settings.selectedVoiceURI}
-              onChange={(e) =>
-                onUpdateSettings({
-                  selectedVoiceURI: e.target.value,
-                  voiceProfile: e.target.value ? 'custom' : settings.voiceProfile,
-                })
-              }
-              className="h-11 w-full rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 focus:border-teal-300/60 focus:outline-none"
-            >
-              <option value="">
-                Auto Male Match
-                {resolvedVoice ? ` (${resolvedVoice.name})` : ''}
-              </option>
-              {voices
-                .filter(
-                  (v, idx, arr) =>
-                    arr.findIndex((other) => other.voiceURI === v.voiceURI) === idx
-                )
-                .map((v, idx) => (
-                  <option key={`${v.voiceURI}-${v.lang}-${idx}`} value={v.voiceURI}>
-                    {v.name} ({v.lang})
-                  </option>
-                ))}
-            </select>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <div className="flex justify-between text-xs mb-1.5">
-              <span className="text-slate-400">Playback Speed</span>
-              <span className="font-mono-tabular text-slate-200">
-                {settings.ttsRate.toFixed(2)}x
-              </span>
-            </div>
-            <input
-              type="range"
-              min="0.75"
-              max="1.4"
-              step="0.02"
-              value={settings.ttsRate}
-              onChange={(e) =>
-                onUpdateSettings({
-                  ttsRate: Number(e.target.value),
-                  voiceProfile: 'custom',
-                })
-              }
-              aria-label="Text-to-speech rate"
-              className="w-full accent-teal-400 h-11 cursor-pointer"
-            />
-          </div>
-
-          <div>
-            <div className="flex justify-between text-xs mb-1.5">
-              <span className="text-slate-400">Device TTS Pitch</span>
-              <span className="font-mono-tabular text-slate-200">
-                {settings.ttsPitch.toFixed(2)}
-              </span>
-            </div>
-            <input
-              type="range"
-              min="0.45"
-              max="1.4"
-              step="0.02"
-              value={settings.ttsPitch}
-              onChange={(e) =>
-                onUpdateSettings({
-                  ttsPitch: Number(e.target.value),
-                  voiceProfile: 'custom',
-                })
-              }
-              aria-label="Text-to-speech pitch"
-              className="w-full accent-teal-400 h-11 cursor-pointer"
-            />
-          </div>
-        </div>
-
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
-          <div>
-            <span className="text-sm font-medium text-slate-200">
-              Speak AI Responses Automatically
-            </span>
-            <p className="text-xs text-slate-400">
-              Reads NEXUS replies aloud using {settings.ttsEngine === 'gemini-male' ? `Gemini Male Voice (${settings.geminiVoice})` : 'device speech synthesis'}
-            </p>
+            <p className="text-xs font-medium text-white">Spoken Confirmations</p>
+            <p className="text-[11px] text-[#8995A3]">Speak AI replies and action confirmations automatically</p>
           </div>
           <input
             type="checkbox"
             checked={settings.autoSpeakResponses}
-            onChange={(e) =>
-              onUpdateSettings({ autoSpeakResponses: e.target.checked })
-            }
-            className="h-5 w-5 accent-teal-400"
+            onChange={(e) => onUpdateSettings({ autoSpeakResponses: e.target.checked })}
+            className="h-5 w-5 accent-[#19E6D4]"
           />
         </label>
+
+        <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-white/10 bg-[#0B0F14] p-1">
+          {(
+            [
+              { id: 'Charon', label: 'Charon' },
+              { id: 'Fenrir', label: 'Fenrir' },
+              { id: 'Puck', label: 'Puck' },
+            ] as { id: GeminiMaleVoice; label: string }[]
+          ).map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              onClick={() => onUpdateSettings({ geminiVoice: v.id })}
+              className={`rounded-xl py-2 text-xs font-medium ${
+                settings.geminiVoice === v.id ? 'bg-[#19E6D4]/20 text-[#19E6D4]' : 'text-[#8995A3]'
+              }`}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => {
               unlockAudioPlayback();
-              setVoiceTestNote('Playing test voice...');
+              handleSelectVoiceProfile(settings.voiceProfile);
               const ok = speakText({
-                text: 'NEXUS voice calibration online. All systems nominal.',
+                text: 'NEXUS voice calibration online.',
                 language: settings.speechLanguage,
                 rate: settings.ttsRate,
                 pitch: settings.ttsPitch,
@@ -567,17 +499,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 voiceProfile: settings.voiceProfile,
                 selectedVoiceURI: settings.selectedVoiceURI,
                 preferMale: settings.voiceProfile !== 'custom',
-                onStart: () => setVoiceTestNote('Speaking calibration line...'),
-                onEnd: () => setVoiceTestNote('Voice test complete.'),
+                onEnd: () => setVoiceTestNote('Calibration complete.'),
                 onError: (msg) => setVoiceTestNote(msg),
               });
-              if (!ok) {
-                setVoiceTestNote('Voice engine unavailable on this device.');
-              }
+              if (!ok) setVoiceTestNote('Speech synthesis unavailable.');
             }}
-            className="min-h-[40px] rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+            className="rounded-xl border border-[#19E6D4]/40 bg-[#19E6D4]/15 px-3.5 py-2 text-xs font-semibold text-[#19E6D4]"
           >
-            Test Male Voice
+            Test Voice ({voices.length} device voices)
           </button>
           <button
             type="button"
@@ -585,323 +514,243 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               stopSpeaking();
               setVoiceTestNote('Stopped.');
             }}
-            className="min-h-[40px] rounded-xl border border-white/12 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-600"
+            className="rounded-xl border border-white/10 px-3 py-2 text-xs text-[#8995A3]"
           >
-            Stop Test
+            Stop
           </button>
         </div>
-
-        {voiceTestNote && (
-          <p className="text-xs text-sky-200">{voiceTestNote}</p>
-        )}
-
-        <p className="text-xs leading-relaxed text-slate-400">
-          Push-to-Talk is active. Gemini Male AI Voice renders natural male speech even when your phone only has a default female system TTS pack, with automatic offline fallback to device TTS.
-        </p>
+        {voiceTestNote && <p className="font-mono text-[11px] text-[#19E6D4]">{voiceTestNote}</p>}
       </div>
 
-      {/* Privacy & Consent Controls */}
-      <div className="nexus-panel rounded-2xl p-5 space-y-3">
-        <div className="flex items-center gap-2.5">
-          <Shield className="h-4 w-4 text-sky-400" aria-hidden="true" />
-          <h3 className="font-display text-sm font-semibold text-slate-100">
-            Privacy & Local-First Consent
-          </h3>
-        </div>
-
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 py-1">
-          <div>
-            <span className="text-sm font-medium text-slate-200">
-              Ask Confirmation Before Opening Apps
-            </span>
-            <p className="text-xs text-slate-400">
-              Off by default so YouTube, apps, torch, and web searches launch directly without extra prompts
-            </p>
+      {/* 4. PERMISSIONS MATRIX */}
+      <div className="nexus-panel space-y-4 rounded-[24px] p-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <Cpu className="h-4 w-4 text-[#19E6D4]" />
+            <h3 className="font-display text-sm font-bold text-white">Permissions Diagnostics</h3>
           </div>
-          <input
-            type="checkbox"
-            checked={settings.requireConfirmationForActions}
-            onChange={(e) =>
-              onUpdateSettings({
-                requireConfirmationForActions: e.target.checked,
-              })
-            }
-            className="h-5 w-5 accent-teal-400"
-          />
-        </label>
-
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
-          <div>
-            <span className="text-sm font-medium text-slate-200">
-              Allow Memory Context in AI Prompts
-            </span>
-            <p className="text-xs text-slate-400">
-              Keep local memory strictly on-device unless you explicitly approve sharing relevant items
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            checked={settings.shareMemoryWithAI}
-            onChange={(e) =>
-              onUpdateSettings({ shareMemoryWithAI: e.target.checked })
-            }
-            className="h-5 w-5 accent-teal-400"
-          />
-        </label>
-
-        <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-4 border-t border-white/[0.08] pt-3">
-          <div>
-            <span className="text-sm font-medium text-slate-200">
-              Require Prompt Before Vision Image Upload
-            </span>
-            <p className="text-xs text-slate-400">
-              Never capture camera frames silently or upload images without consent
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            checked={!settings.allowVisionUploads}
-            onChange={(e) =>
-              onUpdateSettings({ allowVisionUploads: !e.target.checked })
-            }
-            className="h-5 w-5 accent-teal-400"
-          />
-        </label>
-      </div>
-
-      {/* Permissions Summary + Device Info */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="nexus-panel rounded-2xl p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Cpu className="h-4 w-4 text-sky-400" aria-hidden="true" />
-              <h3 className="font-display text-sm font-semibold text-slate-100">
-                Permission Overview
-              </h3>
-            </div>
+          {onRefreshPermissions && (
             <button
               type="button"
-              onClick={onNavigateToConsole}
-              className="text-xs font-medium text-sky-300 hover:text-sky-200"
+              onClick={onRefreshPermissions}
+              className="flex items-center gap-1 font-mono text-[10px] text-[#19E6D4]"
             >
-              Manage in Console
+              <RefreshCw className="h-3 w-3" />
+              Re-check
             </button>
-          </div>
+          )}
+        </div>
 
-          <div className="divide-y divide-white/[0.08] text-xs">
-            {permissions.map((p) => (
-              <div key={p.id} className="flex items-center justify-between py-2">
-                <span className="text-slate-300">{p.label}</span>
-                <span className="font-mono-tabular capitalize text-slate-400">
-                  {p.state === 'native-only' ? 'Native APK' : p.state}
+        <div className="space-y-2">
+          {permissions.map((p) => (
+            <div
+              key={p.id}
+              className="flex items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-[#0B0F14] px-3.5 py-2.5"
+            >
+              <div className="min-w-0">
+                <p className="truncate text-xs font-semibold text-white">{p.label}</p>
+                <p className="truncate font-mono text-[10px] text-[#8995A3]">{p.requiredFor}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${badgeForPermission(p.state)}`}>
+                  {labelForPermission(p.state)}
                 </span>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="nexus-panel rounded-2xl p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <Smartphone className="h-4 w-4 text-sky-400" aria-hidden="true" />
-            <h3 className="font-display text-sm font-semibold text-slate-100">
-              Android & App Information
-            </h3>
-          </div>
-
-          <div className="space-y-1.5 text-xs text-slate-300">
-            <p>
-              <span className="text-slate-400">Application:</span> NEXUS Personal Assistant
-            </p>
-            <p>
-              <span className="text-slate-400">Active Build Stage:</span> Stages 1–6 Complete (Ready for APK Packaging)
-            </p>
-            <p>
-              <span className="text-slate-400">Target Device:</span> OPPO Reno 16C 5G · ColorOS 17
-            </p>
-            <p>
-              <span className="text-slate-400">Installation Mode:</span>{' '}
-              {isNativeAndroidApk()
-                ? 'Native Android APK (Kotlin WebView)'
-                : isInstalled
-                  ? 'Standalone Android PWA'
-                  : 'Web Browser Session'}
-            </p>
-          </div>
-
-          {isNativeAndroidApk() && (
-            <div className="pt-1 space-y-2">
-              <p className="text-[11px] font-medium text-slate-300">
-                Open OPPO / Android System Settings:
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {(
-                  [
-                    { id: 'app-details', label: 'App Info & Permissions' },
-                    { id: 'overlay', label: 'Display Over Apps' },
-                    { id: 'accessibility', label: 'Accessibility' },
-                    { id: 'write-settings', label: 'Modify Settings' },
-                    { id: 'wifi', label: 'Wi-Fi' },
-                    { id: 'bluetooth', label: 'Bluetooth' },
-                    { id: 'sound', label: 'Sound' },
-                    { id: 'settings', label: 'All Settings' },
-                  ] as { id: SystemSettingsScreen; label: string }[]
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => openNativeSystemSettings(item.id)}
-                    className="min-h-[36px] rounded-lg border border-sky-400/35 bg-sky-500/12 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
-                  >
-                    {item.label}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  onClick={() => openNativeSystemSettings(mapPermissionToSettingsScreen(p.id))}
+                  title="Open Android Settings"
+                  className="rounded-xl border border-white/10 bg-white/5 p-1.5 text-[#8995A3] hover:text-[#19E6D4]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </button>
               </div>
             </div>
-          )}
-
-          {!isInstalled && isInstallable && (
-            <button
-              type="button"
-              onClick={install}
-              className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-sky-500/20 border border-sky-400/40 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition-colors"
-            >
-              <Download className="h-4 w-4" aria-hidden="true" />
-              <span>Install NEXUS to OPPO Home Screen</span>
-            </button>
-          )}
-
-          <div className="flex items-start gap-2 rounded-xl bg-black/25 p-3 text-[11px] leading-relaxed text-slate-400">
-            <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
-            <span>
-              In Chrome on Android, tap the menu and choose &quot;Add to home screen&quot; → &quot;Install&quot; to run NEXUS full-screen. When running as the compiled APK, use the buttons above to open Android App Info, Overlay, or Accessibility settings directly.
-            </span>
-          </div>
+          ))}
         </div>
       </div>
 
-      {/* APK Packaging Readiness Summary */}
-      <div className="nexus-panel rounded-2xl p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="font-display text-sm font-semibold text-slate-100">
-              Android Kotlin APK & Server Connection
-            </h3>
-            <p className="text-xs text-slate-400">
-              {isNativeAndroidApk()
-                ? 'Running inside native Kotlin APK. Set your published NEXUS server URL below for Gemini AI & Male Voice.'
-                : 'Native Kotlin project (/android) + GitHub Actions APK builder included. Set your published server URL if packaging the APK.'}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={async () => {
-              const blueprint = {
-                appName: 'NEXUS Personal Assistant',
-                packageIdSuggestion: 'com.nexus.assistant',
-                targetDevice: 'OPPO Reno 16C 5G (ColorOS 17)',
-                pwaStartUrl: window.location.origin,
-                stagesCompleted: [1, 2, 3, 4, 5, 6],
-                backendRoutes: ['/api/system/status', '/api/ai/chat', '/api/ai/vision', '/api/voice/tts'],
-                nativeAndroidPermissions: [
-                  'android.permission.INTERNET',
-                  'android.permission.RECORD_AUDIO',
-                  'android.permission.CAMERA',
-                  'android.permission.FLASHLIGHT',
-                  'android.permission.POST_NOTIFICATIONS',
-                  'android.permission.SCHEDULE_EXACT_ALARM',
-                  'android.permission.QUERY_ALL_PACKAGES',
-                  'android.permission.SYSTEM_ALERT_WINDOW',
-                  'android.permission.BIND_ACCESSIBILITY_SERVICE',
-                ],
-                generatedAt: new Date().toISOString(),
-              };
-              const jsonText = JSON.stringify(blueprint, null, 2);
-              if (isNativeAndroidApk()) {
-                try {
-                  if (navigator.clipboard?.writeText) {
-                    await navigator.clipboard.writeText(jsonText);
-                    setBlueprintNote('Copied APK Blueprint JSON to clipboard.');
-                    return;
-                  }
-                } catch {
-                  // Fallback below
-                }
-              }
-              const blob = new Blob([jsonText], { type: 'application/json' });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = 'nexus-apk-blueprint.json';
-              a.click();
-              URL.revokeObjectURL(url);
-              setBlueprintNote('Exported nexus-apk-blueprint.json.');
-            }}
-            className="flex min-h-[40px] items-center gap-2 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3.5 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Export APK Blueprint JSON</span>
-          </button>
+      {/* 5. SECURITY (PIN / BIOMETRIC APP LOCK) */}
+      <div className="nexus-panel space-y-4 rounded-[24px] p-5">
+        <div className="flex items-center gap-2.5">
+          <Lock className="h-4 w-4 text-[#FF9F1C]" />
+          <h3 className="font-display text-sm font-bold text-white">Security & App Lock</h3>
         </div>
 
-        {blueprintNote && (
-          <p className="text-xs text-sky-200">{blueprintNote}</p>
-        )}
-
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center pt-1">
+        <label className="flex cursor-pointer items-center justify-between">
+          <div>
+            <p className="text-xs font-medium text-white">Require PIN Lock on Open</p>
+            <p className="text-[11px] text-[#8995A3]">Protects your private assistant session</p>
+          </div>
           <input
-            type="url"
-            value={apkServerUrl}
-            onChange={(e) => {
-              setApkServerUrl(e.target.value);
-              setApkServerSaved(false);
-              setServerTestNote(null);
-            }}
-            placeholder={DEFAULT_HOSTED_SERVER_URL}
-            aria-label="APK Backend Server URL"
-            className="h-11 flex-1 rounded-xl border border-white/12 bg-[#141A22] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
+            type="checkbox"
+            checked={appLock.enabled}
+            onChange={(e) => handleToggleLock(e.target.checked)}
+            className="h-5 w-5 accent-[#FF9F1C]"
+          />
+        </label>
+
+        <div className="flex gap-2">
+          <input
+            type="password"
+            inputMode="numeric"
+            maxLength={8}
+            value={pinInput}
+            onChange={(e) => setPinInput(e.target.value.replace(/[^0-9]/g, ''))}
+            placeholder="Set 4–8 digit PIN"
+            className="flex-1 rounded-2xl border border-white/10 bg-[#0B0F14] px-3.5 py-2 font-mono text-xs text-white"
           />
           <button
             type="button"
-            onClick={() => {
-              setApiBaseUrl(apkServerUrl);
-              setApkServerSaved(true);
-              setServerTestNote('Saved server URL.');
-              onRefreshServer?.();
-            }}
-            className="min-h-[44px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            onClick={handleUpdatePin}
+            className="rounded-2xl bg-[#FF9F1C] px-4 py-2 text-xs font-bold text-[#0B0F14]"
           >
-            {apkServerSaved ? 'Saved URL' : 'Save Server URL'}
-          </button>
-          <button
-            type="button"
-            disabled={testingServer}
-            onClick={async () => {
-              setApiBaseUrl(apkServerUrl);
-              setApkServerSaved(true);
-              setTestingServer(true);
-              const { data, error } = await fetchServerStatus();
-              setTestingServer(false);
-              onRefreshServer?.();
-              if (data?.serverOnline) {
-                setServerTestNote(
-                  `Connected! ${data.geminiKeyConfigured ? 'Gemini AI Ready.' : 'Server reachable (awaiting GEMINI_API_KEY).'}`
-                );
-              } else {
-                setServerTestNote(
-                  `Failed (${error ?? 'unreachable'}). Note: private "ais-pre-..." URLs require AI Studio login — use your public Published Cloud Run URL.`
-                );
-              }
-            }}
-            className="min-h-[44px] rounded-xl border border-slate-700 bg-slate-900 px-4 text-xs font-medium text-slate-200 hover:border-sky-400/50"
-          >
-            {testingServer ? 'Testing...' : 'Test Connection'}
+            Save PIN
           </button>
         </div>
 
-        {serverTestNote && (
-          <p className="text-xs text-sky-200 bg-black/25 rounded-xl px-3 py-2 border border-white/[0.08]">
-            {serverTestNote}
-          </p>
+        <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3">
+          <div>
+            <p className="text-xs font-medium text-white">Biometric Unlock Preference</p>
+            <p className="text-[11px] text-[#8995A3]">Uses device fingerprint prompt when supported in APK</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(appLock.biometricEnabled)}
+            onChange={(e) => {
+              const next = { ...appLock, biometricEnabled: e.target.checked };
+              saveAppLockSettings(next);
+              setAppLock(next);
+            }}
+            className="h-5 w-5 accent-[#FF9F1C]"
+          />
+        </label>
+
+        {lockMessage && <p className="font-mono text-[11px] text-[#FF9F1C]">{lockMessage}</p>}
+      </div>
+
+      {/* 6. DIAGNOSTICS & ACTION AUDIT LOG */}
+      <div className="nexus-panel space-y-4 rounded-[24px] p-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <Activity className="h-4 w-4 text-[#19E6D4]" />
+            <h3 className="font-display text-sm font-bold text-white">Diagnostics & Audit Log</h3>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateToConsole}
+            className="font-mono text-[10px] text-[#19E6D4]"
+          >
+            Open Console →
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+          <div className="rounded-2xl border border-white/[0.06] bg-[#0B0F14] p-3">
+            <p className="text-[#8995A3]">Runtime</p>
+            <p className="mt-0.5 text-white">{isNativeAndroidApk() ? 'Android APK' : 'PWA / Web'}</p>
+          </div>
+          <div className="rounded-2xl border border-white/[0.06] bg-[#0B0F14] p-3">
+            <p className="text-[#8995A3]">Native Bridge</p>
+            <p className="mt-0.5 text-[#19E6D4]">
+              {bridgeStatus.available ? `${bridgeStatus.methodCount} methods` : 'Browser mode'}
+            </p>
+          </div>
+        </div>
+
+        {/* Recent Bridge Errors */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase text-[#8995A3]">
+              <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
+              Bridge Errors ({bridgeErrors.length})
+            </span>
+            {bridgeErrors.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  clearRecentBridgeErrors();
+                  setBridgeErrors([]);
+                }}
+                className="font-mono text-[10px] text-rose-400"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {bridgeErrors.length === 0 ? (
+            <p className="rounded-xl border border-white/[0.06] bg-[#0B0F14] px-3 py-2 font-mono text-[10px] text-[#8995A3]">
+              No native bridge errors recorded.
+            </p>
+          ) : (
+            <div className="max-h-32 space-y-1.5 overflow-y-auto">
+              {bridgeErrors.map((err, idx) => (
+                <div
+                  key={`${err.timestamp}-${err.action}-${idx}`}
+                  className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-[10px] text-rose-200"
+                >
+                  <span className="font-bold">{err.action}</span>: {err.message}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Reviewable Action Audit Log */}
+        <div className="space-y-2 border-t border-white/10 pt-3">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase text-[#8995A3]">
+              <Shield className="h-3.5 w-3.5 text-[#19E6D4]" />
+              Action Audit Log ({auditLogs.length})
+            </span>
+            {auditLogs.length > 0 && (
+              <button
+                type="button"
+                onClick={clearAuditLogs}
+                className="flex items-center gap-1 font-mono text-[10px] text-[#8995A3] hover:text-rose-400"
+              >
+                <Trash2 className="h-3 w-3" />
+                Clear
+              </button>
+            )}
+          </div>
+          {auditLogs.length === 0 ? (
+            <p className="rounded-xl border border-white/[0.06] bg-[#0B0F14] px-3 py-2 font-mono text-[10px] text-[#8995A3]">
+              No audited actions yet.
+            </p>
+          ) : (
+            <div className="max-h-48 space-y-1.5 overflow-y-auto">
+              {auditLogs.slice(0, 30).map((log) => (
+                <div
+                  key={log.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-[#0B0F14] px-3 py-2 font-mono text-[10px]"
+                >
+                  <span className="truncate text-slate-200">{log.title}</span>
+                  <span
+                    className={
+                      log.status === 'failed'
+                        ? 'text-rose-400'
+                        : log.status === 'rejected'
+                          ? 'text-[#FF9F1C]'
+                          : 'text-emerald-400'
+                    }
+                  >
+                    {log.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {!isInstalled && isInstallable && (
+          <button
+            type="button"
+            onClick={install}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl border border-[#19E6D4]/40 bg-[#19E6D4]/15 py-2.5 text-xs font-bold text-[#19E6D4]"
+          >
+            <Download className="h-4 w-4" />
+            Install NEXUS PWA
+          </button>
         )}
       </div>
     </section>

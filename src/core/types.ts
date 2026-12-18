@@ -1,6 +1,23 @@
-export type AssistantState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'error';
+export type AssistantState =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'executing'
+  | 'speaking'
+  | 'success'
+  | 'error'
+  | 'offline';
 
-export type NavSection = 'dashboard' | 'phone' | 'modules' | 'console' | 'settings';
+export type NavSection =
+  | 'home'
+  | 'skills'
+  | 'macros'
+  | 'memory'
+  | 'settings'
+  | 'dashboard'
+  | 'phone'
+  | 'modules'
+  | 'console';
 
 export type ModuleId =
   | 'ai-chat'
@@ -11,6 +28,7 @@ export type ModuleId =
   | 'schedules';
 
 export type AccentPresetId = 'cyan-arc' | 'electric-blue' | 'ice-cobalt';
+export type AnimationIntensity = 'low' | 'balanced' | 'high';
 
 export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 export type ThinkingLevelPreset = 'low' | 'medium' | 'high';
@@ -21,6 +39,7 @@ export type GeminiMaleVoice = 'Charon' | 'Fenrir' | 'Puck';
 export interface NexusSettings {
   accentPreset: AccentPresetId;
   reducedMotion: boolean;
+  animationIntensity: AnimationIntensity;
   coreDensity: 'minimal' | 'standard' | 'detailed';
   panelOpacity: number; // 0.55 to 0.90
   selectedModel: GeminiModelId;
@@ -33,6 +52,9 @@ export interface NexusSettings {
   ttsRate: number;
   ttsPitch: number;
   autoSpeakResponses: boolean;
+  wakeWordEnabled: boolean;
+  wakeWordPhrase: string;
+  continuousVoiceMode: boolean;
   requireConfirmationForActions: boolean;
   shareMemoryWithAI: boolean;
   allowVisionUploads: boolean;
@@ -99,7 +121,14 @@ export interface NexusModuleDescriptor {
   permissionsNeeded: string[];
 }
 
-export type MemoryCategory = 'preference' | 'note' | 'fact' | 'vision';
+export type MemoryCategory =
+  | 'preference'
+  | 'note'
+  | 'fact'
+  | 'vision'
+  | 'shortcut'
+  | 'roblox'
+  | 'macro';
 
 export interface MemoryEntry {
   id: string;

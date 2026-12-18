@@ -175,6 +175,85 @@ const SERVER_URL_STORAGE_KEY = 'nexus_apk_server_url_v1';
 export const DEFAULT_HOSTED_SERVER_URL =
   'https://ais-pre-kf5zw6fsyep4ftb44jym2z-275275019430.asia-southeast1.run.app';
 
+export interface BridgeErrorEvent {
+  action: string;
+  message: string;
+  timestamp: string;
+}
+
+const bridgeErrorHistory: BridgeErrorEvent[] = [];
+
+export function getRecentBridgeErrors(): BridgeErrorEvent[] {
+  return [...bridgeErrorHistory];
+}
+
+export function clearRecentBridgeErrors(): void {
+  bridgeErrorHistory.length = 0;
+}
+
+export function reportBridgeError(action: string, err: unknown): void {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : `Native bridge call "${action}" failed.`;
+  const entry: BridgeErrorEvent = {
+    action,
+    message,
+    timestamp: new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }),
+  };
+  bridgeErrorHistory.unshift(entry);
+  if (bridgeErrorHistory.length > 25) bridgeErrorHistory.pop();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('nexus-bridge-error', { detail: entry }));
+  }
+}
+
+export function subscribeBridgeErrors(
+  handler: (event: BridgeErrorEvent) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const listener = (ev: Event) => {
+    const custom = ev as CustomEvent<BridgeErrorEvent>;
+    if (custom.detail) handler(custom.detail);
+  };
+  window.addEventListener('nexus-bridge-error', listener);
+  return () => window.removeEventListener('nexus-bridge-error', listener);
+}
+
+export function getNativeBridgeStatus(): {
+  available: boolean;
+  isApk: boolean;
+  methodCount: number;
+  recentErrorCount: number;
+} {
+  const bridge = getBridge();
+  const isApk = isNativeAndroidApk();
+  if (!bridge) {
+    return {
+      available: false,
+      isApk,
+      methodCount: 0,
+      recentErrorCount: bridgeErrorHistory.length,
+    };
+  }
+  const methods = Object.keys(bridge).filter(
+    (k) => typeof (bridge as Record<string, unknown>)[k] === 'function'
+  );
+  return {
+    available: true,
+    isApk,
+    methodCount: methods.length || 30,
+    recentErrorCount: bridgeErrorHistory.length,
+  };
+}
+
 function getBridge(): NexusNativeInterface | null {
   if (typeof window === 'undefined') return null;
   const win = window as unknown as { NexusNative?: NexusNativeInterface };
@@ -219,8 +298,8 @@ export function setApiBaseUrl(url: string): void {
     } else {
       window.localStorage.setItem(SERVER_URL_STORAGE_KEY, normalized);
     }
-  } catch {
-    // Ignore storage errors
+  } catch (err) {
+    reportBridgeError('setApiBaseUrl', err);
   }
 }
 

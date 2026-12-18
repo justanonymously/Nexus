@@ -1,31 +1,39 @@
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeft,
   BatteryCharging,
   Bell,
-  Cpu,
+  Brain,
   Eye,
   Hand,
-  LayoutDashboard,
+  Home,
+  LayoutGrid,
   Settings,
   ShieldAlert,
-  Smartphone,
-  Terminal,
+  Workflow,
   X,
 } from 'lucide-react';
 import { AppControlView } from './components/AppControlView';
-import { AutomationView } from './components/AutomationView';
+import { AppLockModal } from './components/AppLockModal';
 import { BrainDumpModal } from './components/BrainDumpModal';
 import { CodeBlackOverlay } from './components/CodeBlackOverlay';
-import { CommandDock, type CommandEntry } from './components/CommandDock';
 import { DeveloperConsole } from './components/DeveloperConsole';
 import { HeaderBar } from './components/HeaderBar';
+import { HomeView } from './components/HomeView';
+import { MacrosView } from './components/MacrosView';
 import { MemoryView } from './components/MemoryView';
-import { ModuleCardsGrid } from './components/ModuleCardsGrid';
-import { ModuleDetailView } from './components/ModuleDetailView';
-import { NexusCoreOrb } from './components/NexusCoreOrb';
+import { SafetyConfirmModal } from './components/SafetyConfirmModal';
 import { SchedulesView } from './components/SchedulesView';
 import { SettingsView } from './components/SettingsView';
+import { SkillsView } from './components/SkillsView';
 import { VisionView } from './components/VisionView';
+import {
+  getActivityStatsSnapshot,
+  recordActivityEvent,
+  subscribeActivityStats,
+  type ActivityStatsSnapshot,
+} from './core/activityStore';
 import {
   createLogEntry,
   fetchServerStatus,
@@ -33,9 +41,11 @@ import {
   probePermissions,
 } from './core/diagnostics';
 import {
+  apiUrl,
   cancelNativeAlarm,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
+  launchNativeAppByName,
   openNativeAccessibilitySettings,
   openNotificationListenerSettingsNative,
   openStorageManageSettingsNative,
@@ -46,7 +56,9 @@ import {
   scheduleNativeAlarm,
   setLiveMonitorEnabledNative,
   stopSentryModeNative,
+  subscribeBridgeErrors,
   subscribeNativeEvents,
+  type BridgeErrorEvent,
 } from './core/nativeBridge';
 import {
   applyThemeVariables,
@@ -65,7 +77,6 @@ import type {
   LiveMonitorLogEntry,
   MemoryCategory,
   MemoryEntry,
-  ModuleId,
   NavSection,
   NexusProfile,
   NexusSettings,
@@ -86,9 +97,30 @@ import {
   saveLiveMonitorConfig,
   saveNexusProfile,
 } from './modules/ai/nexusAdvancedService';
-import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
-  BUILTIN_ANDROID_SHORTCUTS,
+  convertAgentLogsToMacroSteps,
+  runScreenAgentLoop,
+  stopActiveAgent,
+  subscribeAgentState,
+  type AgentRunState,
+} from './modules/agent/screenAgentEngine';
+import {
+  executeHardwareSkill,
+  executeMapsSkill,
+  executeRobloxSkill,
+  executeSpotifySkill,
+  executeYouTubeSkill,
+} from './modules/skills/skillsRegistry';
+import { createMacro } from './modules/automation/macroService';
+import {
+  detectSensitiveAction,
+  loadAppLockSettings,
+  recordAuditLog,
+  type PendingCriticalAction,
+} from './modules/safety/safetyGuardrails';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { useServerHealth } from './hooks/useServerHealth';
+import {
   loadCustomShortcuts,
   saveCustomShortcuts,
   type AppShortcut,
@@ -113,28 +145,27 @@ import {
   saveReminders,
   sortReminders,
 } from './modules/schedules/scheduleService';
-import { speakText } from './modules/voice/voiceService';
+import {
+  getCurrentVoiceEnergy,
+  speakText,
+  startPushToTalk,
+  stopSpeaking,
+  unlockAudioPlayback,
+  type PushToTalkSession,
+} from './modules/voice/voiceService';
+
+type SecondaryView = 'schedules' | 'vision' | 'appcontrol' | 'console' | null;
 
 const NAV_ITEMS: {
-  id: NavSection;
+  id: 'home' | 'skills' | 'macros' | 'memory' | 'settings';
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'phone', label: 'Phone', icon: Smartphone },
-  { id: 'modules', label: 'Modules', icon: Cpu },
-  { id: 'console', label: 'Console', icon: Terminal },
+  { id: 'home', label: 'Home', icon: Home },
+  { id: 'skills', label: 'Skills', icon: LayoutGrid },
+  { id: 'macros', label: 'Macros', icon: Workflow },
+  { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'settings', label: 'Settings', icon: Settings },
-];
-
-type ModuleWorkspaceTab = 'vision' | 'memory' | 'schedules' | 'automation' | 'specs';
-
-const MODULE_TABS: { id: ModuleWorkspaceTab; label: string }[] = [
-  { id: 'vision', label: 'Vision' },
-  { id: 'memory', label: 'Memory' },
-  { id: 'schedules', label: 'Schedules' },
-  { id: 'automation', label: 'Automation' },
-  { id: 'specs', label: 'Specs & APK' },
 ];
 
 class ViewErrorBoundary extends Component<
@@ -180,19 +211,52 @@ class ViewErrorBoundary extends Component<
 
 export default function App() {
   const isOnline = useOnlineStatus();
-  const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
-  const [selectedModule, setSelectedModule] = useState<ModuleId | null>('vision');
-  const [moduleTab, setModuleTab] = useState<ModuleWorkspaceTab>('vision');
+  const serverHealth = useServerHealth();
+  const [activeNav, setActiveNav] = useState<'home' | 'skills' | 'macros' | 'memory' | 'settings'>('home');
+  const [skillsInitialCategory, setSkillsInitialCategory] = useState<string>('entertainment');
+  const [secondaryView, setSecondaryView] = useState<SecondaryView>(null);
   const [coreState, setCoreState] = useState<AssistantState>('idle');
   const [settings, setSettings] = useState<NexusSettings>(() => loadSettings());
+
+  // App Lock on open
+  const [isUnlocked, setIsUnlocked] = useState<boolean>(() => {
+    const lock = loadAppLockSettings();
+    return !(lock.enabled && lock.pin.length >= 4);
+  });
+  const lockSettings = loadAppLockSettings();
+
+  // Safety Confirmation Modal
+  const [pendingSafetyAction, setPendingSafetyAction] = useState<PendingCriticalAction | null>(null);
+
+  // Native Bridge Error Banner
+  const [bridgeErrorBanner, setBridgeErrorBanner] = useState<BridgeErrorEvent | null>(null);
+
+  // Live Agent State
+  const [agentState, setAgentState] = useState<AgentRunState>({
+    isActive: false,
+    goal: '',
+    currentStep: 0,
+    maxSteps: 25,
+    status: 'idle',
+    logs: [],
+  });
+
+  // Real Activity Stats
+  const [activityStats, setActivityStats] = useState<ActivityStatsSnapshot>(() =>
+    getActivityStatsSnapshot(7)
+  );
+
+  // Voice Controls State
+  const [isListening, setIsListening] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [lastAssistantReply, setLastAssistantReply] = useState<string | null>(null);
+  const pttSessionRef = useRef<PushToTalkSession | null>(null);
 
   // Stage 4: Shortcuts
   const [customShortcuts, setCustomShortcuts] = useState<AppShortcut[]>(() =>
     loadCustomShortcuts()
-  );
-  const allShortcuts = useMemo(
-    () => [...customShortcuts, ...BUILTIN_ANDROID_SHORTCUTS],
-    [customShortcuts]
   );
 
   // Stage 5: Local Memory Vault
@@ -232,7 +296,7 @@ export default function App() {
     createLogEntry(
       'info',
       'NEXUS',
-      'NEXUS Core active: AI, Male Voice, Phone Control, Autonomous Agent, Macros, Sensor Watchdog & Memory initialized.'
+      'NEXUS Core active: AI, Voice, Skills, Autonomous Agent, Macros, Safety Guardrails & Memory initialized.'
     ),
   ]);
 
@@ -253,19 +317,7 @@ export default function App() {
   const [chargingBanner, setChargingBanner] = useState<ChargingTelemetry | null>(null);
   const [airGestureToast, setAirGestureToast] = useState<string | null>(null);
   const [sentryBreach, setSentryBreach] = useState<SentryBreachEventData | null>(null);
-
-  const [commandHistory, setCommandHistory] = useState<CommandEntry[]>(() => [
-    {
-      id: 'welcome-1',
-      role: 'nexus',
-      text: 'NEXUS is online. Speak or type to chat, run Autonomous Screen Agent ("agent: ..."), Brain Dump multiple tasks at once, read SMS/Emails, arm Air Gestures or Sentry Watchdog, or control any phone app.',
-      timestamp: new Date().toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }),
-    },
-  ]);
+  const [commandHistory, setCommandHistory] = useState<{ role: string; text: string }[]>([]);
 
   const appendLog = useCallback(
     (level: DiagnosticLogEntry['level'], source: string, message: string) => {
@@ -338,8 +390,46 @@ export default function App() {
   }, [refreshProbes]);
 
   useEffect(() => {
+    const unsubAgent = subscribeAgentState((next) => {
+      setAgentState(next);
+      if (next.isActive) setCoreState('executing');
+    });
+    const unsubStats = subscribeActivityStats((snap) => setActivityStats(snap));
+    const unsubErrors = subscribeBridgeErrors((errEvent) => {
+      setBridgeErrorBanner(errEvent);
+      appendLog('error', `Bridge:${errEvent.action}`, errEvent.message);
+    });
+    return () => {
+      unsubAgent();
+      unsubStats();
+      unsubErrors();
+    };
+  }, [appendLog]);
+
+  // Reflect offline state on the AI core when idle
+  useEffect(() => {
+    if (serverHealth.status === 'offline' && coreState === 'idle') {
+      setCoreState('offline');
+    } else if (serverHealth.status === 'online' && coreState === 'offline') {
+      setCoreState('idle');
+    }
+  }, [serverHealth.status, coreState]);
+
+  // Sample real voice energy for audio-reactive orb rings while listening/speaking
+  useEffect(() => {
+    if (!isListening && !isSpeaking) {
+      setVoiceLevel(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setVoiceLevel(getCurrentVoiceEnergy());
+    }, 80);
+    return () => window.clearInterval(id);
+  }, [isListening, isSpeaking]);
+
+  useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [activeNav]);
+  }, [activeNav, secondaryView]);
 
   // Native hardware, sensor & live screen monitor event listener
   useEffect(() => {
@@ -737,36 +827,334 @@ export default function App() {
     setRoutineLogs((prev) => [log, ...prev].slice(0, 30));
   };
 
-  const handleNavigate = (section: NavSection, moduleId?: ModuleId) => {
-    setActiveNav(section);
-    if (moduleId) {
-      setSelectedModule(moduleId);
-      if (
-        moduleId === 'vision' ||
-        moduleId === 'memory' ||
-        moduleId === 'schedules' ||
-        moduleId === 'automation'
-      ) {
-        setModuleTab(moduleId);
+  const handleNavigate = (section: NavSection, skillsTab?: string) => {
+    setSecondaryView(null);
+    if (section === 'skills' || section === 'macros' || section === 'memory' || section === 'settings' || section === 'home') {
+      setActiveNav(section);
+      if (section === 'skills' && skillsTab) {
+        setSkillsInitialCategory(skillsTab);
       }
+      return;
     }
+    if (section === 'dashboard') setActiveNav('home');
+    else if (section === 'phone') setSecondaryView('appcontrol');
+    else if (section === 'console') setSecondaryView('console');
+    else setActiveNav('skills');
   };
 
-  const handleSelectModule = (id: ModuleId) => {
-    setSelectedModule(id);
-    if (id === 'ai-chat') {
-      setActiveNav('dashboard');
+  const speakConfirmation = useCallback(
+    (text: string) => {
+      setLastAssistantReply(text);
+      if (!settings.autoSpeakResponses) return;
+      unlockAudioPlayback();
+      speakText({
+        text,
+        language: settings.speechLanguage,
+        rate: settings.ttsRate,
+        pitch: settings.ttsPitch,
+        ttsEngine: settings.ttsEngine,
+        geminiVoice: settings.geminiVoice,
+        voiceProfile: settings.voiceProfile,
+        selectedVoiceURI: settings.selectedVoiceURI,
+        preferMale: settings.voiceProfile !== 'custom',
+        onStart: () => {
+          setIsSpeaking(true);
+          setCoreState('speaking');
+        },
+        onEnd: () => {
+          setIsSpeaking(false);
+          setCoreState((prev) => (prev === 'speaking' ? 'idle' : prev));
+        },
+        onError: () => {
+          setIsSpeaking(false);
+          setCoreState((prev) => (prev === 'speaking' ? 'idle' : prev));
+        },
+      });
+    },
+    [settings]
+  );
+
+  const handleRunAutonomousGoal = useCallback(
+    (goal: string) => {
+      if (serverHealth.status === 'offline') {
+        const msg = 'Screen Agent requires the backend AI server. Check Settings → AI & Backend.';
+        setCoreState('offline');
+        setLastAssistantReply(msg);
+        appendLog('warn', 'ScreenAgent', msg);
+        return;
+      }
+      setCoreState('executing');
+      recordActivityEvent('interaction');
+      void runScreenAgentLoop({
+        goal,
+        model: settings.selectedModel,
+        maxSteps: 25,
+      }).then((res) => {
+        setCoreState(res.completed ? 'success' : 'error');
+        appendLog(res.completed ? 'info' : 'warn', 'ScreenAgent', res.summary);
+        speakConfirmation(res.summary);
+      });
+    },
+    [appendLog, serverHealth.status, settings.selectedModel, speakConfirmation]
+  );
+
+  const executeQuickCommandCore = useCallback(
+    async (raw: string) => {
+      const cmd = raw.trim();
+      if (!cmd) return;
+
+      const lower = cmd.toLowerCase();
+      recordActivityEvent('interaction');
+      setCommandHistory((prev) => [...prev.slice(-19), { role: 'user', text: cmd }]);
+
+      // Offline-first local skills (always work without backend server)
+      if (lower.includes('flashlight') || lower.includes('torch')) {
+        const action = lower.includes('off')
+          ? 'torch_off'
+          : lower.includes('on')
+            ? 'torch_on'
+            : 'torch_toggle';
+        const res = executeHardwareSkill(action);
+        setCoreState(res.success ? 'success' : 'error');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        appendLog('info', 'LocalSkill', res.message);
+        speakConfirmation(res.message);
+        return;
+      }
+
+      if (lower.includes('volume up') || lower.includes('louder')) {
+        const res = executeHardwareSkill('volume_up');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        setCoreState('success');
+        speakConfirmation(res.message);
+        return;
+      }
+      if (lower.includes('volume down') || lower.includes('quieter')) {
+        const res = executeHardwareSkill('volume_down');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        setCoreState('success');
+        speakConfirmation(res.message);
+        return;
+      }
+      if (lower.includes('mute')) {
+        const res = executeHardwareSkill('mute');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        setCoreState('success');
+        speakConfirmation(res.message);
+        return;
+      }
+      if (lower.includes('wifi') || lower.includes('wi-fi')) {
+        const res = executeHardwareSkill('wifi');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        speakConfirmation(res.message);
+        return;
+      }
+      if (lower.includes('bluetooth')) {
+        const res = executeHardwareSkill('bluetooth');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        speakConfirmation(res.message);
+        return;
+      }
+
+      if (lower.includes('roblox')) {
+        const query = cmd.replace(/^.*?(?:roblox(?:\s+and\s+play|\s+play)?)\s*/i, '').trim();
+        const res = await executeRobloxSkill(query || 'Blox Fruits');
+        setCoreState(res.success ? 'success' : 'error');
+        appendLog(res.success ? 'info' : 'warn', 'Roblox', res.message);
+        speakConfirmation(res.message);
+        return;
+      }
+
+      if (lower.includes('youtube') && (lower.includes('play') || lower.includes('search'))) {
+        const query = cmd
+          .replace(/\b(?:play|search|open|on youtube|youtube|for)\b/gi, '')
+          .trim();
+        const res = await executeYouTubeSkill({ action: 'play', query: query || cmd });
+        setCoreState(res.success ? 'success' : 'error');
+        appendLog(res.success ? 'info' : 'warn', 'YouTube', res.message);
+        speakConfirmation(res.message);
+        return;
+      }
+
+      if (lower.includes('spotify')) {
+        const q = cmd.replace(/\b(?:play|search|open|on spotify|spotify)\b/gi, '').trim();
+        const res = executeSpotifySkill(q || cmd);
+        setCoreState(res.success ? 'success' : 'error');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        speakConfirmation(res.message);
+        return;
+      }
+
+      const mapsMatch = lower.match(/(?:navigate|directions|route)\s+(?:to\s+)?(.+)/i);
+      if (mapsMatch) {
+        const res = executeMapsSkill(mapsMatch[1].trim());
+        setCoreState(res.success ? 'success' : 'error');
+        recordActivityEvent(res.success ? 'success' : 'failure');
+        speakConfirmation(res.message);
+        return;
+      }
+
+      if (lower.startsWith('agent:')) {
+        handleRunAutonomousGoal(cmd.slice(6).trim());
+        return;
+      }
+
+      const openMatch = lower.match(/^(?:open|launch)\s+([a-z0-9\s]+)$/i);
+      if (openMatch) {
+        const appName = openMatch[1].trim();
+        const ok = launchNativeAppByName(appName);
+        const msg = ok ? `Launched ${appName}.` : `Could not launch "${appName}".`;
+        setCoreState(ok ? 'success' : 'error');
+        recordActivityEvent(ok ? 'success' : 'failure');
+        appendLog(ok ? 'info' : 'warn', 'AppLaunch', msg);
+        speakConfirmation(msg);
+        return;
+      }
+
+      // Online AI chat fallback
+      if (serverHealth.status === 'offline') {
+        const msg =
+          'Backend server is offline. Local commands like "flashlight on", "play <song> on YouTube", "open Roblox", and "volume up" still work.';
+        setCoreState('offline');
+        setLastAssistantReply(msg);
+        appendLog('warn', 'OfflineFallback', msg);
+        return;
+      }
+
+      setCoreState('thinking');
+      try {
+        const res = await fetch(apiUrl('/api/ai/chat'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: cmd,
+            model: settings.selectedModel,
+            thinkingLevel: settings.thinkingLevel,
+            memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
+            nexusProfile,
+          }),
+        });
+        const data = (await res.json()) as { reply?: string; message?: string };
+        const reply = data.reply || data.message || 'Done.';
+        setCoreState('success');
+        recordActivityEvent('success');
+        setCommandHistory((prev) => [...prev.slice(-19), { role: 'nexus', text: reply }]);
+        appendLog('info', 'AI', reply.slice(0, 140));
+        speakConfirmation(reply);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error reaching backend.';
+        setCoreState('error');
+        recordActivityEvent('failure');
+        setLastAssistantReply(msg);
+        appendLog('error', 'AI', msg);
+      }
+    },
+    [
+      appendLog,
+      handleRunAutonomousGoal,
+      memoryContext,
+      nexusProfile,
+      serverHealth.status,
+      settings.selectedModel,
+      settings.shareMemoryWithAI,
+      settings.thinkingLevel,
+      speakConfirmation,
+    ]
+  );
+
+  const handleQuickCommand = useCallback(
+    (command: string) => {
+      const sensitive = detectSensitiveAction(command);
+      if (sensitive.sensitive && sensitive.type) {
+        setPendingSafetyAction({
+          id: `safe-${Date.now()}`,
+          type: sensitive.type,
+          title: `Confirm ${sensitive.label ?? 'Sensitive Action'}`,
+          description: `Review and approve executing: "${command}"`,
+          target: command,
+          onConfirm: () => {
+            void executeQuickCommandCore(command);
+          },
+        });
+        return;
+      }
+      void executeQuickCommandCore(command);
+    },
+    [executeQuickCommandCore]
+  );
+
+  const handleToggleMic = useCallback(() => {
+    if (isListening && pttSessionRef.current) {
+      pttSessionRef.current.stop();
+      pttSessionRef.current = null;
+      setIsListening(false);
+      setInterimTranscript('');
+      setCoreState('idle');
       return;
     }
-    if (id === 'app-control') {
-      setActiveNav('phone');
-      appendLog('info', 'Navigation', 'Opened Stage 4 Phone & App Control.');
+
+    stopSpeaking();
+    unlockAudioPlayback();
+    setInterimTranscript('');
+    setIsListening(true);
+    setCoreState('listening');
+
+    const session = startPushToTalk({
+      language: settings.speechLanguage,
+      onInterim: (text) => setInterimTranscript(text),
+      onFinal: (text) => {
+        setInterimTranscript('');
+        setIsListening(false);
+        pttSessionRef.current = null;
+        const clean = text.trim();
+        if (!clean) {
+          setCoreState('idle');
+          return;
+        }
+        if (settings.wakeWordEnabled && settings.continuousVoiceMode) {
+          const phrase = settings.wakeWordPhrase.trim().toLowerCase();
+          if (phrase && !clean.toLowerCase().includes(phrase)) {
+            setCoreState('idle');
+            return;
+          }
+          const stripped = clean.toLowerCase().replace(phrase, '').trim();
+          if (stripped) handleQuickCommand(stripped);
+          return;
+        }
+        handleQuickCommand(clean);
+      },
+      onError: (err) => {
+        setIsListening(false);
+        setInterimTranscript('');
+        pttSessionRef.current = null;
+        setCoreState('error');
+        appendLog('warn', 'Voice', err.message);
+      },
+      onEnd: () => {
+        setIsListening(false);
+        pttSessionRef.current = null;
+      },
+    });
+
+    if (!session) {
+      setIsListening(false);
+      setCoreState('error');
+      appendLog('warn', 'Voice', 'Speech recognition is unavailable on this browser/device.');
       return;
     }
-    setModuleTab(id);
-    setActiveNav('modules');
-    appendLog('info', 'Navigation', `Opened ${id} workspace.`);
-  };
+    pttSessionRef.current = session;
+  }, [appendLog, handleQuickCommand, isListening, settings.continuousVoiceMode, settings.speechLanguage, settings.wakeWordEnabled, settings.wakeWordPhrase]);
+
+  const handleSaveAgentAsMacro = useCallback(() => {
+    const steps = convertAgentLogsToMacroSteps(agentState.logs);
+    if (steps.length === 0) return;
+    createMacro({
+      name: agentState.goal.slice(0, 32) || 'Agent Task Macro',
+      description: 'Saved from autonomous screen agent run',
+      steps,
+    });
+    appendLog('info', 'Macro', `Saved "${agentState.goal.slice(0, 32)}" with ${steps.length} steps.`);
+  }, [agentState.goal, agentState.logs, appendLog]);
 
   const handleTestPermission = async (permissionId: string) => {
     try {
@@ -828,91 +1216,121 @@ export default function App() {
   const activeReminderCount = reminders.filter((r) => !r.completed).length;
 
   return (
-    <div className="hud-grid-backdrop min-h-screen bg-[#10151C] text-slate-100 flex flex-col">
-      {/* Soft obsidian ambient luminescence */}
+    <div className="hud-grid-backdrop min-h-screen bg-[#0B0F14] text-white flex flex-col">
+      {/* Subtle Slate / Teal / Amber atmosphere */}
       <div
         className="pointer-events-none fixed inset-0 z-0"
         style={{
           background:
-            'radial-gradient(circle at 22% 8%, rgba(34, 227, 212, 0.08) 0%, rgba(245, 166, 35, 0.03) 34%, rgba(16, 21, 28, 0) 64%)',
+            'radial-gradient(circle at 22% 8%, rgba(25, 230, 212, 0.08) 0%, rgba(255, 159, 28, 0.03) 34%, rgba(11, 15, 20, 0) 64%)',
         }}
         aria-hidden="true"
       />
 
       <HeaderBar
-        isOnline={isOnline}
-        onOpenSettings={() => setActiveNav('settings')}
-        onLogoClick={() => setActiveNav('dashboard')}
+        isOnline={serverHealth.status === 'online'}
+        onOpenSettings={() => {
+          setSecondaryView(null);
+          setActiveNav('settings');
+        }}
+        onLogoClick={() => {
+          setSecondaryView(null);
+          setActiveNav('home');
+        }}
         onLogEvent={appendLog}
       />
 
       <div className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 gap-6 px-4 pt-5 pb-24 sm:px-6 lg:pb-8">
-        {/* Desktop Smooth Glass Navigation */}
+        {/* Desktop Navigation Rail */}
         <aside
           aria-label="Primary Navigation"
-          className="hidden lg:flex lg:w-60 lg:shrink-0 lg:flex-col lg:gap-1.5"
+          className="hidden lg:flex lg:w-56 lg:shrink-0 lg:flex-col lg:gap-1.5"
         >
-          <div className="nexus-panel sticky top-20 rounded-3xl p-3 space-y-1.5">
+          <div className="nexus-panel sticky top-20 rounded-[24px] p-3 space-y-1.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const active = activeNav === item.id;
+              const active = !secondaryView && activeNav === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveNav(item.id)}
+                  onClick={() => {
+                    setSecondaryView(null);
+                    setActiveNav(item.id);
+                  }}
                   className={`flex min-h-[44px] w-full items-center gap-3 rounded-2xl px-3 py-2 text-sm font-medium transition-all whitespace-nowrap ${
                     active
-                      ? 'bg-white/[0.08] text-slate-50 border border-white/15 shadow-sm'
-                      : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100 border border-transparent'
+                      ? 'bg-[#19E6D4]/15 text-[#19E6D4] border border-[#19E6D4]/35'
+                      : 'text-[#8995A3] hover:bg-white/[0.04] hover:text-white border border-transparent'
                   }`}
                 >
-                  <span
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border ${
-                      active
-                        ? 'border-teal-300/50 bg-teal-400/15 text-teal-200'
-                        : 'border-white/10 bg-white/[0.04] text-slate-300'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </span>
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span className="font-display">{item.label}</span>
                 </button>
               );
             })}
-
-            <div className="mt-4 border-t border-white/[0.08] pt-3 px-2 text-[11px] leading-relaxed text-slate-400">
-              <p className="font-display font-semibold text-teal-200">NEXUS Glass</p>
-              <p className="mt-0.5">AI · Voice · Phone · Vision · Memory · Routines</p>
-            </div>
           </div>
         </aside>
 
         {/* Main Viewport */}
-        <main className="min-w-0 flex-1 space-y-6">
-          {/* Charging Telemetry HUD Banner */}
+        <main className="min-w-0 flex-1 space-y-4">
+          {/* Native Bridge Error Toast */}
+          {bridgeErrorBanner && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-xs text-rose-100"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                <p className="truncate">
+                  <span className="font-mono font-bold">{bridgeErrorBanner.action}:</span>{' '}
+                  {bridgeErrorBanner.message}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setBridgeErrorBanner(null)}
+                className="text-rose-300 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Last spoken/assistant reply toast */}
+          {lastAssistantReply && activeNav === 'home' && !secondaryView && (
+            <div className="flex items-start justify-between gap-3 rounded-2xl border border-[#19E6D4]/25 bg-[#121A22]/90 px-4 py-3 text-xs text-slate-200">
+              <p className="leading-relaxed">{lastAssistantReply}</p>
+              <button
+                type="button"
+                onClick={() => setLastAssistantReply(null)}
+                aria-label="Dismiss response"
+                className="shrink-0 text-[#8995A3] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Charging Telemetry Banner */}
           {chargingBanner && (
             <div
-              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/35 bg-amber-400/10 backdrop-blur-md px-4 py-3 text-xs text-amber-100"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FF9F1C]/35 bg-[#FF9F1C]/10 px-4 py-3 text-xs text-[#FFD294]"
               role="status"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <BatteryCharging className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                <BatteryCharging className="h-4 w-4 shrink-0 text-[#FF9F1C]" />
                 <div className="min-w-0">
                   <p className="font-semibold">
-                    Charging Telemetry: {chargingBanner.wattage}W · {chargingBanner.batteryLevel}% ({chargingBanner.chargeType})
+                    Charging: {chargingBanner.wattage}W · {chargingBanner.batteryLevel}% ({chargingBanner.chargeType})
                   </p>
-                  <p className="font-mono-tabular text-amber-200/85">
+                  <p className="font-mono text-[10px] opacity-85">
                     {chargingBanner.voltageMv} mV · {chargingBanner.currentMa} mA · {chargingBanner.temperatureC}°C
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setChargingBanner(null)}
-                aria-label="Dismiss charging telemetry"
-                className="text-amber-200 hover:text-white"
-              >
+              <button type="button" onClick={() => setChargingBanner(null)} aria-label="Dismiss">
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -921,88 +1339,64 @@ export default function App() {
           {/* Live Screen Monitor Active Banner */}
           {liveMonitorConfig.enabled && (
             <div
-              className="flex items-center justify-between gap-2 rounded-2xl border border-teal-300/35 bg-teal-400/12 backdrop-blur-md px-4 py-2.5 text-xs text-teal-100"
+              className="flex items-center justify-between gap-2 rounded-2xl border border-[#19E6D4]/35 bg-[#19E6D4]/12 px-4 py-2.5 text-xs text-[#BFFAF4]"
               role="status"
             >
               <div className="flex items-center gap-2 min-w-0">
-                <Eye className="h-4 w-4 shrink-0 text-teal-300 animate-pulse" aria-hidden="true" />
+                <Eye className="h-4 w-4 shrink-0 text-[#19E6D4] animate-pulse" />
                 <span className="truncate">
-                  Live Screen Monitor ACTIVE{liveMonitorLastApp ? ` · Watching ${liveMonitorLastApp}` : ' · Watching foreground apps'}
+                  Live Monitor Active{liveMonitorLastApp ? ` · ${liveMonitorLastApp}` : ''}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => handleToggleLiveMonitor(false)}
-                className="shrink-0 rounded-full border border-amber-400/40 bg-amber-400/15 px-3 py-1 text-[11px] font-semibold text-amber-100"
+                className="shrink-0 rounded-full border border-[#FF9F1C]/40 bg-[#FF9F1C]/15 px-3 py-1 text-[11px] font-semibold text-[#FFD294]"
               >
                 Stop
               </button>
             </div>
           )}
 
-          {/* Air Gesture Live Feedback Toast */}
+          {/* Air Gesture Toast */}
           {airGestureToast && (
-            <div
-              className="flex items-center justify-between gap-2 rounded-2xl border border-teal-300/35 bg-teal-400/12 backdrop-blur-md px-4 py-2.5 text-xs text-teal-100"
-              role="status"
-            >
+            <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#19E6D4]/35 bg-[#19E6D4]/12 px-4 py-2.5 text-xs text-[#BFFAF4]">
               <div className="flex items-center gap-2">
-                <Hand className="h-4 w-4 text-teal-300" aria-hidden="true" />
+                <Hand className="h-4 w-4 text-[#19E6D4]" />
                 <span>{airGestureToast}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setAirGestureToast(null)}
-                aria-label="Dismiss gesture toast"
-              >
+              <button type="button" onClick={() => setAirGestureToast(null)} aria-label="Dismiss">
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
 
-          {/* Live Due Reminder Alert Banner */}
+          {/* Due Reminder Alerts */}
           {dueAlerts.length > 0 && (
             <div className="space-y-2" role="status">
               {dueAlerts.map((alert) => (
                 <div
                   key={alert.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-teal-300/35 bg-teal-400/12 backdrop-blur-md px-4 py-3 text-xs text-teal-100"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#19E6D4]/35 bg-[#19E6D4]/12 px-4 py-3 text-xs text-[#BFFAF4]"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Bell className="h-4 w-4 shrink-0 text-teal-300" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <p className="font-semibold truncate">
-                        Reminder Due: {alert.title}
-                      </p>
-                      {alert.note && (
-                        <p className="text-teal-200/80 truncate">{alert.note}</p>
-                      )}
-                    </div>
+                    <Bell className="h-4 w-4 shrink-0 text-[#19E6D4]" />
+                    <p className="font-semibold truncate">Reminder Due: {alert.title}</p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => handleSnoozeReminder(alert.id, 10)}
-                      className="min-h-[34px] rounded-full border border-white/15 px-3 text-[11px] font-medium hover:bg-white/[0.08]"
+                      className="rounded-full border border-white/15 px-3 py-1 text-[11px]"
                     >
                       Snooze 10m
                     </button>
                     <button
                       type="button"
                       onClick={() => handleToggleReminderComplete(alert.id)}
-                      className="min-h-[34px] rounded-full bg-amber-400 px-3.5 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+                      className="rounded-full bg-[#FF9F1C] px-3 py-1 text-[11px] font-bold text-[#0B0F14]"
                     >
-                      Complete
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDueAlerts((prev) => prev.filter((a) => a.id !== alert.id))
-                      }
-                      aria-label="Dismiss reminder alert"
-                      className="text-teal-200 hover:text-white"
-                    >
-                      <X className="h-4 w-4" />
+                      Done
                     </button>
                   </div>
                 </div>
@@ -1010,284 +1404,226 @@ export default function App() {
             </div>
           )}
 
+          {/* Secondary View Back Header */}
+          {secondaryView && (
+            <button
+              type="button"
+              onClick={() => setSecondaryView(null)}
+              className="flex items-center gap-1.5 rounded-2xl border border-white/10 bg-[#121A22] px-3.5 py-2 text-xs font-medium text-[#19E6D4]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to {activeNav}
+            </button>
+          )}
+
           <ViewErrorBoundary
-            viewKey={activeNav}
-            onResetView={() => setActiveNav('dashboard')}
+            viewKey={`${activeNav}-${secondaryView ?? 'main'}`}
+            onResetView={() => {
+              setSecondaryView(null);
+              setActiveNav('home');
+            }}
           >
-          {activeNav === 'dashboard' && (
-            <>
-              <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-stretch">
-                <div className="xl:col-span-5">
-                  <NexusCoreOrb
-                    state={coreState}
-                    density={settings.coreDensity}
-                    batteryLevel={telemetry?.batteryLevel ?? null}
-                    batteryCharging={telemetry?.batteryCharging ?? null}
-                    isOnline={isOnline}
-                    onCycleState={(next) => {
-                      setCoreState(next);
-                      appendLog('info', 'CoreOrb', `Previewed core state: ${next}`);
-                    }}
-                  />
-                </div>
-                <div className="xl:col-span-7 flex flex-col">
-                  <CommandDock
-                    coreState={coreState}
-                    selectedModel={settings.selectedModel}
-                    thinkingLevel={settings.thinkingLevel}
-                    ttsEngine={settings.ttsEngine}
-                    geminiVoice={settings.geminiVoice}
-                    voiceProfile={settings.voiceProfile}
-                    selectedVoiceURI={settings.selectedVoiceURI}
-                    speechLanguage={settings.speechLanguage}
-                    ttsRate={settings.ttsRate}
-                    ttsPitch={settings.ttsPitch}
-                    autoSpeakResponses={settings.autoSpeakResponses}
-                    geminiReady={serverStatus ? serverStatus.geminiKeyConfigured : null}
-                    shortcuts={allShortcuts}
-                    requireConfirmationForActions={settings.requireConfirmationForActions}
-                    shareMemoryWithAI={settings.shareMemoryWithAI}
-                    memoryContext={memoryContext}
-                    nexusProfile={nexusProfile}
-                    history={commandHistory}
-                    onSetCoreState={setCoreState}
-                    onSetHistory={setCommandHistory}
-                    onToggleAutoSpeak={() =>
-                      handleUpdateSettings({
-                        autoSpeakResponses: !settings.autoSpeakResponses,
-                      })
-                    }
-                    onSaveMemory={(title, content, category) =>
-                      handleAddMemory(title, content, category, false)
-                    }
-                    onAddQuickReminder={(title, dueAt, repeat) =>
-                      handleAddReminder(title, dueAt, repeat)
-                    }
-                    onUpdateNexusProfile={handleUpdateNexusProfile}
-                    liveMonitorEnabled={liveMonitorConfig.enabled}
-                    onToggleLiveMonitor={handleToggleLiveMonitor}
-                    onOpenBrainDump={(initial) => {
-                      setBrainDumpInitialText(initial ?? '');
-                      setBrainDumpOpen(true);
-                    }}
-                    onTriggerCodeBlack={() => setCodeBlackOpen(true)}
-                    onNavigate={handleNavigate}
-                    onLogEvent={appendLog}
-                  />
-                </div>
-              </div>
+            {secondaryView === 'schedules' && (
+              <SchedulesView
+                reminders={reminders}
+                notificationPermission={notifPermission}
+                onRequestNotificationPermission={() => void handleTestPermission('notifications')}
+                onAddReminder={handleAddReminder}
+                onToggleComplete={handleToggleReminderComplete}
+                onSnoozeReminder={handleSnoozeReminder}
+                onDeleteReminder={handleDeleteReminder}
+                onClearCompleted={handleClearCompletedReminders}
+              />
+            )}
 
-              <ModuleCardsGrid onSelectModule={handleSelectModule} />
+            {secondaryView === 'vision' && (
+              <VisionView
+                selectedModel={settings.selectedModel}
+                thinkingLevel={settings.thinkingLevel}
+                allowVisionUploads={settings.allowVisionUploads}
+                ttsEngine={settings.ttsEngine}
+                geminiVoice={settings.geminiVoice}
+                voiceProfile={settings.voiceProfile}
+                selectedVoiceURI={settings.selectedVoiceURI}
+                speechLanguage={settings.speechLanguage}
+                ttsRate={settings.ttsRate}
+                ttsPitch={settings.ttsPitch}
+                onEnableVisionUploads={(enabled) =>
+                  handleUpdateSettings({ allowVisionUploads: enabled })
+                }
+                onSaveToMemory={(title, content, category) =>
+                  handleAddMemory(title, content, category, false)
+                }
+                onLogEvent={appendLog}
+              />
+            )}
 
+            {secondaryView === 'appcontrol' && (
+              <AppControlView
+                customShortcuts={customShortcuts}
+                requireConfirmation={settings.requireConfirmationForActions}
+                onAddCustomShortcut={handleAddCustomShortcut}
+                onRemoveCustomShortcut={handleRemoveCustomShortcut}
+                onTriggerCodeBlack={() => setCodeBlackOpen(true)}
+                onLogEvent={appendLog}
+              />
+            )}
+
+            {secondaryView === 'console' && (
               <DeveloperConsole
                 isOnline={isOnline}
                 settings={settings}
                 telemetry={telemetry}
                 permissions={permissions}
                 serverStatus={serverStatus}
-                serverError={serverError}
-                logs={logs.slice(0, 6)}
+                serverError={serverHealth.errorReason || serverError}
+                logs={logs}
                 isRefreshing={isRefreshing}
-                onRefresh={() => void refreshProbes()}
+                onRefresh={() => {
+                  void refreshProbes();
+                  void serverHealth.retryNow();
+                }}
                 onClearLogs={() => setLogs([])}
                 onTestPermission={(id) => void handleTestPermission(id)}
               />
-            </>
-          )}
+            )}
 
-          {activeNav === 'phone' && (
-            <AppControlView
-              customShortcuts={customShortcuts}
-              requireConfirmation={settings.requireConfirmationForActions}
-              onAddCustomShortcut={handleAddCustomShortcut}
-              onRemoveCustomShortcut={handleRemoveCustomShortcut}
-              onTriggerCodeBlack={() => setCodeBlackOpen(true)}
-              onLogEvent={appendLog}
-            />
-          )}
-
-          {activeNav === 'modules' && (
-            <div className="space-y-4">
-              <div
-                className="flex flex-wrap gap-1.5 rounded-2xl border border-white/10 bg-black/25 backdrop-blur-md p-1.5"
-                role="tablist"
-                aria-label="NEXUS Module Workspaces"
-              >
-                {MODULE_TABS.map((tab) => {
-                  const active = moduleTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setModuleTab(tab.id)}
-                      className={`min-h-[40px] flex-1 rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-teal-400/20 text-teal-100 border border-teal-300/40 shadow-sm'
-                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {moduleTab === 'vision' && (
-                <VisionView
-                  selectedModel={settings.selectedModel}
-                  thinkingLevel={settings.thinkingLevel}
-                  allowVisionUploads={settings.allowVisionUploads}
-                  ttsEngine={settings.ttsEngine}
-                  geminiVoice={settings.geminiVoice}
-                  voiceProfile={settings.voiceProfile}
-                  selectedVoiceURI={settings.selectedVoiceURI}
-                  speechLanguage={settings.speechLanguage}
-                  ttsRate={settings.ttsRate}
-                  ttsPitch={settings.ttsPitch}
-                  onEnableVisionUploads={(enabled) =>
-                    handleUpdateSettings({ allowVisionUploads: enabled })
+            {!secondaryView && activeNav === 'home' && (
+              <HomeView
+                coreState={coreState}
+                onSetCoreState={(next) => setCoreState(next)}
+                voiceLevel={voiceLevel}
+                isListening={isListening}
+                isSpeaking={isSpeaking}
+                continuousVoiceMode={settings.continuousVoiceMode}
+                interimTranscript={interimTranscript}
+                onToggleMic={handleToggleMic}
+                onToggleContinuousVoice={() =>
+                  handleUpdateSettings({ continuousVoiceMode: !settings.continuousVoiceMode })
+                }
+                serverStatus={serverHealth.status}
+                serverError={serverHealth.errorReason}
+                onRetryServer={() => void serverHealth.retryNow()}
+                agentState={agentState}
+                onStopAgent={() => stopActiveAgent('Stopped from Home HUD.')}
+                onSaveAgentAsMacro={handleSaveAgentAsMacro}
+                activityStats={activityStats}
+                permissions={permissions}
+                onOpenPermissionSetting={(id) => void handleTestPermission(id)}
+                telemetry={
+                  telemetry ?? {
+                    online: isOnline,
+                    standaloneMode: false,
+                    platformLabel: 'Android',
+                    speechRecognitionSupported: false,
+                    speechSynthesisSupported: true,
+                    notificationsSupported: false,
+                    cameraSupported: false,
+                    batteryLevel: null,
+                    batteryCharging: null,
+                    connectionType: null,
+                    indexedDbSupported: true,
                   }
-                  onSaveToMemory={(title, content, category) =>
-                    handleAddMemory(title, content, category, false)
+                }
+                settings={settings}
+                onNavigate={(section, tab) => handleNavigate(section, tab)}
+                onQuickCommand={handleQuickCommand}
+              />
+            )}
+
+            {!secondaryView && activeNav === 'skills' && (
+              <SkillsView
+                initialCategory={skillsInitialCategory}
+                onLogEvent={appendLog}
+                onRequestSafetyConfirmation={(action) => setPendingSafetyAction(action)}
+                onRunAutonomousGoal={handleRunAutonomousGoal}
+                onOpenView={(view) => {
+                  if (view === 'macros') {
+                    setSecondaryView(null);
+                    setActiveNav('macros');
+                  } else {
+                    setSecondaryView(view);
                   }
-                  onLogEvent={appendLog}
-                />
-              )}
+                }}
+              />
+            )}
 
-              {moduleTab === 'memory' && (
-                <MemoryView
-                  memories={memories}
-                  storageBackend={memoryBackend}
-                  shareMemoryWithAI={settings.shareMemoryWithAI}
-                  nexusProfile={nexusProfile}
-                  selectedModel={settings.selectedModel}
-                  recentHistoryText={commandHistory.slice(-10).map((c) => `${c.role}: ${c.text}`)}
-                  onToggleShareMemory={(enabled) =>
-                    handleUpdateSettings({ shareMemoryWithAI: enabled })
-                  }
-                  onUpdateNexusProfile={handleUpdateNexusProfile}
-                  onAddMemory={handleAddMemory}
-                  onUpdateMemory={handleUpdateMemory}
-                  onDeleteMemory={handleDeleteMemory}
-                  onImportMemories={handleImportMemories}
-                  onClearMemories={handleClearMemories}
-                  onLogEvent={appendLog}
-                />
-              )}
+            {!secondaryView && activeNav === 'macros' && (
+              <MacrosView
+                onLogEvent={appendLog}
+                onOpenSchedules={() => setSecondaryView('schedules')}
+              />
+            )}
 
-              {moduleTab === 'schedules' && (
-                <SchedulesView
-                  reminders={reminders}
-                  notificationPermission={notifPermission}
-                  onRequestNotificationPermission={() =>
-                    void handleTestPermission('notifications')
-                  }
-                  onAddReminder={handleAddReminder}
-                  onToggleComplete={handleToggleReminderComplete}
-                  onSnoozeReminder={handleSnoozeReminder}
-                  onDeleteReminder={handleDeleteReminder}
-                  onClearCompleted={handleClearCompletedReminders}
-                />
-              )}
+            {!secondaryView && activeNav === 'memory' && (
+              <MemoryView
+                memories={memories}
+                storageBackend={memoryBackend}
+                shareMemoryWithAI={settings.shareMemoryWithAI}
+                nexusProfile={nexusProfile}
+                selectedModel={settings.selectedModel}
+                recentHistoryText={commandHistory.slice(-10).map((c) => `${c.role}: ${c.text}`)}
+                onToggleShareMemory={(enabled) =>
+                  handleUpdateSettings({ shareMemoryWithAI: enabled })
+                }
+                onUpdateNexusProfile={handleUpdateNexusProfile}
+                onAddMemory={handleAddMemory}
+                onUpdateMemory={handleUpdateMemory}
+                onDeleteMemory={handleDeleteMemory}
+                onImportMemories={handleImportMemories}
+                onClearMemories={handleClearMemories}
+                onLogEvent={appendLog}
+              />
+            )}
 
-              {moduleTab === 'automation' && (
-                <AutomationView
-                  routines={routines}
-                  logs={routineLogs}
-                  shortcuts={allShortcuts}
-                  activeReminderCount={activeReminderCount}
-                  selectedModel={settings.selectedModel}
-                  thinkingLevel={settings.thinkingLevel}
-                  ttsEngine={settings.ttsEngine}
-                  geminiVoice={settings.geminiVoice}
-                  voiceProfile={settings.voiceProfile}
-                  selectedVoiceURI={settings.selectedVoiceURI}
-                  speechLanguage={settings.speechLanguage}
-                  ttsRate={settings.ttsRate}
-                  ttsPitch={settings.ttsPitch}
-                  liveMonitorConfig={liveMonitorConfig}
-                  liveMonitorLogs={liveMonitorLogs}
-                  liveMonitorLastApp={liveMonitorLastApp}
-                  onToggleLiveMonitor={handleToggleLiveMonitor}
-                  onUpdateLiveMonitorConfig={handleUpdateLiveMonitorConfig}
-                  onClearLiveMonitorLogs={() => setLiveMonitorLogs([])}
-                  onAddRoutine={handleAddRoutine}
-                  onDeleteRoutine={handleDeleteRoutine}
-                  onRecordRun={handleRecordRoutineRun}
-                  onClearLogs={() => setRoutineLogs([])}
-                  onLogEvent={appendLog}
-                />
-              )}
-
-              {moduleTab === 'specs' && (
-                <ModuleDetailView
-                  selectedModuleId={selectedModule}
-                  onSelectModule={setSelectedModule}
-                  onNavigate={handleNavigate}
-                />
-              )}
-            </div>
-          )}
-
-          {activeNav === 'console' && (
-            <DeveloperConsole
-              isOnline={isOnline}
-              settings={settings}
-              telemetry={telemetry}
-              permissions={permissions}
-              serverStatus={serverStatus}
-              serverError={serverError}
-              logs={logs}
-              isRefreshing={isRefreshing}
-              onRefresh={() => void refreshProbes()}
-              onClearLogs={() => setLogs([])}
-              onTestPermission={(id) => void handleTestPermission(id)}
-            />
-          )}
-
-          {activeNav === 'settings' && (
-            <SettingsView
-              settings={settings}
-              permissions={permissions}
-              serverStatus={serverStatus}
-              onUpdateSettings={handleUpdateSettings}
-              onResetSettings={handleResetSettings}
-              onNavigateToConsole={() => setActiveNav('console')}
-              onRefreshServer={() => void refreshProbes()}
-            />
-          )}
+            {!secondaryView && activeNav === 'settings' && (
+              <SettingsView
+                settings={settings}
+                permissions={permissions}
+                serverStatus={serverStatus}
+                serverHealthState={serverHealth.status}
+                serverHealthError={serverHealth.errorReason}
+                onUpdateSettings={handleUpdateSettings}
+                onResetSettings={handleResetSettings}
+                onNavigateToConsole={() => setSecondaryView('console')}
+                onRefreshServer={() => {
+                  void serverHealth.retryNow();
+                  void refreshProbes();
+                }}
+                onRefreshPermissions={() => void refreshProbes()}
+              />
+            )}
           </ViewErrorBoundary>
         </main>
       </div>
 
-      {/* Mobile Frosted Glass Bottom Tab Bar */}
+      {/* Fixed Safe-Area Bottom Navigation (5 Tabs: Home, Skills, Macros, Memory, Settings) */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/[0.08] bg-[#12171F]/80 backdrop-blur-xl pb-safe lg:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/[0.08] bg-[#0B0F14]/92 backdrop-blur-xl pb-safe lg:hidden"
       >
         <div className="mx-auto grid h-16 max-w-lg grid-cols-5 items-center">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active = activeNav === item.id;
+            const active = !secondaryView && activeNav === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveNav(item.id)}
+                onClick={() => {
+                  setSecondaryView(null);
+                  setActiveNav(item.id);
+                }}
                 className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-                  active ? 'text-teal-200' : 'text-slate-400 hover:text-slate-200'
+                  active ? 'text-[#19E6D4]' : 'text-[#8995A3] hover:text-white'
                 }`}
               >
                 <span
-                  className={`flex h-8 w-8 items-center justify-center rounded-full border transition-all ${
-                    active
-                      ? 'border-teal-300/55 bg-teal-400/20 text-teal-200 shadow-[0_0_14px_rgba(34,227,212,0.28)]'
-                      : 'border-white/10 bg-white/[0.04] text-slate-300'
+                  className={`flex h-7 w-10 items-center justify-center rounded-full transition-all ${
+                    active ? 'bg-[#19E6D4]/20 text-[#19E6D4]' : 'text-[#8995A3]'
                   }`}
                 >
-                  <Icon className="h-4 w-4" aria-hidden="true" />
+                  <Icon className="h-4.5 w-4.5" aria-hidden="true" />
                 </span>
                 <span className="font-display whitespace-nowrap">{item.label}</span>
               </button>
@@ -1295,6 +1631,45 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {/* Safety Confirmation Modal */}
+      <SafetyConfirmModal
+        action={pendingSafetyAction}
+        onConfirm={() => {
+          const act = pendingSafetyAction;
+          setPendingSafetyAction(null);
+          if (!act) return;
+          recordAuditLog({
+            actionType: act.type,
+            title: act.title,
+            target: act.target,
+            status: 'executed',
+            executedBy: 'user',
+          });
+          act.onConfirm();
+        }}
+        onCancel={() => {
+          const act = pendingSafetyAction;
+          setPendingSafetyAction(null);
+          if (act) {
+            recordAuditLog({
+              actionType: act.type,
+              title: act.title,
+              target: act.target,
+              status: 'rejected',
+              executedBy: 'user',
+            });
+          }
+        }}
+      />
+
+      {/* App Lock Modal */}
+      {!isUnlocked && lockSettings.enabled && lockSettings.pin.length >= 4 && (
+        <AppLockModal
+          correctPin={lockSettings.pin}
+          onUnlocked={() => setIsUnlocked(true)}
+        />
+      )}
 
       {/* Brain Dump Multi-Tasker Modal */}
       <BrainDumpModal
@@ -1310,19 +1685,8 @@ export default function App() {
           handleAddReminder(title, dueAt, repeat)
         }
         onReportSummary={(summaryText) => {
-          setCommandHistory((prev) => [
-            ...prev,
-            {
-              id: `bd-${Date.now()}`,
-              role: 'nexus',
-              text: summaryText,
-              timestamp: new Date().toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false,
-              }),
-            },
-          ]);
+          setCommandHistory((prev) => [...prev.slice(-19), { role: 'nexus', text: summaryText }]);
+          setLastAssistantReply(summaryText);
         }}
         onLogEvent={appendLog}
       />
