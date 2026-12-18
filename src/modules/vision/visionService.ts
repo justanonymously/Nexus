@@ -1,3 +1,4 @@
+import { apiUrl } from '../../core/nativeBridge';
 import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types';
 import { AiServiceError } from '../ai/aiService';
 
@@ -98,7 +99,7 @@ export async function analyzeImageWithGemini(params: {
 
   let response: Response;
   try {
-    response = await fetch('/api/ai/vision', {
+    response = await fetch(apiUrl('/api/ai/vision'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: params.signal,

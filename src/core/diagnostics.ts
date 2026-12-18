@@ -1,3 +1,4 @@
+import { apiUrl, getNativeDeviceInfo, isNativeAndroidApk } from './nativeBridge';
 import type {
   DeviceTelemetry,
   DiagnosticLogEntry,
@@ -57,17 +58,30 @@ export async function probeDeviceTelemetry(): Promise<DeviceTelemetry> {
     }
   }
 
+  const nativeInfo = getNativeDeviceInfo();
+  if (batteryLevel === null && typeof nativeInfo?.batteryLevel === 'number') {
+    batteryLevel = nativeInfo.batteryLevel;
+    batteryCharging =
+      typeof nativeInfo.batteryCharging === 'boolean'
+        ? nativeInfo.batteryCharging
+        : null;
+  }
+
   const standaloneMode =
-    window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true;
+    isNativeAndroidApk() ||
+    window.matchMedia('(display-mode: standalone)').matches ||
+    nav.standalone === true;
 
   const isAndroid = /android/i.test(navigator.userAgent);
-  const platformLabel = isAndroid
-    ? standaloneMode
-      ? 'Android PWA (Standalone)'
-      : 'Android Browser'
-    : standaloneMode
-      ? 'Desktop PWA (Standalone)'
-      : 'Web Browser';
+  const platformLabel = isNativeAndroidApk()
+    ? `Android Native APK (${nativeInfo?.model ?? 'Android'})`
+    : isAndroid
+      ? standaloneMode
+        ? 'Android PWA (Standalone)'
+        : 'Android Browser'
+      : standaloneMode
+        ? 'Desktop PWA (Standalone)'
+        : 'Web Browser';
 
   return {
     online: navigator.onLine,
@@ -115,6 +129,8 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
     else notifState = 'prompt';
   }
 
+  const nativeActive = isNativeAndroidApk();
+
   return [
     {
       id: 'microphone',
@@ -136,7 +152,7 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       id: 'notifications',
       label: 'Notifications',
       androidEquivalent: 'android.permission.POST_NOTIFICATIONS',
-      state: notifState,
+      state: nativeActive ? 'granted' : notifState,
       requiredFor: 'Stage 6 scheduled reminders & alerts',
       canTestInBrowser: true,
     },
@@ -144,17 +160,17 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       id: 'query_all_packages',
       label: 'Installed App Discovery',
       androidEquivalent: 'QUERY_ALL_PACKAGES (Native Android SDK)',
-      state: 'native-only',
+      state: nativeActive ? 'granted' : 'native-only',
       requiredFor: 'Stage 4 native app list & launcher',
-      canTestInBrowser: false,
+      canTestInBrowser: nativeActive,
     },
     {
       id: 'background_work',
       label: 'Background Alarms & Autostart',
-      androidEquivalent: 'WorkManager / ColorOS Battery Exemption',
-      state: 'native-only',
+      androidEquivalent: 'AlarmManager / ColorOS Battery Exemption',
+      state: nativeActive ? 'granted' : 'native-only',
       requiredFor: 'Stage 6 reliable background routines',
-      canTestInBrowser: false,
+      canTestInBrowser: nativeActive,
     },
   ];
 }
@@ -164,7 +180,7 @@ export async function fetchServerStatus(): Promise<{
   error: string | null;
 }> {
   try {
-    const res = await fetch('/api/system/status', { cache: 'no-store' });
+    const res = await fetch(apiUrl('/api/system/status'), { cache: 'no-store' });
     if (!res.ok) {
       return {
         data: null,

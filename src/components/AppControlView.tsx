@@ -15,6 +15,13 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import {
+  getNativeInstalledApps,
+  isNativeAndroidApk,
+  launchNativePackage,
+  openNativeSystemSettings,
+  type SystemSettingsScreen,
+} from '../core/nativeBridge';
 import type { DeviceTelemetry } from '../core/types';
 import {
   BUILTIN_ANDROID_SHORTCUTS,
@@ -77,9 +84,26 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     void refreshTelemetry();
   }, [refreshTelemetry]);
 
+  const nativeMode = isNativeAndroidApk();
+  const [nativeApps] = useState<AppShortcut[]>(() =>
+    nativeMode
+      ? getNativeInstalledApps().map((app) => ({
+          id: `pkg-${app.packageName}`,
+          name: app.name,
+          category: 'Utilities' as const,
+          launchUrl: `android-app://${app.packageName}`,
+          androidPackage: app.packageName,
+          description: `Native Kotlin PackageManager app (${app.packageName})`,
+        }))
+      : []
+  );
+
   const allShortcuts = useMemo(
-    () => [...customShortcuts, ...BUILTIN_ANDROID_SHORTCUTS],
-    [customShortcuts]
+    () =>
+      nativeMode
+        ? [...customShortcuts, ...nativeApps]
+        : [...customShortcuts, ...BUILTIN_ANDROID_SHORTCUTS],
+    [customShortcuts, nativeApps, nativeMode]
   );
 
   const filteredShortcuts = useMemo(() => {
@@ -190,6 +214,26 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     }
 
     if (action.kind === 'open-url') {
+      if (nativeMode && action.launchUrl?.startsWith('android-app://')) {
+        const pkg = action.launchUrl.replace('android-app://', '');
+        const launched = launchNativePackage(pkg);
+        const res: ActionExecutionResult = {
+          success: launched,
+          message: launched
+            ? `Launched ${action.title} natively via Android PackageManager.`
+            : `Could not launch package ${pkg}.`,
+          timestamp: new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          }),
+        };
+        setLastResult(res);
+        onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', res.message);
+        return;
+      }
+
       const res: ActionExecutionResult = {
         success: true,
         message: `Approved & opened ${action.title}. If the native app is installed, Android handles the deep link.`,
@@ -203,6 +247,24 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
       setLastResult(res);
       onLogEvent('info', 'AppControl', res.message);
     }
+  };
+
+  const handleOpenSystemSettings = (screen: SystemSettingsScreen, label: string) => {
+    const ok = openNativeSystemSettings(screen);
+    const res: ActionExecutionResult = {
+      success: ok,
+      message: ok
+        ? `Opened Android ${label} screen via Kotlin Intent.`
+        : `Direct ${label} Intent requires the compiled Kotlin APK.`,
+      timestamp: new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }),
+    };
+    setLastResult(res);
+    onLogEvent(ok ? 'info' : 'warn', 'KotlinBridge', res.message);
   };
 
   return (
@@ -462,10 +524,37 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           ))}
         </div>
 
+        {nativeMode && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-400/25 bg-sky-500/8 p-3">
+            <span className="text-xs font-medium text-sky-200 mr-1">
+              Kotlin System Settings:
+            </span>
+            {(
+              [
+                { id: 'wifi', label: 'Wi-Fi' },
+                { id: 'bluetooth', label: 'Bluetooth' },
+                { id: 'display', label: 'Display' },
+                { id: 'settings', label: 'All Settings' },
+              ] as { id: SystemSettingsScreen; label: string }[]
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleOpenSystemSettings(item.id, item.label)}
+                className="min-h-[36px] rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="flex items-start gap-2.5 rounded-xl border border-slate-800/80 bg-[#060B16]/70 p-3.5 text-xs leading-relaxed text-slate-400">
           <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
           <span>
-            Browser PWAs launch apps via verified Android App Links & URI schemes with your approval. Full automatic scanning of every installed ColorOS 17 app (<code className="text-slate-300">PackageManager</code>) and direct system toggles (Wi-Fi, Bluetooth, Display) require a native Kotlin Android build and are intentionally never faked here.
+            {nativeMode
+              ? `Native Kotlin APK bridge active: ${nativeApps.length} installed OPPO/Android apps discovered via PackageManager.`
+              : 'Browser PWAs launch apps via verified Android App Links & URI schemes with your approval. When packaged with the Kotlin Android project, NEXUS automatically scans all installed apps via PackageManager and opens ColorOS settings screens.'}
           </span>
         </div>
       </div>
@@ -510,7 +599,9 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
                 Cancel
               </button>
 
-              {pendingAction.kind === 'open-url' && pendingAction.launchUrl ? (
+              {pendingAction.kind === 'open-url' &&
+              pendingAction.launchUrl &&
+              !pendingAction.launchUrl.startsWith('android-app://') ? (
                 <a
                   href={pendingAction.launchUrl}
                   target="_blank"

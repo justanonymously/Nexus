@@ -1,3 +1,5 @@
+import { apiUrl } from '../../core/nativeBridge';
+
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
   confidence: number;
@@ -437,7 +439,7 @@ async function speakWithGeminiMale(
       : 'Calm, refined, slightly synthetic male AI assistant like JARVIS';
 
   try {
-    const res = await fetch('/api/voice/tts', {
+    const res = await fetch(apiUrl('/api/voice/tts'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,

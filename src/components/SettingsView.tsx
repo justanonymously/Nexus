@@ -10,6 +10,12 @@ import {
   Shield,
   Smartphone,
 } from 'lucide-react';
+import {
+  DEFAULT_HOSTED_SERVER_URL,
+  getApiBaseUrl,
+  isNativeAndroidApk,
+  setApiBaseUrl,
+} from '../core/nativeBridge';
 import { ACCENT_PRESETS } from '../core/settingsStore';
 import type {
   AccentPresetId,
@@ -72,6 +78,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onNavigateToConsole,
 }) => {
   const { isInstallable, isInstalled, install } = usePWAInstall();
+  const [apkServerUrl, setApkServerUrl] = useState<string>(
+    () => getApiBaseUrl() || DEFAULT_HOSTED_SERVER_URL
+  );
+  const [apkServerSaved, setApkServerSaved] = useState(false);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() =>
     getAvailableVoices()
   );
@@ -714,10 +724,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-display text-sm font-semibold text-slate-100">
-              Android APK Packaging Readiness
+              Android Kotlin APK & Server Connection
             </h3>
             <p className="text-xs text-slate-400">
-              All 6 PWA stages are complete. Native Kotlin bridges extend background alarms & ColorOS system controls when packaged.
+              {isNativeAndroidApk()
+                ? 'Running inside native Kotlin APK. Set your published NEXUS server URL below for Gemini AI & Male Voice.'
+                : 'Native Kotlin project (/android) + GitHub Actions APK builder included. Set your published server URL if packaging the APK.'}
             </p>
           </div>
           <button
@@ -754,6 +766,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Export APK Blueprint JSON</span>
+          </button>
+        </div>
+
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center pt-1">
+          <input
+            type="url"
+            value={apkServerUrl}
+            onChange={(e) => {
+              setApkServerUrl(e.target.value);
+              setApkServerSaved(false);
+            }}
+            placeholder={DEFAULT_HOSTED_SERVER_URL}
+            aria-label="APK Backend Server URL"
+            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              setApiBaseUrl(apkServerUrl);
+              setApkServerSaved(true);
+            }}
+            className="min-h-[44px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+          >
+            {apkServerSaved ? 'Saved URL' : 'Save Server URL'}
           </button>
         </div>
       </div>

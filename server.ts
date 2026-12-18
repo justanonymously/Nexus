@@ -115,6 +115,26 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '8mb' }));
 
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (
+      origin === 'https://appassets.androidplatform.net' ||
+      origin === 'http://localhost' ||
+      origin === 'capacitor://localhost' ||
+      origin?.startsWith('https://ais-')
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
   // System status & server-side Gemini readiness check.
   // Never exposes or logs the actual GEMINI_API_KEY value.
   app.get('/api/system/status', (_req, res) => {

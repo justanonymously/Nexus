@@ -1,3 +1,4 @@
+import { apiUrl } from '../../core/nativeBridge';
 import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types';
 
 export interface AiTurnContext {
@@ -39,7 +40,7 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
 
   let response: Response;
   try {
-    response = await fetch('/api/ai/chat', {
+    response = await fetch(apiUrl('/api/ai/chat'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: params.signal,

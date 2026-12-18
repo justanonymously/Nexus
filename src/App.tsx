@@ -26,6 +26,7 @@ import {
   probeDeviceTelemetry,
   probePermissions,
 } from './core/diagnostics';
+import { cancelNativeAlarm, scheduleNativeAlarm } from './core/nativeBridge';
 import {
   applyThemeVariables,
   loadSettings,
@@ -379,6 +380,7 @@ export default function App() {
   ) => {
     const item = createReminder({ title, dueAt, repeat, note });
     setReminders((prev) => sortReminders([item, ...prev]));
+    scheduleNativeAlarm(item.id, item.title, item.note, item.dueAt);
     appendLog('info', 'Schedules', `Created reminder "${item.title}".`);
   };
 
@@ -395,6 +397,7 @@ export default function App() {
           ? computeNextOccurrence(rem.dueAt, rem.repeat)
           : null;
         if (nextOcc) {
+          scheduleNativeAlarm(rem.id, rem.title, rem.note, nextOcc);
           next.push({
             ...rem,
             dueAt: nextOcc,
@@ -402,6 +405,7 @@ export default function App() {
             notifiedForDueAt: undefined,
           });
         } else {
+          cancelNativeAlarm(rem.id);
           next.push({ ...rem, completed: !rem.completed });
         }
       }
@@ -414,17 +418,18 @@ export default function App() {
     const snoozedDue = new Date(Date.now() + minutes * 60_000).toISOString();
     setReminders((prev) =>
       sortReminders(
-        prev.map((r) =>
-          r.id === id
-            ? { ...r, dueAt: snoozedDue, notifiedForDueAt: undefined }
-            : r
-        )
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          scheduleNativeAlarm(r.id, r.title, r.note, snoozedDue);
+          return { ...r, dueAt: snoozedDue, notifiedForDueAt: undefined };
+        })
       )
     );
     appendLog('info', 'Schedules', `Snoozed reminder by ${minutes} minutes.`);
   };
 
   const handleDeleteReminder = (id: string) => {
+    cancelNativeAlarm(id);
     setDueAlerts((prev) => prev.filter((a) => a.id !== id));
     setReminders((prev) => prev.filter((r) => r.id !== id));
   };
