@@ -41,7 +41,6 @@ import {
   probePermissions,
 } from './core/diagnostics';
 import {
-  apiUrl,
   cancelNativeAlarm,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
@@ -93,7 +92,9 @@ import type {
   SentryBreachEventData,
   SystemStatusResponse,
 } from './core/types';
+import { streamGeminiChat } from './modules/ai/aiService';
 import {
+  buildProfileContextString,
   executeMonitorDecision,
   loadLiveMonitorConfig,
   loadNexusProfile,
@@ -1043,22 +1044,23 @@ export default function App() {
       }
 
       setCoreState('thinking');
+      const controller = new AbortController();
       try {
-        const res = await fetch(apiUrl('/api/ai/chat'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: cmd,
-            model: settings.selectedModel,
-            thinkingLevel: settings.thinkingLevel,
-            memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
-            nexusProfile,
-          }),
+        const result = await streamGeminiChat({
+          message: cmd,
+          model: settings.selectedModel,
+          thinkingLevel: settings.thinkingLevel,
+          memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
+          personaContext: buildProfileContextString(nexusProfile),
+          signal: controller.signal,
+          onDelta: () => {
+            // Final fullText is rendered and spoken on completion
+          },
         });
-        const data = (await res.json()) as { reply?: string; message?: string };
-        const reply = data.reply || data.message || 'Done.';
+        const reply = result.fullText.trim() || 'Done.';
         setCoreState('success');
         recordActivityEvent('success');
+        setLastAssistantReply(reply);
         setCommandHistory((prev) => [...prev.slice(-19), { role: 'nexus', text: reply }]);
         appendLog('info', 'AI', reply.slice(0, 140));
         speakConfirmation(reply);
@@ -1149,7 +1151,13 @@ export default function App() {
         setIsListening(false);
         setInterimTranscript('');
         pttSessionRef.current = null;
+        if (err.code === 'no-speech' || err.code === 'aborted') {
+          setCoreState('idle');
+          appendLog('info', 'Voice', err.message);
+          return;
+        }
         setCoreState('error');
+        setLastAssistantReply(err.message);
         appendLog('warn', 'Voice', err.message);
       },
       onEnd: () => {
@@ -1159,9 +1167,13 @@ export default function App() {
     });
 
     if (!session) {
+      const msg = isNativeAndroidApk()
+        ? 'Voice input is unavailable inside Android WebView. Use the text command bar below or open NEXUS in Chrome for mic dictation.'
+        : 'Speech recognition is unavailable on this browser/device.';
       setIsListening(false);
       setCoreState('error');
-      appendLog('warn', 'Voice', 'Speech recognition is unavailable on this browser/device.');
+      setLastAssistantReply(msg);
+      appendLog('warn', 'Voice', msg);
       return;
     }
     pttSessionRef.current = session;
