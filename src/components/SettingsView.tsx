@@ -15,7 +15,9 @@ import {
   DEFAULT_HOSTED_SERVER_URL,
   getApiBaseUrl,
   isNativeAndroidApk,
+  openNativeSystemSettings,
   setApiBaseUrl,
+  type SystemSettingsScreen,
 } from '../core/nativeBridge';
 import { ACCENT_PRESETS } from '../core/settingsStore';
 import type {
@@ -48,6 +50,7 @@ interface SettingsViewProps {
   onUpdateSettings: (partial: Partial<NexusSettings>) => void;
   onResetSettings: () => void;
   onNavigateToConsole: () => void;
+  onRefreshServer?: () => void;
 }
 
 const MODELS: { id: GeminiModelId; label: string; note: string }[] = [
@@ -77,6 +80,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateSettings,
   onResetSettings,
   onNavigateToConsole,
+  onRefreshServer,
 }) => {
   const { isInstallable, isInstalled, install } = usePWAInstall();
   const [apkServerUrl, setApkServerUrl] = useState<string>(
@@ -85,6 +89,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [apkServerSaved, setApkServerSaved] = useState(false);
   const [serverTestNote, setServerTestNote] = useState<string | null>(null);
   const [testingServer, setTestingServer] = useState(false);
+  const [voiceTestNote, setVoiceTestNote] = useState<string | null>(null);
+  const [blueprintNote, setBlueprintNote] = useState<string | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() =>
     getAvailableVoices()
   );
@@ -548,7 +554,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             type="button"
             onClick={() => {
               unlockAudioPlayback();
-              speakText({
+              setVoiceTestNote('Playing test voice...');
+              const ok = speakText({
                 text: 'NEXUS voice calibration online. All systems nominal.',
                 language: settings.speechLanguage,
                 rate: settings.ttsRate,
@@ -558,7 +565,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 voiceProfile: settings.voiceProfile,
                 selectedVoiceURI: settings.selectedVoiceURI,
                 preferMale: settings.voiceProfile !== 'custom',
+                onStart: () => setVoiceTestNote('Speaking calibration line...'),
+                onEnd: () => setVoiceTestNote('Voice test complete.'),
+                onError: (msg) => setVoiceTestNote(msg),
               });
+              if (!ok) {
+                setVoiceTestNote('Voice engine unavailable on this device.');
+              }
             }}
             className="min-h-[40px] rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
           >
@@ -566,12 +579,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={stopSpeaking}
+            onClick={() => {
+              stopSpeaking();
+              setVoiceTestNote('Stopped.');
+            }}
             className="min-h-[40px] rounded-xl border border-slate-700/80 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-600"
           >
             Stop Test
           </button>
         </div>
+
+        {voiceTestNote && (
+          <p className="text-xs text-sky-200">{voiceTestNote}</p>
+        )}
 
         <p className="text-xs leading-relaxed text-slate-400">
           Push-to-Talk is active. Gemini Male AI Voice renders natural male speech even when your phone only has a default female system TTS pack, with automatic offline fallback to device TTS.
@@ -698,9 +718,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
             <p>
               <span className="text-slate-400">Installation Mode:</span>{' '}
-              {isInstalled ? 'Standalone Android PWA' : 'Web Browser Session'}
+              {isNativeAndroidApk()
+                ? 'Native Android APK (Kotlin WebView)'
+                : isInstalled
+                  ? 'Standalone Android PWA'
+                  : 'Web Browser Session'}
             </p>
           </div>
+
+          {isNativeAndroidApk() && (
+            <div className="pt-1 space-y-2">
+              <p className="text-[11px] font-medium text-slate-300">
+                Open OPPO / Android System Settings:
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: 'app-details', label: 'App Info & Permissions' },
+                    { id: 'overlay', label: 'Display Over Apps' },
+                    { id: 'accessibility', label: 'Accessibility' },
+                    { id: 'wifi', label: 'Wi-Fi' },
+                    { id: 'bluetooth', label: 'Bluetooth' },
+                    { id: 'settings', label: 'All Settings' },
+                  ] as { id: SystemSettingsScreen; label: string }[]
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openNativeSystemSettings(item.id)}
+                    className="min-h-[36px] rounded-lg border border-sky-400/35 bg-sky-500/12 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {!isInstalled && isInstallable && (
             <button
@@ -716,7 +769,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-start gap-2 rounded-xl bg-[#060B16]/75 p-3 text-[11px] leading-relaxed text-slate-400">
             <Info className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
             <span>
-              In Chrome on Android, tap the menu and choose &quot;Add to home screen&quot; → &quot;Install&quot; to run NEXUS full-screen. To build a signed <code className="text-slate-300">.apk</code>, wrap your published HTTPS URL via Bubblewrap (TWA) or Capacitor + Android Studio Kotlin.
+              In Chrome on Android, tap the menu and choose &quot;Add to home screen&quot; → &quot;Install&quot; to run NEXUS full-screen. When running as the compiled APK, use the buttons above to open Android App Info, Overlay, or Accessibility settings directly.
             </span>
           </div>
         </div>
@@ -737,7 +790,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => {
+            onClick={async () => {
               const blueprint = {
                 appName: 'NEXUS Personal Assistant',
                 packageIdSuggestion: 'com.nexus.assistant',
@@ -749,21 +802,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   'android.permission.INTERNET',
                   'android.permission.RECORD_AUDIO',
                   'android.permission.CAMERA',
+                  'android.permission.FLASHLIGHT',
                   'android.permission.POST_NOTIFICATIONS',
                   'android.permission.SCHEDULE_EXACT_ALARM',
                   'android.permission.QUERY_ALL_PACKAGES',
+                  'android.permission.SYSTEM_ALERT_WINDOW',
+                  'android.permission.BIND_ACCESSIBILITY_SERVICE',
                 ],
                 generatedAt: new Date().toISOString(),
               };
-              const blob = new Blob([JSON.stringify(blueprint, null, 2)], {
-                type: 'application/json',
-              });
+              const jsonText = JSON.stringify(blueprint, null, 2);
+              if (isNativeAndroidApk()) {
+                try {
+                  if (navigator.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(jsonText);
+                    setBlueprintNote('Copied APK Blueprint JSON to clipboard.');
+                    return;
+                  }
+                } catch {
+                  // Fallback below
+                }
+              }
+              const blob = new Blob([jsonText], { type: 'application/json' });
               const url = URL.createObjectURL(blob);
               const a = document.createElement('a');
               a.href = url;
               a.download = 'nexus-apk-blueprint.json';
               a.click();
               URL.revokeObjectURL(url);
+              setBlueprintNote('Exported nexus-apk-blueprint.json.');
             }}
             className="flex min-h-[40px] items-center gap-2 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3.5 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
           >
@@ -771,6 +838,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>Export APK Blueprint JSON</span>
           </button>
         </div>
+
+        {blueprintNote && (
+          <p className="text-xs text-sky-200">{blueprintNote}</p>
+        )}
 
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center pt-1">
           <input
@@ -790,7 +861,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onClick={() => {
               setApiBaseUrl(apkServerUrl);
               setApkServerSaved(true);
-              setServerTestNote(null);
+              setServerTestNote('Saved server URL.');
+              onRefreshServer?.();
             }}
             className="min-h-[44px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
           >
@@ -805,6 +877,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               setTestingServer(true);
               const { data, error } = await fetchServerStatus();
               setTestingServer(false);
+              onRefreshServer?.();
               if (data?.serverOnline) {
                 setServerTestNote(
                   `Connected! ${data.geminiKeyConfigured ? 'Gemini AI Ready.' : 'Server reachable (awaiting GEMINI_API_KEY).'}`

@@ -809,6 +809,9 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
                 { id: 'wifi', label: 'Wi-Fi' },
                 { id: 'bluetooth', label: 'Bluetooth' },
                 { id: 'display', label: 'Display' },
+                { id: 'overlay', label: 'Overlay' },
+                { id: 'accessibility', label: 'Accessibility' },
+                { id: 'app-details', label: 'App Info' },
                 { id: 'settings', label: 'All Settings' },
               ] as { id: SystemSettingsScreen; label: string }[]
             ).map((item) => (

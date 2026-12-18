@@ -243,6 +243,10 @@ export default function App() {
     void refreshProbes();
   }, [refreshProbes]);
 
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [activeNav]);
+
   // Stage 6 live reminder checker (every 12 seconds while NEXUS is active)
   useEffect(() => {
     const checkDue = () => {
@@ -861,6 +865,7 @@ export default function App() {
               onUpdateSettings={handleUpdateSettings}
               onResetSettings={handleResetSettings}
               onNavigateToConsole={() => setActiveNav('console')}
+              onRefreshServer={() => void refreshProbes()}
             />
           )}
         </main>

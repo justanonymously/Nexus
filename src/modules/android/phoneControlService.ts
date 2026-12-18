@@ -394,6 +394,26 @@ export function matchStage4Command(
     }
 
     if (
+      targetLower === 'app settings' ||
+      targetLower === 'app info' ||
+      targetLower === 'app permissions'
+    ) {
+      if (nativeMode) {
+        return {
+          type: 'system-settings',
+          screen: 'app-details',
+          label: 'NEXUS App Info & Permissions',
+        };
+      }
+      return {
+        type: 'native-restricted',
+        requestedName: target,
+        reason:
+          'Opening Android App Info & Permissions directly requires the native Kotlin APK.',
+      };
+    }
+
+    if (
       targetLower === 'android settings' ||
       targetLower === 'system settings'
     ) {
