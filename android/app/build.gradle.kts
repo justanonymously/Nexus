@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -20,8 +23,8 @@ android {
             val keystoreFile = rootProject.file("keystore.properties")
             val envStore = System.getenv("NEXUS_KEYSTORE_PATH")
             if (keystoreFile.exists()) {
-                val props = java.util.Properties()
-                java.io.FileInputStream(keystoreFile).use { props.load(it) }
+                val props = Properties()
+                FileInputStream(keystoreFile).use { props.load(it) }
                 storeFile = rootProject.file(props.getProperty("storeFile", "nexus-release.jks"))
                 storePassword = props.getProperty("storePassword", "")
                 keyAlias = props.getProperty("keyAlias", "nexus")
