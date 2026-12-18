@@ -10,11 +10,43 @@ export interface NativeDeviceInfo {
   batteryCharging?: boolean;
 }
 
+export type SystemSettingsScreen =
+  | 'wifi'
+  | 'bluetooth'
+  | 'settings'
+  | 'display'
+  | 'accessibility'
+  | 'overlay'
+  | 'app-details';
+
+export type NativeGlobalAction =
+  | 'home'
+  | 'back'
+  | 'recents'
+  | 'notifications'
+  | 'quick-settings';
+
 interface NexusNativeInterface {
   isNativeAndroid?: () => boolean;
   getInstalledApps?: () => string;
   launchAppByPackage?: (packageName: string) => boolean;
+  launchAppByName?: (query: string) => string;
   openSystemSettings?: (screen: string) => boolean;
+  hasTorch?: () => boolean;
+  isTorchEnabled?: () => boolean;
+  setTorchEnabled?: (enabled: boolean) => boolean;
+  canDrawOverlays?: () => boolean;
+  requestOverlayPermission?: () => boolean;
+  isOverlayRunning?: () => boolean;
+  setOverlayEnabled?: (enabled: boolean) => boolean;
+  isAccessibilityEnabled?: () => boolean;
+  openAccessibilitySettings?: () => boolean;
+  performGlobalAction?: (action: string) => boolean;
+  requestRuntimePermission?: (permissionType: string) => boolean;
+  hasRuntimePermission?: (permissionType: string) => boolean;
+  isNativeTtsAvailable?: () => boolean;
+  speakNative?: (text: string, rate: number, pitch: number) => boolean;
+  stopNativeSpeech?: () => void;
   scheduleNativeAlarm?: (
     id: string,
     title: string,
@@ -106,12 +138,15 @@ export function launchNativePackage(packageName: string): boolean {
   }
 }
 
-export type SystemSettingsScreen =
-  | 'wifi'
-  | 'bluetooth'
-  | 'settings'
-  | 'display'
-  | 'app-details';
+export function launchNativeAppByName(query: string): string {
+  const bridge = getBridge();
+  if (!bridge?.launchAppByName) return '';
+  try {
+    return bridge.launchAppByName(query) || '';
+  } catch {
+    return '';
+  }
+}
 
 export function openNativeSystemSettings(screen: SystemSettingsScreen): boolean {
   const bridge = getBridge();
@@ -120,6 +155,164 @@ export function openNativeSystemSettings(screen: SystemSettingsScreen): boolean 
     return Boolean(bridge.openSystemSettings(screen));
   } catch {
     return false;
+  }
+}
+
+export function hasNativeTorch(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.hasTorch) return false;
+  try {
+    return Boolean(bridge.hasTorch());
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeTorchOn(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isTorchEnabled) return false;
+  try {
+    return Boolean(bridge.isTorchEnabled());
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeTorch(enabled: boolean): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setTorchEnabled) return false;
+  try {
+    return Boolean(bridge.setTorchEnabled(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export function canDrawNativeOverlays(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.canDrawOverlays) return false;
+  try {
+    return Boolean(bridge.canDrawOverlays());
+  } catch {
+    return false;
+  }
+}
+
+export function requestNativeOverlayPermission(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.requestOverlayPermission) return false;
+  try {
+    return Boolean(bridge.requestOverlayPermission());
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeOverlayRunning(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isOverlayRunning) return false;
+  try {
+    return Boolean(bridge.isOverlayRunning());
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeOverlayEnabled(enabled: boolean): boolean {
+  const bridge = getBridge();
+  if (!bridge?.setOverlayEnabled) return false;
+  try {
+    return Boolean(bridge.setOverlayEnabled(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeAccessibilityEnabled(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isAccessibilityEnabled) return false;
+  try {
+    return Boolean(bridge.isAccessibilityEnabled());
+  } catch {
+    return false;
+  }
+}
+
+export function openNativeAccessibilitySettings(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.openAccessibilitySettings) return false;
+  try {
+    return Boolean(bridge.openAccessibilitySettings());
+  } catch {
+    return false;
+  }
+}
+
+export function performNativeGlobalAction(action: NativeGlobalAction): boolean {
+  const bridge = getBridge();
+  if (!bridge?.performGlobalAction) return false;
+  try {
+    return Boolean(bridge.performGlobalAction(action));
+  } catch {
+    return false;
+  }
+}
+
+export function requestNativeRuntimePermission(
+  permissionType: 'microphone' | 'camera' | 'notifications'
+): boolean {
+  const bridge = getBridge();
+  if (!bridge?.requestRuntimePermission) return false;
+  try {
+    return Boolean(bridge.requestRuntimePermission(permissionType));
+  } catch {
+    return false;
+  }
+}
+
+export function hasNativeRuntimePermission(
+  permissionType: 'microphone' | 'camera' | 'notifications'
+): boolean {
+  const bridge = getBridge();
+  if (!bridge?.hasRuntimePermission) return false;
+  try {
+    return Boolean(bridge.hasRuntimePermission(permissionType));
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeTtsAvailable(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isNativeTtsAvailable) return false;
+  try {
+    return Boolean(bridge.isNativeTtsAvailable());
+  } catch {
+    return false;
+  }
+}
+
+export function speakNativeTts(
+  text: string,
+  rate = 0.98,
+  pitch = 0.78
+): boolean {
+  const bridge = getBridge();
+  if (!bridge?.speakNative) return false;
+  try {
+    return Boolean(bridge.speakNative(text, rate, pitch));
+  } catch {
+    return false;
+  }
+}
+
+export function stopNativeTts(): void {
+  const bridge = getBridge();
+  if (!bridge?.stopNativeSpeech) return;
+  try {
+    bridge.stopNativeSpeech();
+  } catch {
+    // Ignore stop errors
   }
 }
 

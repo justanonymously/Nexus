@@ -1,4 +1,9 @@
-import { apiUrl } from '../../core/nativeBridge';
+import {
+  apiUrl,
+  isNativeTtsAvailable,
+  speakNativeTts,
+  stopNativeTts,
+} from '../../core/nativeBridge';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -54,7 +59,10 @@ export function isSpeechRecognitionSupported(): boolean {
 }
 
 export function isSpeechSynthesisSupported(): boolean {
-  return typeof window !== 'undefined' && 'speechSynthesis' in window;
+  return (
+    (typeof window !== 'undefined' && 'speechSynthesis' in window) ||
+    isNativeTtsAvailable()
+  );
 }
 
 export function mapSpeechError(errorCode: string): {
@@ -373,18 +381,32 @@ export function stopSpeaking(): void {
     URL.revokeObjectURL(activeAudioUrl);
     activeAudioUrl = null;
   }
-  if (isSpeechSynthesisSupported()) {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
     } catch {
       // Ignore cancel errors
     }
   }
+  stopNativeTts();
 }
 
 function speakWithDeviceTts(cleaned: string, options: SpeakOptions): boolean {
-  if (!isSpeechSynthesisSupported()) {
-    options.onError?.('Text-to-speech is not supported in this browser.');
+  if (isNativeTtsAvailable()) {
+    const rate = Math.min(1.5, Math.max(0.6, options.rate || 0.98));
+    const pitch = Math.min(1.4, Math.max(0.5, options.pitch || 0.78));
+    const started = speakNativeTts(cleaned, rate, pitch);
+    if (started) {
+      options.onStart?.();
+      window.setTimeout(() => {
+        options.onEnd?.();
+      }, Math.min(12_000, Math.max(1200, cleaned.length * 65)));
+      return true;
+    }
+  }
+
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    options.onError?.('Text-to-speech is not supported on this device.');
     return false;
   }
 

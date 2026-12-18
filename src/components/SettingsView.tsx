@@ -10,6 +10,7 @@ import {
   Shield,
   Smartphone,
 } from 'lucide-react';
+import { fetchServerStatus } from '../core/diagnostics';
 import {
   DEFAULT_HOSTED_SERVER_URL,
   getApiBaseUrl,
@@ -82,6 +83,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     () => getApiBaseUrl() || DEFAULT_HOSTED_SERVER_URL
   );
   const [apkServerSaved, setApkServerSaved] = useState(false);
+  const [serverTestNote, setServerTestNote] = useState<string | null>(null);
+  const [testingServer, setTestingServer] = useState(false);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() =>
     getAvailableVoices()
   );
@@ -776,6 +779,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) => {
               setApkServerUrl(e.target.value);
               setApkServerSaved(false);
+              setServerTestNote(null);
             }}
             placeholder={DEFAULT_HOSTED_SERVER_URL}
             aria-label="APK Backend Server URL"
@@ -786,12 +790,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onClick={() => {
               setApiBaseUrl(apkServerUrl);
               setApkServerSaved(true);
+              setServerTestNote(null);
             }}
             className="min-h-[44px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
           >
             {apkServerSaved ? 'Saved URL' : 'Save Server URL'}
           </button>
+          <button
+            type="button"
+            disabled={testingServer}
+            onClick={async () => {
+              setApiBaseUrl(apkServerUrl);
+              setApkServerSaved(true);
+              setTestingServer(true);
+              const { data, error } = await fetchServerStatus();
+              setTestingServer(false);
+              if (data?.serverOnline) {
+                setServerTestNote(
+                  `Connected! ${data.geminiKeyConfigured ? 'Gemini AI Ready.' : 'Server reachable (awaiting GEMINI_API_KEY).'}`
+                );
+              } else {
+                setServerTestNote(
+                  `Failed (${error ?? 'unreachable'}). Note: private "ais-pre-..." URLs require AI Studio login — use your public Published Cloud Run URL.`
+                );
+              }
+            }}
+            className="min-h-[44px] rounded-xl border border-slate-700 bg-slate-900 px-4 text-xs font-medium text-slate-200 hover:border-sky-400/50"
+          >
+            {testingServer ? 'Testing...' : 'Test Connection'}
+          </button>
         </div>
+
+        {serverTestNote && (
+          <p className="text-xs text-sky-200 bg-[#060B16]/80 rounded-xl px-3 py-2 border border-slate-800">
+            {serverTestNote}
+          </p>
+        )}
       </div>
     </section>
   );

@@ -26,6 +26,18 @@ import type {
   TtsEngineMode,
   VoiceProfilePreset,
 } from '../core/types';
+import {
+  canDrawNativeOverlays,
+  getApiBaseUrl,
+  isNativeAndroidApk,
+  launchNativePackage,
+  openNativeAccessibilitySettings,
+  openNativeSystemSettings,
+  performNativeGlobalAction,
+  requestNativeOverlayPermission,
+  setNativeOverlayEnabled,
+  setNativeTorch,
+} from '../core/nativeBridge';
 import { AiServiceError, streamGeminiChat } from '../modules/ai/aiService';
 import {
   executeWebShare,
@@ -270,6 +282,27 @@ export const CommandDock: React.FC<CommandDockProps> = ({
     }
 
     if (action.kind === 'open-url') {
+      if (isNativeAndroidApk() && action.launchUrl?.startsWith('android-app://')) {
+        const pkg = action.launchUrl.replace('android-app://', '');
+        const launched = launchNativePackage(pkg);
+        const note = launched
+          ? `Approved & launched ${action.title} natively via Android PackageManager.`
+          : `Could not launch package ${pkg}.`;
+        onSetHistory((prev) =>
+          prev.map((entry) =>
+            entry.id === entryId
+              ? {
+                  ...entry,
+                  actionStatus: launched ? 'approved' : 'cancelled',
+                  actionResultNote: note,
+                }
+              : entry
+          )
+        );
+        onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', note);
+        return;
+      }
+
       const note = `Approved & opened ${action.title} via Android Chrome deep link.`;
       onSetHistory((prev) =>
         prev.map((entry) =>
@@ -316,7 +349,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       const reply =
         'All 6 NEXUS stages active (' +
         selectedModel +
-        '). Try: "open youtube", "battery status", "check network", "remember that ...", "remind me in 10 minutes to ...", "vision", "memory", "schedules", "automation", "phone", "status", or "settings".';
+        '). Try: "turn on torch", "turn off torch", "show floating orb", "open accessibility", "open youtube", "battery status", "remember that ...", "remind me in 10 minutes to ...", "vision", "memory", "schedules", "phone", or "settings".';
       appendMessage({ role: 'nexus', text: reply });
       if (shouldSpeakReply && autoSpeakResponses) speakResponse(reply);
       onLogEvent('info', 'CommandDock', 'Executed local help command.');
@@ -486,9 +519,119 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         return;
       }
 
+      if (matchedPhoneCmd.type === 'torch') {
+        if (!isNativeAndroidApk()) {
+          const reply = 'Flashlight / Torch control requires the installed Android APK.';
+          appendMessage({ role: 'nexus', text: reply });
+          return;
+        }
+        const ok = setNativeTorch(matchedPhoneCmd.enabled);
+        const reply = ok
+          ? `Turned ${matchedPhoneCmd.enabled ? 'ON' : 'OFF'} your device flashlight.`
+          : 'Could not toggle the camera flashlight on this device.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+          speakResponse(reply, 'Torch');
+        }
+        onLogEvent(ok ? 'info' : 'warn', 'Torch', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'overlay') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: 'Display Over Other Apps requires the installed Android APK.',
+          });
+          return;
+        }
+        if (matchedPhoneCmd.openSettings || (matchedPhoneCmd.enabled && !canDrawNativeOverlays())) {
+          requestNativeOverlayPermission();
+          const reply =
+            'Opened Display Over Other Apps permission screen. Allow NEXUS to display over other apps, then say "show floating orb".';
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(reply, 'Overlay');
+          }
+          onLogEvent('info', 'Overlay', reply);
+          return;
+        }
+        const enable = Boolean(matchedPhoneCmd.enabled);
+        const ok = setNativeOverlayEnabled(enable);
+        const reply = ok
+          ? enable
+            ? 'Floating NEXUS orb is now active over other apps.'
+            : 'Floating NEXUS orb hidden.'
+          : 'Unable to update floating overlay state.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+          speakResponse(reply, 'Overlay');
+        }
+        onLogEvent(ok ? 'info' : 'warn', 'Overlay', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'accessibility') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: 'Accessibility Service control requires the installed Android APK.',
+          });
+          return;
+        }
+        if (matchedPhoneCmd.openSettings || !matchedPhoneCmd.action) {
+          openNativeAccessibilitySettings();
+          const reply =
+            'Opened Android Accessibility Settings. Tap "NEXUS Assistant Control" and turn it ON.';
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(reply, 'Accessibility');
+          }
+          onLogEvent('info', 'Accessibility', reply);
+          return;
+        }
+        const ok = performNativeGlobalAction(matchedPhoneCmd.action);
+        const reply = ok
+          ? `Executed Android Accessibility action (${matchedPhoneCmd.action}).`
+          : 'NEXUS Accessibility Service is not enabled yet. Say "open accessibility" to enable it.';
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'Accessibility', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'system-settings') {
+        const ok = openNativeSystemSettings(matchedPhoneCmd.screen);
+        const reply = ok
+          ? `Opened ${matchedPhoneCmd.label}.`
+          : `Could not open ${matchedPhoneCmd.label}.`;
+        appendMessage({ role: 'nexus', text: reply });
+        onLogEvent(ok ? 'info' : 'warn', 'SystemSettings', reply);
+        return;
+      }
+
       if (matchedPhoneCmd.type === 'launch-app') {
         const { app } = matchedPhoneCmd;
-        const promptText = `Ready to open ${app.name}. Please confirm before NEXUS hands off to Android Chrome.`;
+        if (
+          isNativeAndroidApk() &&
+          !requireConfirmationForActions &&
+          app.launchUrl.startsWith('android-app://')
+        ) {
+          const pkg = app.launchUrl.replace('android-app://', '');
+          const launched = launchNativePackage(pkg);
+          const reply = launched
+            ? `Launched ${app.name}.`
+            : `Could not launch ${app.name} (${pkg}).`;
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(reply, 'AppControl');
+          }
+          onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', reply);
+          return;
+        }
+
+        const promptText = isNativeAndroidApk()
+          ? `Ready to launch ${app.name}. Tap Approve to open it on your phone.`
+          : `Ready to open ${app.name}. Please confirm before NEXUS hands off to Android Chrome.`;
         appendMessage({
           role: 'nexus',
           text: promptText,
@@ -496,7 +639,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           pendingAction: {
             id: `chat-open-${Date.now()}`,
             title: `Open ${app.name}`,
-            explanation: `NEXUS will ask Android Chrome to open ${app.name} via its verified App Link.`,
+            explanation: isNativeAndroidApk()
+              ? `NEXUS will launch ${app.name} directly using Android PackageManager.`
+              : `NEXUS will ask Android Chrome to open ${app.name} via its verified App Link.`,
             targetDisplay: `${app.launchUrl} (${app.androidPackage})`,
             permissionScope: 'External app navigation (user-approved)',
             kind: 'open-url',
@@ -652,12 +797,19 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         return;
       }
 
-      const errorMessage =
+      const rawErr =
         err instanceof AiServiceError
           ? err.message
           : err instanceof Error
             ? err.message
             : 'Unexpected error communicating with Gemini.';
+      const isNetworkFailure =
+        rawErr.toLowerCase().includes('failed to fetch') ||
+        rawErr.toLowerCase().includes('network');
+      const errorMessage =
+        isNativeAndroidApk() && isNetworkFailure
+          ? `Cannot reach AI server (${getApiBaseUrl()}). Private "ais-pre-..." preview URLs require Google sign-in. In AI Studio, tap Publish to get your public Cloud Run URL, then paste it into Settings → APK Backend Server URL. (Local commands like "turn on torch", "open WhatsApp", and "show floating orb" still work right now!)`
+          : rawErr;
       const errorCode = err instanceof AiServiceError ? err.code : 'AI_ERROR';
 
       onSetHistory((prev) =>

@@ -1,4 +1,12 @@
-import { apiUrl, getNativeDeviceInfo, isNativeAndroidApk } from './nativeBridge';
+import {
+  apiUrl,
+  canDrawNativeOverlays,
+  getNativeDeviceInfo,
+  hasNativeRuntimePermission,
+  isNativeAccessibilityEnabled,
+  isNativeAndroidApk,
+  isNativeTtsAvailable,
+} from './nativeBridge';
 import type {
   DeviceTelemetry,
   DiagnosticLogEntry,
@@ -90,7 +98,7 @@ export async function probeDeviceTelemetry(): Promise<DeviceTelemetry> {
     speechRecognitionSupported: Boolean(
       win.SpeechRecognition || win.webkitSpeechRecognition
     ),
-    speechSynthesisSupported: 'speechSynthesis' in window,
+    speechSynthesisSupported: 'speechSynthesis' in window || isNativeTtsAvailable(),
     notificationsSupported: 'Notification' in window,
     cameraSupported: Boolean(navigator.mediaDevices?.getUserMedia),
     batteryLevel,
@@ -131,12 +139,28 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
 
   const nativeActive = isNativeAndroidApk();
 
+  const resolvedMic: PermissionCheckState = nativeActive
+    ? hasNativeRuntimePermission('microphone')
+      ? 'granted'
+      : 'prompt'
+    : micState;
+  const resolvedCam: PermissionCheckState = nativeActive
+    ? hasNativeRuntimePermission('camera')
+      ? 'granted'
+      : 'prompt'
+    : camState;
+  const resolvedNotif: PermissionCheckState = nativeActive
+    ? hasNativeRuntimePermission('notifications')
+      ? 'granted'
+      : 'prompt'
+    : notifState;
+
   return [
     {
       id: 'microphone',
       label: 'Microphone Access',
       androidEquivalent: 'android.permission.RECORD_AUDIO',
-      state: micState,
+      state: resolvedMic,
       requiredFor: 'Stage 3 push-to-talk voice commands',
       canTestInBrowser: true,
     },
@@ -144,7 +168,7 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       id: 'camera',
       label: 'Camera Access',
       androidEquivalent: 'android.permission.CAMERA',
-      state: camState,
+      state: resolvedCam,
       requiredFor: 'Stage 5 live camera vision capture',
       canTestInBrowser: true,
     },
@@ -152,9 +176,29 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
       id: 'notifications',
       label: 'Notifications',
       androidEquivalent: 'android.permission.POST_NOTIFICATIONS',
-      state: nativeActive ? 'granted' : notifState,
+      state: resolvedNotif,
       requiredFor: 'Stage 6 scheduled reminders & alerts',
       canTestInBrowser: true,
+    },
+    {
+      id: 'overlay',
+      label: 'Display Over Other Apps',
+      androidEquivalent: 'android.permission.SYSTEM_ALERT_WINDOW',
+      state: nativeActive ? (canDrawNativeOverlays() ? 'granted' : 'prompt') : 'native-only',
+      requiredFor: 'Floating NEXUS orb over other apps',
+      canTestInBrowser: nativeActive,
+    },
+    {
+      id: 'accessibility',
+      label: 'Accessibility Service',
+      androidEquivalent: 'BIND_ACCESSIBILITY_SERVICE',
+      state: nativeActive
+        ? isNativeAccessibilityEnabled()
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Global Home / Back / Recents / Notifications control',
+      canTestInBrowser: nativeActive,
     },
     {
       id: 'query_all_packages',

@@ -26,7 +26,14 @@ import {
   probeDeviceTelemetry,
   probePermissions,
 } from './core/diagnostics';
-import { cancelNativeAlarm, scheduleNativeAlarm } from './core/nativeBridge';
+import {
+  cancelNativeAlarm,
+  isNativeAndroidApk,
+  openNativeAccessibilitySettings,
+  requestNativeOverlayPermission,
+  requestNativeRuntimePermission,
+  scheduleNativeAlarm,
+} from './core/nativeBridge';
 import {
   applyThemeVariables,
   loadSettings,
@@ -489,7 +496,27 @@ export default function App() {
 
   const handleTestPermission = async (permissionId: string) => {
     try {
-      if (permissionId === 'notifications' && 'Notification' in window) {
+      if (permissionId === 'overlay' && isNativeAndroidApk()) {
+        requestNativeOverlayPermission();
+        appendLog('info', 'Permissions', 'Opened Android Display Over Other Apps settings.');
+      } else if (permissionId === 'accessibility' && isNativeAndroidApk()) {
+        openNativeAccessibilitySettings();
+        appendLog('info', 'Permissions', 'Opened Android Accessibility settings.');
+      } else if (
+        isNativeAndroidApk() &&
+        (permissionId === 'microphone' ||
+          permissionId === 'camera' ||
+          permissionId === 'notifications')
+      ) {
+        const alreadyGranted = requestNativeRuntimePermission(permissionId);
+        appendLog(
+          'info',
+          'Permissions',
+          alreadyGranted
+            ? `${permissionId} permission is already granted.`
+            : `Requested Android ${permissionId} permission.`
+        );
+      } else if (permissionId === 'notifications' && 'Notification' in window) {
         const result = await Notification.requestPermission();
         setNotifPermission(result);
         appendLog('info', 'Permissions', `Notification permission: ${result}`);

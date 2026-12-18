@@ -1,5 +1,11 @@
 import type { DeviceTelemetry } from '../../core/types';
 import { probeDeviceTelemetry } from '../../core/diagnostics';
+import {
+  getNativeInstalledApps,
+  isNativeAndroidApk,
+  type NativeGlobalAction,
+  type SystemSettingsScreen,
+} from '../../core/nativeBridge';
 
 export interface AppShortcut {
   id: string;
@@ -230,6 +236,10 @@ export type MatchedPhoneCommand =
   | { type: 'network-info' }
   | { type: 'share-text'; text: string }
   | { type: 'haptic' }
+  | { type: 'torch'; enabled: boolean }
+  | { type: 'overlay'; enabled?: boolean; openSettings?: boolean }
+  | { type: 'accessibility'; action?: NativeGlobalAction; openSettings?: boolean }
+  | { type: 'system-settings'; screen: SystemSettingsScreen; label: string }
   | { type: 'native-restricted'; requestedName: string; reason: string };
 
 export function matchStage4Command(
@@ -237,6 +247,73 @@ export function matchStage4Command(
   allShortcuts: AppShortcut[]
 ): MatchedPhoneCommand | null {
   const lower = rawText.trim().toLowerCase();
+
+  // Torch / Flashlight controls
+  if (
+    /(?:turn\s+on|enable|start|switch\s+on)\s+(?:the\s+)?(?:torch|flashlight|flash\s*light)/.test(
+      lower
+    ) ||
+    lower === 'torch on' ||
+    lower === 'flashlight on'
+  ) {
+    return { type: 'torch', enabled: true };
+  }
+  if (
+    /(?:turn\s+off|disable|stop|switch\s+off)\s+(?:the\s+)?(?:torch|flashlight|flash\s*light)/.test(
+      lower
+    ) ||
+    lower === 'torch off' ||
+    lower === 'flashlight off'
+  ) {
+    return { type: 'torch', enabled: false };
+  }
+
+  // Floating overlay / Display over other apps
+  if (
+    lower.includes('display over apps') ||
+    lower.includes('overlay permission') ||
+    lower === 'open overlay settings'
+  ) {
+    return { type: 'overlay', openSettings: true };
+  }
+  if (
+    lower.includes('show floating orb') ||
+    lower.includes('turn on overlay') ||
+    lower.includes('enable overlay') ||
+    lower.includes('start overlay')
+  ) {
+    return { type: 'overlay', enabled: true };
+  }
+  if (
+    lower.includes('hide floating orb') ||
+    lower.includes('turn off overlay') ||
+    lower.includes('disable overlay') ||
+    lower.includes('stop overlay')
+  ) {
+    return { type: 'overlay', enabled: false };
+  }
+
+  // Accessibility & global Android actions
+  if (
+    lower.includes('accessibility permission') ||
+    lower.includes('accessibility settings') ||
+    lower === 'open accessibility' ||
+    lower === 'enable accessibility'
+  ) {
+    return { type: 'accessibility', openSettings: true };
+  }
+  if (lower === 'go home' || lower === 'home screen') {
+    return { type: 'accessibility', action: 'home' };
+  }
+  if (lower === 'open notifications' || lower === 'show notifications') {
+    return { type: 'accessibility', action: 'notifications' };
+  }
+  if (lower === 'open quick settings' || lower === 'show quick settings') {
+    return { type: 'accessibility', action: 'quick-settings' };
+  }
+  if (lower === 'show recents' || lower === 'recent apps') {
+    return { type: 'accessibility', action: 'recents' };
+  }
 
   if (
     lower.includes('battery') ||
@@ -266,34 +343,110 @@ export function matchStage4Command(
     }
   }
 
-  const openMatch = /^(?:open|launch|start)\s+(.+)$/i.exec(rawText.trim());
+  const openMatch = /^(?:open|launch|start|run)\s+(.+)$/i.exec(rawText.trim());
   if (openMatch) {
     const target = openMatch[1].trim().replace(/[.!?]+$/, '');
     const targetLower = target.toLowerCase();
+    const nativeMode = isNativeAndroidApk();
 
-    if (
-      targetLower === 'android settings' ||
-      targetLower === 'system settings' ||
-      targetLower === 'wifi settings' ||
-      targetLower === 'bluetooth settings' ||
-      targetLower === 'camera' ||
-      targetLower === 'chrome'
-    ) {
-      if (targetLower === 'chrome') {
+    if (targetLower === 'wifi settings' || targetLower === 'wi-fi settings') {
+      if (nativeMode) {
+        return { type: 'system-settings', screen: 'wifi', label: 'Wi-Fi Settings' };
+      }
+      return {
+        type: 'native-restricted',
+        requestedName: target,
+        reason:
+          'Opening Android / ColorOS Wi-Fi settings requires the native Kotlin APK.',
+      };
+    }
+
+    if (targetLower === 'bluetooth settings') {
+      if (nativeMode) {
         return {
-          type: 'native-restricted',
-          requestedName: 'Chrome',
-          reason:
-            'NEXUS is already running inside Android Chrome. Opening external system settings or switching to another app by package name requires native Kotlin Android Intents.',
+          type: 'system-settings',
+          screen: 'bluetooth',
+          label: 'Bluetooth Settings',
         };
       }
       return {
         type: 'native-restricted',
         requestedName: target,
         reason:
-          targetLower === 'camera'
-            ? 'Direct camera launch & image capture activates in Stage 5 (Vision) after explicit camera permission.'
-            : 'Opening Android / ColorOS system settings screens directly requires native Kotlin Android SDK Intents (Settings.ACTION_*) which browsers cannot invoke.',
+          'Opening Android / ColorOS Bluetooth settings requires the native Kotlin APK.',
+      };
+    }
+
+    if (targetLower === 'display settings') {
+      if (nativeMode) {
+        return {
+          type: 'system-settings',
+          screen: 'display',
+          label: 'Display Settings',
+        };
+      }
+      return {
+        type: 'native-restricted',
+        requestedName: target,
+        reason:
+          'Opening Android / ColorOS Display settings requires the native Kotlin APK.',
+      };
+    }
+
+    if (
+      targetLower === 'android settings' ||
+      targetLower === 'system settings'
+    ) {
+      if (nativeMode) {
+        return {
+          type: 'system-settings',
+          screen: 'settings',
+          label: 'Android Settings',
+        };
+      }
+      return {
+        type: 'native-restricted',
+        requestedName: target,
+        reason:
+          'Opening Android / ColorOS system settings screens directly requires native Kotlin Android SDK Intents (Settings.ACTION_*) which browsers cannot invoke.',
+      };
+    }
+
+    if (nativeMode) {
+      const installed = getNativeInstalledApps();
+      const nativeHit =
+        installed.find((app) => app.name.toLowerCase() === targetLower) ??
+        installed.find((app) => app.name.toLowerCase().includes(targetLower));
+      if (nativeHit) {
+        return {
+          type: 'launch-app',
+          app: {
+            id: `pkg-${nativeHit.packageName}`,
+            name: nativeHit.name,
+            category: 'Utilities',
+            launchUrl: `android-app://${nativeHit.packageName}`,
+            androidPackage: nativeHit.packageName,
+            description: `Installed Android app (${nativeHit.packageName})`,
+          },
+        };
+      }
+    }
+
+    if (targetLower === 'camera') {
+      return {
+        type: 'native-restricted',
+        requestedName: target,
+        reason:
+          'Direct camera launch & image capture activates in Stage 5 (Vision) after explicit camera permission.',
+      };
+    }
+
+    if (targetLower === 'chrome' && !nativeMode) {
+      return {
+        type: 'native-restricted',
+        requestedName: 'Chrome',
+        reason:
+          'NEXUS is already running inside Android Chrome. Opening external system settings or switching to another app by package name requires native Kotlin Android Intents.',
       };
     }
 
@@ -311,7 +464,9 @@ export function matchStage4Command(
     return {
       type: 'native-restricted',
       requestedName: target,
-      reason: `"${target}" is not in your verified Stage 4 App Shortcuts list. Automatic scanning of all installed Android apps requires a native Kotlin build with QUERY_ALL_PACKAGES, or you can add a custom shortcut URL in the Phone tab.`,
+      reason: nativeMode
+        ? `Could not find "${target}" among installed Android apps. Open the Phone tab to search all installed apps.`
+        : `"${target}" is not in your verified Stage 4 App Shortcuts list. Automatic scanning of all installed Android apps requires the native Kotlin APK with QUERY_ALL_PACKAGES, or you can add a custom shortcut URL in the Phone tab.`,
     };
   }
 

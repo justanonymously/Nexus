@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Accessibility,
   Battery,
   CheckCircle2,
   ExternalLink,
+  Flashlight,
   Info,
+  Layers,
   Plus,
   RefreshCw,
   Search,
@@ -16,10 +19,21 @@ import {
   X,
 } from 'lucide-react';
 import {
+  canDrawNativeOverlays,
   getNativeInstalledApps,
+  hasNativeTorch,
+  isNativeAccessibilityEnabled,
   isNativeAndroidApk,
+  isNativeOverlayRunning,
+  isNativeTorchOn,
   launchNativePackage,
+  openNativeAccessibilitySettings,
   openNativeSystemSettings,
+  performNativeGlobalAction,
+  requestNativeOverlayPermission,
+  setNativeOverlayEnabled,
+  setNativeTorch,
+  type NativeGlobalAction,
   type SystemSettingsScreen,
 } from '../core/nativeBridge';
 import type { DeviceTelemetry } from '../core/types';
@@ -60,6 +74,23 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   const [pendingAction, setPendingAction] = useState<PendingPhoneAction | null>(null);
   const [lastResult, setLastResult] = useState<ActionExecutionResult | null>(null);
 
+  const nativeMode = isNativeAndroidApk();
+  const [torchSupported, setTorchSupported] = useState(() =>
+    nativeMode ? hasNativeTorch() : false
+  );
+  const [torchOn, setTorchOn] = useState(() =>
+    nativeMode ? isNativeTorchOn() : false
+  );
+  const [overlayGranted, setOverlayGranted] = useState(() =>
+    nativeMode ? canDrawNativeOverlays() : false
+  );
+  const [overlayActive, setOverlayActive] = useState(() =>
+    nativeMode ? isNativeOverlayRunning() : false
+  );
+  const [accessibilityActive, setAccessibilityActive] = useState(() =>
+    nativeMode ? isNativeAccessibilityEnabled() : false
+  );
+
   const [snapshot, setSnapshot] = useState<
     | (DeviceTelemetry & {
         shareSupported: boolean;
@@ -70,21 +101,33 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   >(null);
   const [loadingSnap, setLoadingSnap] = useState(false);
 
+  const refreshNativeStatuses = useCallback(() => {
+    if (!nativeMode) return;
+    setTorchSupported(hasNativeTorch());
+    setTorchOn(isNativeTorchOn());
+    setOverlayGranted(canDrawNativeOverlays());
+    setOverlayActive(isNativeOverlayRunning());
+    setAccessibilityActive(isNativeAccessibilityEnabled());
+  }, [nativeMode]);
+
   const refreshTelemetry = useCallback(async () => {
     setLoadingSnap(true);
     try {
       const data = await getLiveDeviceSnapshot();
       setSnapshot(data);
+      refreshNativeStatuses();
     } finally {
       setLoadingSnap(false);
     }
-  }, []);
+  }, [refreshNativeStatuses]);
 
   useEffect(() => {
     void refreshTelemetry();
-  }, [refreshTelemetry]);
+    const onFocus = () => refreshNativeStatuses();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [refreshTelemetry, refreshNativeStatuses]);
 
-  const nativeMode = isNativeAndroidApk();
   const [nativeApps] = useState<AppShortcut[]>(() =>
     nativeMode
       ? getNativeInstalledApps().map((app) => ({
@@ -93,7 +136,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           category: 'Utilities' as const,
           launchUrl: `android-app://${app.packageName}`,
           androidPackage: app.packageName,
-          description: `Native Kotlin PackageManager app (${app.packageName})`,
+          description: `Installed Android app (${app.packageName})`,
         }))
       : []
   );
@@ -116,6 +159,85 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
         item.androidPackage.toLowerCase().includes(q)
     );
   }, [allShortcuts, search]);
+
+  const nowStamp = () =>
+    new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+
+  const handleToggleTorch = (nextState: boolean) => {
+    const ok = setNativeTorch(nextState);
+    if (ok) {
+      setTorchOn(nextState);
+    }
+    const res: ActionExecutionResult = {
+      success: ok,
+      message: ok
+        ? `Turned ${nextState ? 'ON' : 'OFF'} OPPO rear camera flashlight.`
+        : nativeMode
+          ? 'Could not toggle flashlight on this device.'
+          : 'Flashlight control requires the native Kotlin APK.',
+      timestamp: nowStamp(),
+    };
+    setLastResult(res);
+    onLogEvent(ok ? 'info' : 'warn', 'Torch', res.message);
+  };
+
+  const handleOverlayToggle = (enable: boolean) => {
+    if (enable && !canDrawNativeOverlays()) {
+      requestNativeOverlayPermission();
+      const res: ActionExecutionResult = {
+        success: true,
+        message: 'Opened Display Over Other Apps permission screen. Enable NEXUS then return here.',
+        timestamp: nowStamp(),
+      };
+      setLastResult(res);
+      onLogEvent('info', 'Overlay', res.message);
+      return;
+    }
+    const ok = setNativeOverlayEnabled(enable);
+    refreshNativeStatuses();
+    const res: ActionExecutionResult = {
+      success: ok,
+      message: ok
+        ? enable
+          ? 'Floating NEXUS orb is now active over other apps.'
+          : 'Stopped floating NEXUS orb overlay.'
+        : 'Overlay permission is required before showing the floating orb.',
+      timestamp: nowStamp(),
+    };
+    setLastResult(res);
+    onLogEvent(ok ? 'info' : 'warn', 'Overlay', res.message);
+  };
+
+  const handleOpenAccessibility = () => {
+    const ok = openNativeAccessibilitySettings();
+    const res: ActionExecutionResult = {
+      success: ok,
+      message: ok
+        ? 'Opened Android Accessibility Settings. Find "NEXUS Assistant Control" and turn it ON.'
+        : 'Accessibility settings require the native Kotlin APK.',
+      timestamp: nowStamp(),
+    };
+    setLastResult(res);
+    onLogEvent(ok ? 'info' : 'warn', 'Accessibility', res.message);
+  };
+
+  const handleGlobalAction = (action: NativeGlobalAction, label: string) => {
+    const ok = performNativeGlobalAction(action);
+    const res: ActionExecutionResult = {
+      success: ok,
+      message: ok
+        ? `Executed Accessibility global action: ${label}.`
+        : 'Enable "NEXUS Assistant Control" in Accessibility Settings first.',
+      timestamp: nowStamp(),
+    };
+    setLastResult(res);
+    onLogEvent(ok ? 'info' : 'warn', 'Accessibility', res.message);
+  };
 
   const handleCreateShortcut = (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,10 +270,27 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   };
 
   const requestLaunchApp = (app: AppShortcut) => {
+    if (nativeMode && !requireConfirmation && app.launchUrl.startsWith('android-app://')) {
+      const pkg = app.launchUrl.replace('android-app://', '');
+      const launched = launchNativePackage(pkg);
+      const res: ActionExecutionResult = {
+        success: launched,
+        message: launched
+          ? `Launched ${app.name} directly.`
+          : `Could not launch package ${pkg}.`,
+        timestamp: nowStamp(),
+      };
+      setLastResult(res);
+      onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', res.message);
+      return;
+    }
+
     setPendingAction({
       id: `act-${Date.now()}`,
       title: `Open ${app.name}`,
-      explanation: `NEXUS will ask Android Chrome to open ${app.name} using its verified link.`,
+      explanation: nativeMode
+        ? `NEXUS will launch ${app.name} directly on your Android device.`
+        : `NEXUS will ask Android Chrome to open ${app.name} using its verified link.`,
       targetDisplay: `${app.launchUrl} (${app.androidPackage})`,
       permissionScope: 'External app navigation (user-approved)',
       kind: 'open-url',
@@ -222,12 +361,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           message: launched
             ? `Launched ${action.title} natively via Android PackageManager.`
             : `Could not launch package ${pkg}.`,
-          timestamp: new Date().toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false,
-          }),
+          timestamp: nowStamp(),
         };
         setLastResult(res);
         onLogEvent(launched ? 'info' : 'warn', 'KotlinBridge', res.message);
@@ -237,12 +371,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
       const res: ActionExecutionResult = {
         success: true,
         message: `Approved & opened ${action.title}. If the native app is installed, Android handles the deep link.`,
-        timestamp: new Date().toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        }),
+        timestamp: nowStamp(),
       };
       setLastResult(res);
       onLogEvent('info', 'AppControl', res.message);
@@ -256,12 +385,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
       message: ok
         ? `Opened Android ${label} screen via Kotlin Intent.`
         : `Direct ${label} Intent requires the compiled Kotlin APK.`,
-      timestamp: new Date().toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }),
+      timestamp: nowStamp(),
     };
     setLastResult(res);
     onLogEvent(ok ? 'info' : 'warn', 'KotlinBridge', res.message);
@@ -397,6 +521,157 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           >
             Test Haptic Pulse
           </button>
+        </div>
+      </div>
+
+      {/* Native Android Hardware, Overlay & Accessibility Controls */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        {/* Flashlight / Torch */}
+        <div className="nexus-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Flashlight className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Torch / Flashlight</span>
+              </div>
+              <span
+                className={`text-[11px] font-medium ${
+                  torchOn ? 'text-amber-300' : 'text-slate-400'
+                }`}
+              >
+                {nativeMode
+                  ? torchSupported
+                    ? torchOn
+                      ? 'ON'
+                      : 'OFF'
+                    : 'No Flash'
+                  : 'APK Only'}
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Toggle rear LED flashlight directly or say &quot;turn on torch&quot; / &quot;turn off torch&quot;.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => handleToggleTorch(true)}
+              className={`flex-1 min-h-[40px] rounded-xl border px-3 text-xs font-medium transition-colors ${
+                torchOn
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-100'
+                  : 'border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25'
+              }`}
+            >
+              Torch ON
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToggleTorch(false)}
+              className="flex-1 min-h-[40px] rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-xs font-medium text-slate-200 hover:border-slate-500 transition-colors"
+            >
+              Torch OFF
+            </button>
+          </div>
+        </div>
+
+        {/* Display Over Other Apps (Floating Orb) */}
+        <div className="nexus-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Layers className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Display Over Apps</span>
+              </div>
+              <span
+                className={`text-[11px] font-medium ${
+                  overlayGranted ? 'text-sky-300' : 'text-amber-300'
+                }`}
+              >
+                {nativeMode
+                  ? overlayGranted
+                    ? overlayActive
+                      ? 'Orb Active'
+                      : 'Permitted'
+                    : 'Permission Needed'
+                  : 'APK Only'}
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Show a draggable floating NEXUS orb over WhatsApp, YouTube, and any screen.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            {!overlayGranted && (
+              <button
+                type="button"
+                onClick={() => handleOverlayToggle(true)}
+                className="flex-1 min-h-[40px] rounded-xl border border-amber-400/45 bg-amber-500/15 px-3 text-xs font-medium text-amber-100 hover:bg-amber-500/25"
+              >
+                Allow Overlay
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleOverlayToggle(!overlayActive)}
+              className="flex-1 min-h-[40px] rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+            >
+              {overlayActive ? 'Hide Floating Orb' : 'Show Floating Orb'}
+            </button>
+          </div>
+        </div>
+
+        {/* Accessibility Service & Global Navigation */}
+        <div className="nexus-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Accessibility className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Accessibility Control</span>
+              </div>
+              <span
+                className={`text-[11px] font-medium ${
+                  accessibilityActive ? 'text-sky-300' : 'text-amber-300'
+                }`}
+              >
+                {nativeMode
+                  ? accessibilityActive
+                    ? 'Enabled'
+                    : 'Not Enabled'
+                  : 'APK Only'}
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Enable &quot;NEXUS Assistant Control&quot; for global Home, Back, Recents & Notifications actions.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={handleOpenAccessibility}
+              className="min-h-[38px] rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+            >
+              {accessibilityActive ? 'Accessibility Settings' : 'Enable Accessibility'}
+            </button>
+            {accessibilityActive &&
+              (
+                [
+                  { id: 'home', label: 'Home' },
+                  { id: 'back', label: 'Back' },
+                  { id: 'recents', label: 'Recents' },
+                  { id: 'notifications', label: 'Notifs' },
+                ] as { id: NativeGlobalAction; label: string }[]
+              ).map((act) => (
+                <button
+                  key={act.id}
+                  type="button"
+                  onClick={() => handleGlobalAction(act.id, act.label)}
+                  className="min-h-[38px] rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 text-xs font-medium text-slate-200 hover:border-sky-400/40"
+                >
+                  {act.label}
+                </button>
+              ))}
+          </div>
         </div>
       </div>
 
