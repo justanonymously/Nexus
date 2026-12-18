@@ -1,20 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Accessibility,
+  Activity,
   Battery,
+  BatteryCharging,
   CheckCircle2,
+  Clock,
   ExternalLink,
+  FileText,
   Flashlight,
+  FolderOpen,
   Globe,
+  Hand,
   Info,
   Layers,
   Lock,
+  Mail,
+  MessageSquare,
+  Network,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Search,
   Share2,
+  ShieldAlert,
   ShieldCheck,
   SkipBack,
   SkipForward,
@@ -33,18 +43,33 @@ import {
   canDrawNativeOverlays,
   canWriteNativeSettings,
   controlNativeMedia,
+  getAppUsageStatsNative,
+  getChargingTelemetryNative,
+  getEmailNotificationsNative,
   getNativeDeviceInfo,
   getNativeInstalledApps,
+  getNetworkArpTableNative,
+  getSmsMessagesNative,
+  getSystemDiagnosticsNative,
   hasNativeRuntimePermission,
   hasNativeTorch,
+  hasStorageManagePermissionNative,
+  hasUsageStatsPermissionNative,
+  isAirGesturesArmedNative,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
   isNativeOverlayRunning,
   isNativeTorchOn,
+  isNotificationListenerEnabledNative,
+  isSentryArmedNative,
   launchNativePackage,
+  manageStorageFileNative,
   openNativeAccessibilitySettings,
   openNativeSystemSettings,
   openNativeUrl,
+  openNotificationListenerSettingsNative,
+  openStorageManageSettingsNative,
+  openUsageStatsSettingsNative,
   performNativeGlobalAction,
   playNativeYouTube,
   requestNativeOverlayPermission,
@@ -55,11 +80,23 @@ import {
   setNativeMute,
   setNativeOverlayEnabled,
   setNativeTorch,
+  startAirGesturesNative,
+  startSentryModeNative,
+  stopAirGesturesNative,
+  stopSentryModeNative,
   vibrateNativeDevice,
   type NativeGlobalAction,
   type SystemSettingsScreen,
 } from '../core/nativeBridge';
-import type { DeviceTelemetry } from '../core/types';
+import type {
+  AppUsageStat,
+  ArpDevice,
+  ChargingTelemetry,
+  DeviceTelemetry,
+  InboxMessage,
+  StorageFileEntry,
+  SystemDiagnostics,
+} from '../core/types';
 import {
   BUILTIN_ANDROID_SHORTCUTS,
   executeWebShare,
@@ -76,16 +113,21 @@ interface AppControlViewProps {
   requireConfirmation: boolean;
   onAddCustomShortcut: (shortcut: AppShortcut) => void;
   onRemoveCustomShortcut: (id: string) => void;
+  onTriggerCodeBlack?: () => void;
   onLogEvent: (level: 'info' | 'warn' | 'error', source: string, msg: string) => void;
 }
+
+type PhoneControlTab = 'apps' | 'diagnostics' | 'inbox-security' | 'storage';
 
 export const AppControlView: React.FC<AppControlViewProps> = ({
   customShortcuts,
   requireConfirmation,
   onAddCustomShortcut,
   onRemoveCustomShortcut,
+  onTriggerCodeBlack,
   onLogEvent,
 }) => {
+  const [phoneTab, setPhoneTab] = useState<PhoneControlTab>('apps');
   const [search, setSearch] = useState('');
   const [quickQuery, setQuickQuery] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -129,8 +171,41 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
   const [callGranted, setCallGranted] = useState(() =>
     nativeMode ? hasNativeRuntimePermission('call') : false
   );
+  const [smsGranted, setSmsGranted] = useState(() =>
+    nativeMode ? hasNativeRuntimePermission('read_sms') : false
+  );
+  const [notifListenerEnabled, setNotifListenerEnabled] = useState(() =>
+    nativeMode ? isNotificationListenerEnabledNative() : false
+  );
+  const [usageStatsGranted, setUsageStatsGranted] = useState(() =>
+    nativeMode ? hasUsageStatsPermissionNative() : false
+  );
+  const [storageManageGranted, setStorageManageGranted] = useState(() =>
+    nativeMode ? hasStorageManagePermissionNative() : false
+  );
+  const [airGesturesArmed, setAirGesturesArmed] = useState(() =>
+    nativeMode ? isAirGesturesArmedNative() : false
+  );
+  const [sentryArmed, setSentryArmed] = useState(() =>
+    nativeMode ? isSentryArmedNative() : false
+  );
+
   const [mediaVolPct, setMediaVolPct] = useState<number>(60);
   const [brightnessPct, setBrightnessPct] = useState<number>(60);
+
+  // Diagnostics, Charging, Screen Time, Inbox, ARP & File Manager state
+  const [sysDiagnostics, setSysDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [chargeTelemetry, setChargeTelemetry] = useState<ChargingTelemetry | null>(null);
+  const [appUsageList, setAppUsageList] = useState<AppUsageStat[]>([]);
+  const [smsInbox, setSmsInbox] = useState<InboxMessage[]>([]);
+  const [emailInbox, setEmailInbox] = useState<InboxMessage[]>([]);
+  const [arpDevices, setArpDevices] = useState<ArpDevice[]>([]);
+
+  const [storageFolder, setStorageFolder] = useState<'downloads' | 'documents' | 'pictures'>('downloads');
+  const [storageFiles, setStorageFiles] = useState<StorageFileEntry[]>([]);
+  const [newFileName, setNewFileName] = useState('');
+  const [newFileContent, setNewFileContent] = useState('');
+  const [previewedFile, setPreviewedFile] = useState<{ name: string; content: string } | null>(null);
 
   const [snapshot, setSnapshot] = useState<
     | (DeviceTelemetry & {
@@ -154,6 +229,22 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     setCamGranted(hasNativeRuntimePermission('camera'));
     setNotifGranted(hasNativeRuntimePermission('notifications'));
     setCallGranted(hasNativeRuntimePermission('call'));
+    setSmsGranted(hasNativeRuntimePermission('read_sms'));
+    setNotifListenerEnabled(isNotificationListenerEnabledNative());
+    setUsageStatsGranted(hasUsageStatsPermissionNative());
+    setStorageManageGranted(hasStorageManagePermissionNative());
+    setAirGesturesArmed(isAirGesturesArmedNative());
+    setSentryArmed(isSentryArmedNative());
+
+    setSysDiagnostics(getSystemDiagnosticsNative());
+    setChargeTelemetry(getChargingTelemetryNative());
+    if (hasUsageStatsPermissionNative()) {
+      setAppUsageList(getAppUsageStatsNative());
+    }
+    setSmsInbox(getSmsMessagesNative(12));
+    setEmailInbox(getEmailNotificationsNative());
+    setArpDevices(getNetworkArpTableNative());
+
     const info = getNativeDeviceInfo();
     if (typeof info?.mediaVolumePct === 'number') {
       setMediaVolPct(info.mediaVolumePct);
@@ -163,16 +254,30 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
     }
   }, [nativeMode]);
 
+  const refreshStorageFiles = useCallback(
+    (folder = storageFolder) => {
+      if (!nativeMode) return;
+      const res = manageStorageFileNative('list', folder);
+      if (res.success && Array.isArray(res.files)) {
+        setStorageFiles(res.files);
+      } else {
+        setStorageFiles([]);
+      }
+    },
+    [nativeMode, storageFolder]
+  );
+
   const refreshTelemetry = useCallback(async () => {
     setLoadingSnap(true);
     try {
       const data = await getLiveDeviceSnapshot();
       setSnapshot(data);
       refreshNativeStatuses();
+      refreshStorageFiles();
     } finally {
       setLoadingSnap(false);
     }
-  }, [refreshNativeStatuses]);
+  }, [refreshNativeStatuses, refreshStorageFiles]);
 
   useEffect(() => {
     void refreshTelemetry();
@@ -507,8 +612,42 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
         </div>
       )}
 
+      {/* Phone Control Sub-Tabs */}
+      <div
+        className="flex flex-wrap gap-1.5 rounded-2xl border border-slate-800/80 bg-[#060B16]/75 p-1.5"
+        role="tablist"
+        aria-label="Phone Control Sections"
+      >
+        {(
+          [
+            { id: 'apps', label: 'Apps & Hardware' },
+            { id: 'diagnostics', label: 'Diagnostics & Power' },
+            { id: 'inbox-security', label: 'Inbox & Security' },
+            { id: 'storage', label: 'Phone Files' },
+          ] as { id: PhoneControlTab; label: string }[]
+        ).map((tab) => {
+          const active = phoneTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setPhoneTab(tab.id)}
+              className={`min-h-[38px] flex-1 rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                active
+                  ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Full Phone Access & Permissions Hub */}
-      {nativeMode && (
+      {nativeMode && phoneTab === 'apps' && (
         <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -525,7 +664,7 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
               Open OPPO App Info →
             </button>
           </div>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
             {[
               {
                 id: 'mic',
@@ -562,6 +701,33 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
                   requestNativeRuntimePermission('call');
                   setTimeout(refreshNativeStatuses, 500);
                 },
+              },
+              {
+                id: 'sms',
+                label: 'SMS Inbox',
+                granted: smsGranted,
+                onGrant: () => {
+                  requestNativeRuntimePermission('read_sms');
+                  setTimeout(refreshNativeStatuses, 500);
+                },
+              },
+              {
+                id: 'notif-listener',
+                label: 'Email Listener',
+                granted: notifListenerEnabled,
+                onGrant: () => openNotificationListenerSettingsNative(),
+              },
+              {
+                id: 'usage',
+                label: 'Screen Time',
+                granted: usageStatsGranted,
+                onGrant: () => openUsageStatsSettingsNative(),
+              },
+              {
+                id: 'files',
+                label: 'All Files',
+                granted: storageManageGranted,
+                onGrant: () => openStorageManageSettingsNative(),
               },
               {
                 id: 'overlay',
@@ -601,6 +767,420 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </div>
         </div>
       )}
+
+      {phoneTab === 'diagnostics' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="nexus-panel rounded-2xl p-4 space-y-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Activity className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>RAM &amp; Storage</span>
+              </div>
+              {sysDiagnostics ? (
+                <>
+                  <p className="font-mono-tabular text-sm font-semibold text-slate-100">
+                    RAM: {sysDiagnostics.usedRamMb} / {sysDiagnostics.totalRamMb} MB
+                  </p>
+                  <p className="text-xs text-slate-400">
+                    Free RAM: {sysDiagnostics.availRamMb} MB · ROM Free: {sysDiagnostics.freeRomGb} /{' '}
+                    {sysDiagnostics.totalRomGb} GB
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {sysDiagnostics.manufacturer} {sysDiagnostics.model} ({sysDiagnostics.androidVersion})
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  Hardware RAM/ROM metrics require the native Android APK.
+                </p>
+              )}
+            </div>
+
+            <div className="nexus-panel rounded-2xl p-4 space-y-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <BatteryCharging className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Charging Telemetry</span>
+              </div>
+              {chargeTelemetry ? (
+                <>
+                  <p className="font-mono-tabular text-lg font-semibold text-sky-200">
+                    {chargeTelemetry.wattage} W · {chargeTelemetry.batteryLevel}%
+                  </p>
+                  <p className="text-xs text-slate-300">{chargeTelemetry.chargeType}</p>
+                  <p className="text-[11px] text-slate-400">
+                    {chargeTelemetry.voltageMv} mV · {chargeTelemetry.currentMa} mA ·{' '}
+                    {chargeTelemetry.temperatureC}°C
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  Live wattage &amp; voltage require the native Android APK.
+                </p>
+              )}
+            </div>
+
+            <div className="nexus-panel rounded-2xl p-4 space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                  <span>Screen Time Today</span>
+                </div>
+                {nativeMode && !usageStatsGranted && (
+                  <button
+                    type="button"
+                    onClick={() => openUsageStatsSettingsNative()}
+                    className="text-[11px] text-amber-300 underline"
+                  >
+                    Allow Usage Access
+                  </button>
+                )}
+              </div>
+              {appUsageList.length > 0 ? (
+                <div className="space-y-1 text-xs max-h-36 overflow-y-auto pr-1">
+                  {appUsageList.map((stat) => (
+                    <div
+                      key={stat.packageName}
+                      className="flex items-center justify-between text-slate-200"
+                    >
+                      <span className="truncate pr-2">{stat.name}</span>
+                      <span className="font-mono-tabular text-sky-300 shrink-0">
+                        {stat.formatted}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  {nativeMode
+                    ? usageStatsGranted
+                      ? 'No foreground app time recorded yet today.'
+                      : 'Tap "Allow Usage Access" to read daily screen time.'
+                    : 'App usage telemetry requires the native Android APK.'}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {phoneTab === 'inbox-security' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="nexus-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Hand className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                  <span>Zero-Touch Air Gestures</span>
+                </div>
+                <span className={`text-[11px] font-medium ${airGesturesArmed ? 'text-cyan-300' : 'text-slate-400'}`}>
+                  {airGesturesArmed ? 'ARMED' : 'OFF'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Wave over proximity sensor: 1 wave = Next track, 2 waves = Screenshot, Hover = Play/Pause.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = airGesturesArmed ? stopAirGesturesNative() : startAirGesturesNative();
+                  refreshNativeStatuses();
+                  recordResult(ok, 'AirGestures', airGesturesArmed ? 'Disarmed Air Gestures.' : 'Armed Air Gestures.');
+                }}
+                className="w-full min-h-[40px] rounded-xl border border-sky-400/35 bg-sky-500/15 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+              >
+                {airGesturesArmed ? 'Disarm Air Gestures' : 'Arm Air Gestures'}
+              </button>
+            </div>
+
+            <div className="nexus-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Smartphone className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                  <span>Sentry Anti-Theft</span>
+                </div>
+                <span className={`text-[11px] font-medium ${sentryArmed ? 'text-amber-300' : 'text-slate-400'}`}>
+                  {sentryArmed ? 'ARMED' : 'OFF'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Detects phone pickup via accelerometer, speaks deterrence warning &amp; captures silent front photo.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  const ok = sentryArmed ? stopSentryModeNative() : startSentryModeNative();
+                  refreshNativeStatuses();
+                  recordResult(ok, 'Sentry', sentryArmed ? 'Disarmed Sentry Watchdog.' : 'Armed Sentry Watchdog.');
+                }}
+                className="w-full min-h-[40px] rounded-xl border border-amber-400/40 bg-amber-500/15 text-xs font-medium text-amber-100 hover:bg-amber-500/25"
+              >
+                {sentryArmed ? 'Disarm Sentry' : 'Arm Sentry Watchdog'}
+              </button>
+            </div>
+
+            <div className="nexus-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <ShieldAlert className="h-4 w-4 text-red-400" aria-hidden="true" />
+                <span>Code Black Lockdown</span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Engages deceptive kernel panic lockout overlay with tamper counter &amp; passphrase override.
+              </p>
+              <button
+                type="button"
+                onClick={() => onTriggerCodeBlack?.()}
+                className="w-full min-h-[40px] rounded-xl border border-red-400/40 bg-red-500/15 text-xs font-semibold text-red-100 hover:bg-red-500/25"
+              >
+                Engage Code Black
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="nexus-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <MessageSquare className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                  <span>Live SMS Inbox</span>
+                </div>
+                {nativeMode && !smsGranted && (
+                  <button
+                    type="button"
+                    onClick={() => requestNativeRuntimePermission('read_sms')}
+                    className="text-[11px] text-amber-300 underline"
+                  >
+                    Allow SMS
+                  </button>
+                )}
+              </div>
+              {smsInbox.length > 0 ? (
+                <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-xs">
+                  {smsInbox.map((m) => (
+                    <div key={m.id} className="rounded-xl border border-slate-800 bg-[#060B16]/80 p-2.5">
+                      <p className="font-semibold text-sky-200">{m.title}</p>
+                      <p className="text-slate-300 mt-0.5 break-words">{m.text}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">No SMS messages loaded yet.</p>
+              )}
+            </div>
+
+            <div className="nexus-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Mail className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                  <span>Live Email Notifications</span>
+                </div>
+                {nativeMode && !notifListenerEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => openNotificationListenerSettingsNative()}
+                    className="text-[11px] text-amber-300 underline"
+                  >
+                    Enable Listener
+                  </button>
+                )}
+              </div>
+              {emailInbox.length > 0 ? (
+                <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-xs">
+                  {emailInbox.map((m) => (
+                    <div key={m.id} className="rounded-xl border border-slate-800 bg-[#060B16]/80 p-2.5">
+                      <p className="font-semibold text-sky-200">{m.title}</p>
+                      <p className="text-slate-300 mt-0.5 break-words">{m.text}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  Enable Notification Listener to capture live Gmail &amp; Outlook alerts.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="nexus-panel rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Network className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Local Network ARP Neighbors</span>
+              </div>
+              <button
+                type="button"
+                onClick={refreshNativeStatuses}
+                className="text-xs text-sky-300 hover:text-sky-200"
+              >
+                Scan ARP
+              </button>
+            </div>
+            {arpDevices.length > 0 ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+                {arpDevices.map((d) => (
+                  <div key={`${d.ip}-${d.mac}`} className="rounded-xl border border-slate-800 bg-[#060B16]/80 p-2.5">
+                    <p className="font-mono-tabular font-semibold text-slate-100">{d.ip}</p>
+                    <p className="font-mono-tabular text-[11px] text-slate-400">
+                      {d.mac} · {d.device}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-400">No active ARP neighbors found right now.</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {phoneTab === 'storage' && (
+        <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FolderOpen className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                Direct Phone Storage Manager
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              {nativeMode && !storageManageGranted && (
+                <button
+                  type="button"
+                  onClick={() => openStorageManageSettingsNative()}
+                  className="text-xs text-amber-300 underline"
+                >
+                  Grant All Files Access
+                </button>
+              )}
+              {(['downloads', 'documents', 'pictures'] as const).map((dir) => (
+                <button
+                  key={dir}
+                  type="button"
+                  onClick={() => {
+                    setStorageFolder(dir);
+                    refreshStorageFiles(dir);
+                  }}
+                  className={`min-h-[34px] rounded-lg border px-2.5 text-xs capitalize ${
+                    storageFolder === dir
+                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
+                      : 'border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {dir}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <input
+              type="text"
+              value={newFileName}
+              onChange={(e) => setNewFileName(e.target.value)}
+              placeholder="File name (e.g. nexus-notes.txt)"
+              className="h-10 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100"
+            />
+            <input
+              type="text"
+              value={newFileContent}
+              onChange={(e) => setNewFileContent(e.target.value)}
+              placeholder="File text content..."
+              className="h-10 rounded-xl border border-slate-700/80 bg-[#060B16] px-3 text-xs text-slate-100"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const fn = newFileName.trim();
+                if (!fn) return;
+                const res = manageStorageFileNative('create', storageFolder, fn, newFileContent);
+                recordResult(res.success, 'Storage', res.message || (res.success ? `Saved ${fn}` : 'Failed'));
+                if (res.success) {
+                  setNewFileName('');
+                  setNewFileContent('');
+                  refreshStorageFiles();
+                }
+              }}
+              className="min-h-[40px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              Create / Write File
+            </button>
+          </div>
+
+          {previewedFile && (
+            <div className="rounded-xl border border-sky-400/35 bg-[#060B16] p-3 text-xs space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-sky-200">{previewedFile.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setPreviewedFile(null)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+              <pre className="whitespace-pre-wrap text-slate-300 max-h-40 overflow-y-auto">
+                {previewedFile.content}
+              </pre>
+            </div>
+          )}
+
+          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+            {storageFiles.length === 0 ? (
+              <p className="text-xs text-slate-400 py-4 text-center">
+                {nativeMode
+                  ? `No files listed in ${storageFolder} (or grant All Files Access above).`
+                  : 'Phone storage manager requires the installed Android APK.'}
+              </p>
+            ) : (
+              storageFiles.map((f) => (
+                <div
+                  key={f.path}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060B16]/75 px-3 py-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" aria-hidden="true" />
+                    <span className="truncate text-slate-200">{f.name}</span>
+                    <span className="text-[11px] text-slate-500 shrink-0">
+                      {Math.max(1, Math.round(f.size / 1024))} KB
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!f.isDirectory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = manageStorageFileNative('read', storageFolder, f.name);
+                          if (res.success) {
+                            setPreviewedFile({ name: f.name, content: res.content ?? '' });
+                          } else {
+                            recordResult(false, 'Storage', res.message || 'Could not read file.');
+                          }
+                        }}
+                        className="text-sky-300 hover:text-sky-200"
+                      >
+                        Read
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = manageStorageFileNative('delete', storageFolder, f.name);
+                        recordResult(res.success, 'Storage', res.message || 'Deleted.');
+                        refreshStorageFiles();
+                      }}
+                      className="text-slate-400 hover:text-red-300"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {phoneTab === 'apps' && (
+        <>
 
       {/* Quick Browser Search & YouTube Auto-Play Launcher */}
       <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
@@ -1200,6 +1780,8 @@ export const AppControlView: React.FC<AppControlViewProps> = ({
           </span>
         </div>
       </div>
+      </>
+      )}
 
       {/* Confirmation Modal (only shown when enabled in Settings) */}
       {pendingAction && (

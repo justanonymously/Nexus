@@ -1,45 +1,74 @@
 package com.nexus.assistant
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.AlarmManager
+import android.app.AppOpsManager
 import android.app.PendingIntent
 import android.app.SearchManager
+import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
 import android.media.AudioManager
+import android.media.ImageReader
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
+import android.os.StatFs
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.util.Base64
 import android.view.KeyEvent
 import android.webkit.JavascriptInterface
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.URLEncoder
+import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class NexusNativeBridge(
     private val context: Context,
-    private val permissionRequester: ((Array<String>) -> Unit)? = null
+    private val permissionRequester: ((Array<String>) -> Unit)? = null,
+    private val eventEmitter: ((String, String) -> Unit)? = null
 ) {
 
     private val cameraManager: CameraManager? =
         context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
     private val audioManager: AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val sensorManager: SensorManager? =
+        context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -52,6 +81,21 @@ class NexusNativeBridge(
     @Volatile
     private var ttsReady = false
 
+    // Sentry Watchdog state
+    @Volatile
+    private var isSentryArmedState = false
+    private var lastAccelMagnitude = 0f
+    private var sentryLastTriggerTime = 0L
+
+    // Air Gestures Proximity state
+    @Volatile
+    private var isAirGesturesArmedState = false
+    private var proximityNearTime = 0L
+    private var lastWaveTime = 0L
+
+    // Power Telemetry receiver
+    private var powerReceiver: BroadcastReceiver? = null
+
     private val torchCallback = object : CameraManager.TorchCallback() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
             if (cameraId == torchCameraId || torchCameraIds.contains(cameraId)) {
@@ -60,9 +104,72 @@ class NexusNativeBridge(
         }
     }
 
+    private val sentrySensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            if (!isSentryArmedState || event == null) return
+            val x = event.values[0]
+            val y = event.values[1]
+            val z = event.values[2]
+            val magnitude = sqrt((x * x + y * y + z * z).toDouble()).toFloat()
+            if (lastAccelMagnitude == 0f) {
+                lastAccelMagnitude = magnitude
+                return
+            }
+            val delta = abs(magnitude - lastAccelMagnitude)
+            lastAccelMagnitude = magnitude
+            if (delta > 2.4f) {
+                val now = System.currentTimeMillis()
+                if (now - sentryLastTriggerTime > 6000L) {
+                    sentryLastTriggerTime = now
+                    triggerSentryBreach(delta)
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private val airGestureListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            if (!isAirGesturesArmedState || event == null) return
+            val distance = event.values[0]
+            val maxRange = event.sensor.maximumRange
+            val isNear = (distance < maxRange && distance <= 4.0f) || distance == 0f
+
+            val now = System.currentTimeMillis()
+            if (isNear) {
+                if (proximityNearTime == 0L) {
+                    proximityNearTime = now
+                }
+            } else if (proximityNearTime > 0L) {
+                val duration = now - proximityNearTime
+                proximityNearTime = 0L
+                if (duration in 25L..800L) {
+                    val waveDelta = now - lastWaveTime
+                    if (waveDelta in 80L..1200L) {
+                        lastWaveTime = 0L
+                        dispatchAirGesture("double_wave", duration)
+                    } else {
+                        lastWaveTime = now
+                        mainHandler.postDelayed({
+                            if (lastWaveTime == now) {
+                                dispatchAirGesture("wave", duration)
+                            }
+                        }, 400L)
+                    }
+                } else if (duration in 801L..3500L) {
+                    dispatchAirGesture("palm_hover", duration)
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
     init {
         initTorch()
         initTts()
+        setupPowerReceiver()
     }
 
     private fun initTorch() {
@@ -107,7 +214,50 @@ class NexusNativeBridge(
         }
     }
 
+    private fun setupPowerReceiver() {
+        if (powerReceiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        powerReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val isConnected = action == Intent.ACTION_POWER_CONNECTED
+                val json = buildBatteryTelemetryJson(isConnected).toString()
+                val eventName = if (isConnected) "power_connected" else "power_disconnected"
+                eventEmitter?.invoke(eventName, json)
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                powerReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        } catch (_: Exception) {
+            powerReceiver = null
+        }
+    }
+
     fun shutdown() {
+        isSentryArmedState = false
+        isAirGesturesArmedState = false
+        try {
+            sensorManager?.unregisterListener(sentrySensorListener)
+            sensorManager?.unregisterListener(airGestureListener)
+        } catch (_: Exception) {
+            // Ignore sensor cleanup error
+        }
+        try {
+            if (powerReceiver != null) {
+                context.unregisterReceiver(powerReceiver)
+                powerReceiver = null
+            }
+        } catch (_: Exception) {
+            // Ignore receiver unregister error
+        }
         try {
             if (torchCallbackRegistered) {
                 cameraManager?.unregisterTorchCallback(torchCallback)
@@ -123,6 +273,167 @@ class NexusNativeBridge(
             ttsReady = false
         } catch (_: Exception) {
             // Ignore cleanup errors
+        }
+    }
+
+    private fun dispatchAirGesture(gesture: String, durationMs: Long) {
+        val actionLabel = when (gesture) {
+            "wave" -> {
+                mediaControl("next")
+                "next_track"
+            }
+            "double_wave" -> {
+                NexusAccessibilityService.performAction("screenshot")
+                "screenshot"
+            }
+            "palm_hover" -> {
+                mediaControl("play-pause")
+                "play_pause"
+            }
+            else -> "none"
+        }
+        vibrate(45L)
+        val payload = JSONObject().apply {
+            put("gesture", gesture)
+            put("durationMs", durationMs)
+            put("action", actionLabel)
+            put("timestamp", System.currentTimeMillis())
+        }.toString()
+        eventEmitter?.invoke("air_gesture", payload)
+    }
+
+    private fun triggerSentryBreach(deltaMagnitude: Float) {
+        mainHandler.post {
+            vibrate(500L)
+            speakNative("Security alert. Unauthorized movement detected by NEXUS.", 1.0f, 0.75f)
+            captureFrontCameraPhotoSilent { b64, path ->
+                val payload = JSONObject().apply {
+                    put("timestamp", System.currentTimeMillis())
+                    put("delta", deltaMagnitude.toDouble())
+                    put("base64", b64 ?: "")
+                    put("path", path ?: "")
+                }.toString()
+                eventEmitter?.invoke("sentry_breach", payload)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun captureFrontCameraPhotoSilent(onCaptured: (String?, String?) -> Unit) {
+        val delivered = AtomicBoolean(false)
+        fun complete(b64: String?, path: String?) {
+            if (delivered.compareAndSet(false, true)) {
+                onCaptured(b64, path)
+            }
+        }
+
+        val hasCam = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        val cm = cameraManager
+        if (!hasCam || cm == null) {
+            complete(null, null)
+            return
+        }
+
+        try {
+            val frontId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            } ?: cm.cameraIdList.firstOrNull()
+
+            if (frontId == null) {
+                complete(null, null)
+                return
+            }
+
+            val photoDir = File(context.cacheDir, "sentry_snapshots").apply { mkdirs() }
+            val photoFile = File(photoDir, "nexus_sentry_${System.currentTimeMillis()}.jpg")
+            val reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
+
+            reader.setOnImageAvailableListener({ ir ->
+                try {
+                    val img = ir.acquireLatestImage()
+                    if (img != null) {
+                        val buffer = img.planes[0].buffer
+                        val bytes = ByteArray(buffer.remaining())
+                        buffer.get(bytes)
+                        img.close()
+                        photoFile.writeBytes(bytes)
+                        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        complete(b64, photoFile.absolutePath)
+                        return@setOnImageAvailableListener
+                    }
+                } catch (_: Exception) {
+                    // Fallback below
+                }
+                complete(null, null)
+            }, mainHandler)
+
+            cm.openCamera(frontId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    try {
+                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                        req.addTarget(reader.surface)
+                        camera.createCaptureSession(
+                            listOf(reader.surface),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    try {
+                                        session.capture(
+                                            req.build(),
+                                            object : CameraCaptureSession.CaptureCallback() {
+                                                override fun onCaptureCompleted(
+                                                    s: CameraCaptureSession,
+                                                    request: CaptureRequest,
+                                                    total: TotalCaptureResult
+                                                ) {
+                                                    mainHandler.postDelayed({
+                                                        try { camera.close() } catch (_: Exception) {}
+                                                        try { reader.close() } catch (_: Exception) {}
+                                                    }, 450L)
+                                                }
+                                            },
+                                            mainHandler
+                                        )
+                                    } catch (_: Exception) {
+                                        try { camera.close() } catch (_: Exception) {}
+                                        try { reader.close() } catch (_: Exception) {}
+                                        complete(null, null)
+                                    }
+                                }
+
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    try { camera.close() } catch (_: Exception) {}
+                                    try { reader.close() } catch (_: Exception) {}
+                                    complete(null, null)
+                                }
+                            },
+                            mainHandler
+                        )
+                    } catch (_: Exception) {
+                        try { camera.close() } catch (_: Exception) {}
+                        try { reader.close() } catch (_: Exception) {}
+                        complete(null, null)
+                    }
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    try { camera.close() } catch (_: Exception) {}
+                    try { reader.close() } catch (_: Exception) {}
+                    complete(null, null)
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    try { camera.close() } catch (_: Exception) {}
+                    try { reader.close() } catch (_: Exception) {}
+                    complete(null, null)
+                }
+            }, mainHandler)
+        } catch (_: Exception) {
+            complete(null, null)
         }
     }
 
@@ -618,9 +929,20 @@ class NexusNativeBridge(
                 "display" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
                 "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
                 "battery" -> Intent(Intent.ACTION_POWER_USAGE_SUMMARY)
+                "battery-optimization" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                 "storage" -> Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+                "storage-manage" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                } else {
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                }
                 "location" -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
                 "apps" -> Intent(Settings.ACTION_APPLICATION_SETTINGS)
+                "usage-access" -> Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                "notification-listener" -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
                 "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                         putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -773,8 +1095,476 @@ class NexusNativeBridge(
     }
 
     @JavascriptInterface
+    fun accessibilityClickAt(x: Float, y: Float): Boolean {
+        return NexusAccessibilityService.clickAt(x, y)
+    }
+
+    @JavascriptInterface
+    fun accessibilitySwipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean {
+        return NexusAccessibilityService.swipeCoords(startX, startY, endX, endY, durationMs)
+    }
+
+    @JavascriptInterface
+    fun dumpScreenJson(): String {
+        return NexusAccessibilityService.dumpScreenJson()
+    }
+
+    @JavascriptInterface
     fun getScreenSummary(): String {
         return NexusAccessibilityService.getScreenSummary()
+    }
+
+    @JavascriptInterface
+    fun startMacroRecording(): Boolean {
+        return NexusAccessibilityService.startMacroRecording()
+    }
+
+    @JavascriptInterface
+    fun stopMacroRecordingJson(): String {
+        return NexusAccessibilityService.stopMacroRecordingJson()
+    }
+
+    @JavascriptInterface
+    fun isMacroRecording(): Boolean {
+        return NexusAccessibilityService.isMacroRecording()
+    }
+
+    // ---------------------------------------------------------
+    // Live Email & SMS Inbox Reader
+    // ---------------------------------------------------------
+    @JavascriptInterface
+    fun isNotificationListenerEnabled(): Boolean {
+        val flat = try {
+            Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+        } catch (_: Exception) {
+            null
+        }
+        return NexusNotificationListenerService.isConnected ||
+            (flat != null && flat.contains(context.packageName))
+    }
+
+    @JavascriptInterface
+    fun openNotificationListenerSettings(): Boolean {
+        return openSystemSettings("notification-listener")
+    }
+
+    @JavascriptInterface
+    fun getEmailNotifications(): String {
+        return NexusNotificationListenerService.getRecentEmailsJson()
+    }
+
+    @JavascriptInterface
+    fun getSmsMessages(limit: Int): String {
+        val safeLimit = limit.coerceIn(1, 50)
+        val hasSmsPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (hasSmsPerm) {
+            try {
+                val arr = JSONArray()
+                val cursor = context.contentResolver.query(
+                    Uri.parse("content://sms/inbox"),
+                    arrayOf("_id", "address", "body", "date", "read"),
+                    null,
+                    null,
+                    "date DESC LIMIT $safeLimit"
+                )
+                cursor?.use { c ->
+                    val idIdx = c.getColumnIndex("_id")
+                    val addressIdx = c.getColumnIndex("address")
+                    val bodyIdx = c.getColumnIndex("body")
+                    val dateIdx = c.getColumnIndex("date")
+                    val readIdx = c.getColumnIndex("read")
+                    while (c.moveToNext()) {
+                        arr.put(JSONObject().apply {
+                            put("id", if (idIdx >= 0) (c.getString(idIdx) ?: "") else "")
+                            put("title", if (addressIdx >= 0) (c.getString(addressIdx) ?: "Unknown") else "Unknown")
+                            put("text", if (bodyIdx >= 0) (c.getString(bodyIdx) ?: "") else "")
+                            put("timestamp", if (dateIdx >= 0) c.getLong(dateIdx) else 0L)
+                            put("isRead", if (readIdx >= 0) c.getInt(readIdx) == 1 else false)
+                            put("package", "sms_inbox")
+                        })
+                    }
+                }
+                if (arr.length() > 0) {
+                    return arr.toString()
+                }
+            } catch (_: Exception) {
+                // Fall back to notification listener cache
+            }
+        }
+        return NexusNotificationListenerService.getRecentSmsJson()
+    }
+
+    // ---------------------------------------------------------
+    // Hardware Diagnostics, Charging Telemetry & Screen Time
+    // ---------------------------------------------------------
+    private fun buildBatteryTelemetryJson(forceChargingState: Boolean? = null): JSONObject {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        var level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        if (level !in 0..100) {
+            val rawLevel = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (rawLevel >= 0 && scale > 0) level = (rawLevel * 100) / scale
+        }
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = forceChargingState ?: (
+            (bm?.isCharging == true) ||
+                status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            )
+        val voltageMv = batteryIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
+        val tempRaw = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val tempC = tempRaw / 10.0
+        val plugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
+        val currentUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
+        val currentMa = abs(currentUa) / 1000
+
+        val chargeType = when (plugged) {
+            BatteryManager.BATTERY_PLUGGED_AC -> "AC Fast Adapter"
+            BatteryManager.BATTERY_PLUGGED_USB -> "USB Bus Terminal"
+            BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Wireless Flux"
+            else -> if (isCharging) "Direct Power Line" else "Battery Cell"
+        }
+
+        val volts = if (voltageMv > 0) voltageMv / 1000.0 else 4.0
+        val amps = if (currentMa > 0) currentMa / 1000.0 else if (isCharging) 2.5 else 0.4
+        val wattage = ((volts * amps) * 10.0).roundToInt() / 10.0
+
+        return JSONObject().apply {
+            put("isCharging", isCharging)
+            put("batteryLevel", level)
+            put("voltageMv", voltageMv)
+            put("temperatureC", tempC)
+            put("currentMa", currentMa)
+            put("chargeType", chargeType)
+            put("wattage", wattage)
+            put("timestamp", System.currentTimeMillis())
+        }
+    }
+
+    @JavascriptInterface
+    fun getChargingTelemetry(): String {
+        return try {
+            buildBatteryTelemetryJson().toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
+    @JavascriptInterface
+    fun getSystemDiagnostics(): String {
+        return try {
+            val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            actManager.getMemoryInfo(memInfo)
+            val totalRamMb = (memInfo.totalMem / (1024 * 1024)).toInt()
+            val availRamMb = (memInfo.availMem / (1024 * 1024)).toInt()
+            val usedRamMb = totalRamMb - availRamMb
+
+            val statFs = StatFs(Environment.getDataDirectory().path)
+            val totalRomGb = (statFs.totalBytes.toDouble() / (1024 * 1024 * 1024)).roundToInt()
+            val freeRomGb = (statFs.availableBytes.toDouble() / (1024 * 1024 * 1024)).roundToInt()
+            val usedRomGb = (totalRomGb - freeRomGb).coerceAtLeast(0)
+
+            val batJson = buildBatteryTelemetryJson()
+            batJson.apply {
+                put("androidVersion", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                put("manufacturer", Build.MANUFACTURER)
+                put("model", Build.MODEL)
+                put("device", Build.DEVICE)
+                put("totalRamMb", totalRamMb)
+                put("availRamMb", availRamMb)
+                put("usedRamMb", usedRamMb)
+                put("totalRomGb", totalRomGb)
+                put("freeRomGb", freeRomGb)
+                put("usedRomGb", usedRomGb)
+            }.toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
+    @JavascriptInterface
+    fun hasUsageStatsPermission(): Boolean {
+        return try {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    context.packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    context.packageName
+                )
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun openUsageStatsSettings(): Boolean {
+        return openSystemSettings("usage-access")
+    }
+
+    @JavascriptInterface
+    fun getAppUsageStats(): String {
+        return try {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                ?: return "[]"
+            val cal = Calendar.getInstance()
+            val endTime = cal.timeInMillis
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            val startTime = cal.timeInMillis
+
+            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startTime, endTime)
+            if (stats.isNullOrEmpty()) return "[]"
+
+            val pm = context.packageManager
+            val arr = JSONArray()
+            stats.filter { it.totalTimeInForeground > 60_000L }
+                .sortedByDescending { it.totalTimeInForeground }
+                .take(10)
+                .forEach { stat ->
+                    val appName = try {
+                        val appInfo = pm.getApplicationInfo(stat.packageName, 0)
+                        pm.getApplicationLabel(appInfo).toString()
+                    } catch (_: Exception) {
+                        stat.packageName
+                    }
+                    val minutes = stat.totalTimeInForeground / 60_000L
+                    val hours = minutes / 60L
+                    val remMin = minutes % 60L
+                    val formatted = if (hours > 0) "${hours}h ${remMin}m" else "${remMin}m"
+                    arr.put(JSONObject().apply {
+                        put("name", appName)
+                        put("packageName", stat.packageName)
+                        put("minutes", minutes)
+                        put("formatted", formatted)
+                    })
+                }
+            arr.toString()
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    @JavascriptInterface
+    fun getNetworkArpTable(): String {
+        return try {
+            val arr = JSONArray()
+            val file = File("/proc/net/arp")
+            if (file.exists() && file.canRead()) {
+                file.forEachLine { line ->
+                    val parts = line.trim().split(Regex("\\s+"))
+                    if (parts.size >= 4 && parts[0] != "IP" && parts[3] != "00:00:00:00:00:00") {
+                        arr.put(JSONObject().apply {
+                            put("ip", parts[0])
+                            put("mac", parts[3])
+                            put("device", if (parts.size > 5) parts[5] else "wlan0")
+                        })
+                    }
+                }
+            }
+            arr.toString()
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Proximity Air Gestures & Sentry Watchdog
+    // ---------------------------------------------------------
+    @JavascriptInterface
+    fun startAirGestures(): Boolean {
+        return try {
+            val prox = sensorManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY) ?: return false
+            isAirGesturesArmedState = true
+            proximityNearTime = 0L
+            lastWaveTime = 0L
+            sensorManager.registerListener(airGestureListener, prox, SensorManager.SENSOR_DELAY_UI)
+            true
+        } catch (_: Exception) {
+            isAirGesturesArmedState = false
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun stopAirGestures(): Boolean {
+        isAirGesturesArmedState = false
+        try {
+            sensorManager?.unregisterListener(airGestureListener)
+        } catch (_: Exception) {
+            // Ignore
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun isAirGesturesArmed(): Boolean = isAirGesturesArmedState
+
+    @JavascriptInterface
+    fun startSentryMode(): Boolean {
+        return try {
+            val accel = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return false
+            isSentryArmedState = true
+            lastAccelMagnitude = 0f
+            sentryLastTriggerTime = 0L
+            sensorManager.registerListener(sentrySensorListener, accel, SensorManager.SENSOR_DELAY_NORMAL)
+            true
+        } catch (_: Exception) {
+            isSentryArmedState = false
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun stopSentryMode(): Boolean {
+        isSentryArmedState = false
+        try {
+            sensorManager?.unregisterListener(sentrySensorListener)
+        } catch (_: Exception) {
+            // Ignore
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun isSentryArmed(): Boolean = isSentryArmedState
+
+    // ---------------------------------------------------------
+    // Direct Phone Storage File Manager (Download, Documents, etc.)
+    // ---------------------------------------------------------
+    @JavascriptInterface
+    fun hasStorageManagePermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    @JavascriptInterface
+    fun openStorageManageSettings(): Boolean {
+        return openSystemSettings("storage-manage")
+    }
+
+    private fun resolveTargetFolder(folder: String?): File {
+        val dir = when (folder?.lowercase()?.trim()) {
+            "documents", "document", "docs" ->
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            "pictures", "picture", "images", "photos" ->
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            "music", "audio" ->
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+            "dcim" ->
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+            else ->
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        }
+        dir.mkdirs()
+        return dir
+    }
+
+    @JavascriptInterface
+    fun manageStorageFile(
+        action: String,
+        folder: String,
+        fileName: String,
+        content: String,
+        append: Boolean
+    ): String {
+        val act = action.trim().lowercase()
+        val targetDir = resolveTargetFolder(folder)
+        val cleanName = fileName.trim().replace(Regex("[/\\\\]"), "")
+
+        fun errJson(code: String, msg: String): String =
+            JSONObject().apply {
+                put("success", false)
+                put("code", code)
+                put("message", msg)
+            }.toString()
+
+        return try {
+            when (act) {
+                "list" -> {
+                    val arr = JSONArray()
+                    targetDir.listFiles()?.sortedByDescending { it.lastModified() }?.take(60)?.forEach { f ->
+                        arr.put(JSONObject().apply {
+                            put("name", f.name)
+                            put("path", f.absolutePath)
+                            put("isDirectory", f.isDirectory)
+                            put("size", f.length())
+                            put("lastModified", f.lastModified())
+                        })
+                    }
+                    JSONObject().apply {
+                        put("success", true)
+                        put("folder", targetDir.absolutePath)
+                        put("files", arr)
+                    }.toString()
+                }
+                "create", "write" -> {
+                    if (cleanName.isEmpty()) return errJson("INVALID_FILE", "File name cannot be empty.")
+                    val file = File(targetDir, cleanName)
+                    if (!file.canonicalPath.startsWith(targetDir.canonicalPath)) {
+                        return errJson("INVALID_PATH", "Invalid target path.")
+                    }
+                    if (append && file.exists()) {
+                        file.appendText(content)
+                    } else {
+                        file.writeText(content)
+                    }
+                    MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), null, null)
+                    JSONObject().apply {
+                        put("success", true)
+                        put("path", file.absolutePath)
+                        put("size", file.length())
+                        put("message", "Saved ${file.name} in ${targetDir.name}.")
+                    }.toString()
+                }
+                "read" -> {
+                    if (cleanName.isEmpty()) return errJson("INVALID_FILE", "File name cannot be empty.")
+                    val file = File(targetDir, cleanName)
+                    if (!file.canonicalPath.startsWith(targetDir.canonicalPath) || !file.exists()) {
+                        return errJson("NOT_FOUND", "File $cleanName not found in ${targetDir.name}.")
+                    }
+                    val text = file.readText()
+                    JSONObject().apply {
+                        put("success", true)
+                        put("content", text)
+                        put("path", file.absolutePath)
+                        put("size", file.length())
+                    }.toString()
+                }
+                "delete" -> {
+                    if (cleanName.isEmpty()) return errJson("INVALID_FILE", "File name cannot be empty.")
+                    val file = File(targetDir, cleanName)
+                    val deleted = file.canonicalPath.startsWith(targetDir.canonicalPath) &&
+                        file.exists() && file.delete()
+                    JSONObject().apply {
+                        put("success", deleted)
+                        put("message", if (deleted) "Deleted $cleanName." else "Could not delete $cleanName.")
+                    }.toString()
+                }
+                else -> errJson("UNKNOWN_ACTION", "Unsupported file action: $action")
+            }
+        } catch (e: Exception) {
+            errJson("STORAGE_ERROR", e.message ?: "Storage access failed (enable All Files Access in Phone Permissions).")
+        }
     }
 
     @JavascriptInterface
@@ -783,6 +1573,8 @@ class NexusNativeBridge(
             "microphone" -> Manifest.permission.RECORD_AUDIO
             "camera" -> Manifest.permission.CAMERA
             "call" -> Manifest.permission.CALL_PHONE
+            "read_sms" -> Manifest.permission.READ_SMS
+            "read_contacts" -> Manifest.permission.READ_CONTACTS
             "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.POST_NOTIFICATIONS
             } else {
@@ -803,6 +1595,8 @@ class NexusNativeBridge(
             "microphone" -> Manifest.permission.RECORD_AUDIO
             "camera" -> Manifest.permission.CAMERA
             "call" -> Manifest.permission.CALL_PHONE
+            "read_sms" -> Manifest.permission.READ_SMS
+            "read_contacts" -> Manifest.permission.READ_CONTACTS
             "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.POST_NOTIFICATIONS
             } else {
@@ -960,6 +1754,11 @@ class NexusNativeBridge(
                 put("overlayGranted", Settings.canDrawOverlays(context))
                 put("accessibilityEnabled", isAccessibilityEnabled())
                 put("writeSettingsGranted", Settings.System.canWrite(context))
+                put("notificationListenerEnabled", isNotificationListenerEnabled())
+                put("usageStatsGranted", hasUsageStatsPermission())
+                put("storageManageGranted", hasStorageManagePermission())
+                put("airGesturesArmed", isAirGesturesArmedState)
+                put("sentryArmed", isSentryArmedState)
             }.toString()
         } catch (_: Exception) {
             "{}"

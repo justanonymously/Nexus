@@ -25,6 +25,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONObject
 import java.net.URLConnection
 
 class MainActivity : AppCompatActivity() {
@@ -49,6 +50,35 @@ class MainActivity : AppCompatActivity() {
         val pending = pendingWebPermissionRequest ?: return@registerForActivityResult
         pendingWebPermissionRequest = null
         grantWebPermissionsIfAllowed(pending)
+    }
+
+    private fun emitEventToWeb(eventType: String, jsonPayload: String) {
+        if (!::webView.isInitialized) return
+        val safeDetailJson = try {
+            val parsedData = if (jsonPayload.trim().startsWith("{")) {
+                JSONObject(jsonPayload)
+            } else {
+                JSONObject().put("raw", jsonPayload)
+            }
+            JSONObject()
+                .put("type", eventType)
+                .put("data", parsedData)
+                .toString()
+        } catch (_: Exception) {
+            JSONObject()
+                .put("type", eventType)
+                .put("data", JSONObject())
+                .toString()
+        }
+
+        val js = "window.dispatchEvent(new CustomEvent('nexus-native-event', { detail: $safeDetailJson }));"
+        webView.post {
+            try {
+                webView.evaluateJavascript(js, null)
+            } catch (_: Exception) {
+                // Ignore evaluate failures during Activity teardown
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -106,11 +136,17 @@ class MainActivity : AppCompatActivity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
 
-        nativeBridge = NexusNativeBridge(this) { permissions ->
-            runOnUiThread {
-                runtimePermissionLauncher.launch(permissions)
+        nativeBridge = NexusNativeBridge(
+            context = this,
+            permissionRequester = { permissions ->
+                runOnUiThread {
+                    runtimePermissionLauncher.launch(permissions)
+                }
+            },
+            eventEmitter = { eventType, payload ->
+                emitEventToWeb(eventType, payload)
             }
-        }
+        )
         webView.addJavascriptInterface(nativeBridge, "NexusNative")
 
         webView.webViewClient = object : WebViewClient() {

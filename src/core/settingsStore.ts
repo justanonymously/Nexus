@@ -8,30 +8,34 @@ export interface AccentPreset {
   name: string;
   primary: string;
   secondary: string;
+  amber: string;
   glow: string;
 }
 
 export const ACCENT_PRESETS: Record<AccentPresetId, AccentPreset> = {
   'cyan-arc': {
     id: 'cyan-arc',
-    name: 'Cyan Arc',
-    primary: '#38BDF8',
-    secondary: '#2563EB',
-    glow: 'rgba(56, 189, 248, 0.24)',
+    name: 'Tactical Visor (Cyan · Amber)',
+    primary: '#00D4FF',
+    secondary: '#0284C7',
+    amber: '#F59E0B',
+    glow: 'rgba(0, 212, 255, 0.26)',
   },
   'electric-blue': {
     id: 'electric-blue',
-    name: 'Electric Blue',
-    primary: '#60A5FA',
+    name: 'Holo Matrix Blue',
+    primary: '#38BDF8',
     secondary: '#1D4ED8',
-    glow: 'rgba(96, 165, 250, 0.24)',
+    amber: '#38BDF8',
+    glow: 'rgba(56, 189, 248, 0.26)',
   },
   'ice-cobalt': {
     id: 'ice-cobalt',
-    name: 'Ice Cobalt',
-    primary: '#22D3EE',
-    secondary: '#0284C7',
-    glow: 'rgba(34, 211, 238, 0.24)',
+    name: 'Solar Telemetry Amber',
+    primary: '#FB923C',
+    secondary: '#D97706',
+    amber: '#00D4FF',
+    glow: 'rgba(251, 146, 60, 0.26)',
   },
 };
 
@@ -119,6 +123,7 @@ export function applyThemeVariables(settings: NexusSettings): void {
   const root = document.documentElement;
   root.style.setProperty('--nexus-accent', preset.primary);
   root.style.setProperty('--nexus-accent-strong', preset.secondary);
+  root.style.setProperty('--nexus-hud-amber', preset.amber);
   root.style.setProperty('--nexus-accent-glow', preset.glow);
   root.style.setProperty('--nexus-surface-alpha', String(settings.panelOpacity));
 

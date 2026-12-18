@@ -1,18 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Brain,
   ExternalLink,
+  Hand,
   Loader2,
   Mic,
   MicOff,
   RotateCcw,
   Send,
+  ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Square,
   Terminal,
   Volume2,
   VolumeX,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   AssistantState,
@@ -21,6 +26,7 @@ import type {
   MemoryCategory,
   ModuleId,
   NavSection,
+  NexusProfile,
   RepeatRule,
   ThinkingLevelPreset,
   TtsEngineMode,
@@ -36,19 +42,35 @@ import {
   controlNativeMedia,
   dialOrCallNative,
   getApiBaseUrl,
+  getAppUsageStatsNative,
+  getChargingTelemetryNative,
+  getEmailNotificationsNative,
   getNativeScreenSummary,
+  getNetworkArpTableNative,
+  getSmsMessagesNative,
+  getSystemDiagnosticsNative,
+  hasStorageManagePermissionNative,
+  hasUsageStatsPermissionNative,
+  isAirGesturesArmedNative,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
+  isNotificationListenerEnabledNative,
+  isSentryArmedNative,
   launchNativeAppByName,
   launchNativePackage,
+  manageStorageFileNative,
   navigateNativeMaps,
   openNativeAccessibilitySettings,
   openNativeSms,
   openNativeSystemSettings,
   openNativeUrl,
+  openNotificationListenerSettingsNative,
+  openStorageManageSettingsNative,
+  openUsageStatsSettingsNative,
   performNativeGlobalAction,
   playNativeYouTube,
   requestNativeOverlayPermission,
+  requestNativeRuntimePermission,
   searchNativeInApp,
   searchNativeWeb,
   sendNativeWhatsApp,
@@ -59,10 +81,19 @@ import {
   setNativeOverlayEnabled,
   setNativeTorch,
   setNativeVolumePercent,
+  startAirGesturesNative,
+  startSentryModeNative,
+  stopAirGesturesNative,
+  stopSentryModeNative,
   toggleNativeTorch,
   vibrateNativeDevice,
 } from '../core/nativeBridge';
 import { AiServiceError, streamGeminiChat } from '../modules/ai/aiService';
+import {
+  buildProfileContextString,
+  evolveNexusProfile,
+  runAutonomousScreenAgent,
+} from '../modules/ai/nexusAdvancedService';
 import {
   executeWebShare,
   getLiveDeviceSnapshot,
@@ -114,12 +145,16 @@ interface CommandDockProps {
   requireConfirmationForActions: boolean;
   shareMemoryWithAI: boolean;
   memoryContext: string[];
+  nexusProfile: NexusProfile;
   history: CommandEntry[];
   onSetCoreState: (state: AssistantState) => void;
   onSetHistory: React.Dispatch<React.SetStateAction<CommandEntry[]>>;
   onToggleAutoSpeak: () => void;
   onSaveMemory: (title: string, content: string, category: MemoryCategory) => void;
   onAddQuickReminder: (title: string, dueAt: string, repeat: RepeatRule) => void;
+  onUpdateNexusProfile: (profile: NexusProfile) => void;
+  onOpenBrainDump: (initialText?: string) => void;
+  onTriggerCodeBlack: () => void;
   onNavigate: (section: NavSection, moduleId?: ModuleId) => void;
   onLogEvent: (level: 'info' | 'warn' | 'error', source: string, msg: string) => void;
 }
@@ -150,12 +185,16 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   requireConfirmationForActions,
   shareMemoryWithAI,
   memoryContext,
+  nexusProfile,
   history,
   onSetCoreState,
   onSetHistory,
   onToggleAutoSpeak,
   onSaveMemory,
   onAddQuickReminder,
+  onUpdateNexusProfile,
+  onOpenBrainDump,
+  onTriggerCodeBlack,
   onNavigate,
   onLogEvent,
 }) => {
@@ -164,6 +203,12 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   const [isListening, setIsListening] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [airArmed, setAirArmed] = useState(() =>
+    isNativeAndroidApk() ? isAirGesturesArmedNative() : false
+  );
+  const [sentryArmed, setSentryArmed] = useState(() =>
+    isNativeAndroidApk() ? isSentryArmedNative() : false
+  );
 
   const abortRef = useRef<AbortController | null>(null);
   const pttSessionRef = useRef<PushToTalkSession | null>(null);
@@ -371,9 +416,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
 
     if (cmd === 'help' || cmd === 'commands') {
       const reply =
-        'All 6 NEXUS stages active (' +
+        'All NEXUS systems active (' +
         selectedModel +
-        '). Try: "turn on torch", "open YouTube", "play Believer on YouTube", "search weather today on Google", "search headphones on Amazon", "navigate to airport", "volume up", "set brightness to 70%", "take screenshot", "scroll down", "set timer for 5 minutes", "show floating orb", or "open accessibility".';
+        '). Try: "turn on torch", "play Believer on YouTube", "agent: open Chrome and search AI news", "brain dump", "read sms", "read emails", "system diagnostics", "charging speed", "screen time", "network audit", "air gestures on", "sentry mode on", "code black", "self evolve", or "list files in downloads".';
       appendMessage({ role: 'nexus', text: reply });
       if (shouldSpeakReply && autoSpeakResponses) speakResponse(reply);
       onLogEvent('info', 'CommandDock', 'Executed local help command.');
@@ -507,9 +552,332 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       }
     }
 
-    // Stage 4 Phone Integration & App Control commands
+    // Stage 4+ Phone Integration, Sensors, Diagnostics, Screen Agent & App Control commands
     const matchedPhoneCmd = matchStage4Command(trimmed, shortcuts);
     if (matchedPhoneCmd) {
+      if (matchedPhoneCmd.type === 'code-black') {
+        onTriggerCodeBlack();
+        appendMessage({
+          role: 'nexus',
+          text: 'Code Black integrity lockdown engaged.',
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'brain-dump') {
+        onOpenBrainDump(matchedPhoneCmd.text);
+        appendMessage({
+          role: 'nexus',
+          text: matchedPhoneCmd.text
+            ? 'Opened NEXUS Brain Dump Multi-Tasker with your dictation.'
+            : 'Opened NEXUS Brain Dump Multi-Tasker.',
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'air-gestures') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: 'Proximity Air Gestures require the installed Android APK.',
+          });
+          return;
+        }
+        const ok = matchedPhoneCmd.enabled
+          ? startAirGesturesNative()
+          : stopAirGesturesNative();
+        setAirArmed(isAirGesturesArmedNative());
+        const reply = ok
+          ? matchedPhoneCmd.enabled
+            ? 'Zero-Touch Air Gestures armed: Single wave = Next track, Double wave = Screenshot, Palm hover = Play/Pause.'
+            : 'Zero-Touch Air Gestures disarmed.'
+          : 'Proximity sensor unavailable on this device.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'AirGestures');
+        onLogEvent(ok ? 'info' : 'warn', 'AirGestures', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'sentry-mode') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({
+            role: 'nexus',
+            text: 'Sentry Watchdog requires the installed Android APK.',
+          });
+          return;
+        }
+        const ok = matchedPhoneCmd.enabled
+          ? startSentryModeNative()
+          : stopSentryModeNative();
+        setSentryArmed(isSentryArmedNative());
+        const reply = ok
+          ? matchedPhoneCmd.enabled
+            ? 'Sentry Watchdog armed. Motion triggers deterrence alert + silent front camera snapshot.'
+            : 'Sentry Watchdog disarmed.'
+          : 'Accelerometer sensor unavailable on this device.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'Sentry');
+        onLogEvent(ok ? 'info' : 'warn', 'Sentry', reply);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'read-sms') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'SMS Inbox reading requires the installed Android APK.' });
+          return;
+        }
+        const msgs = getSmsMessagesNative(6);
+        if (msgs.length === 0) {
+          requestNativeRuntimePermission('read_sms');
+          const reply = 'Requested SMS Inbox permission (or no recent SMS found). Check notification permission if using OTP listener.';
+          appendMessage({ role: 'nexus', text: reply });
+          return;
+        }
+        const lines = msgs.map((m, idx) => `${idx + 1}. ${m.title}: ${m.text.slice(0, 120)}`);
+        const reply = `Latest SMS Messages:\n${lines.join('\n')}`;
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(lines[0] || reply, 'SMSInbox');
+        onLogEvent('info', 'SMSInbox', `Read ${msgs.length} SMS messages.`);
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'read-emails') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Email notification reading requires the installed Android APK.' });
+          return;
+        }
+        if (!isNotificationListenerEnabledNative()) {
+          openNotificationListenerSettingsNative();
+          appendMessage({
+            role: 'nexus',
+            text: 'Opened Notification Access settings. Enable NEXUS Notification Listener so it can read incoming Gmail & Outlook alerts.',
+          });
+          return;
+        }
+        const emails = getEmailNotificationsNative();
+        const reply =
+          emails.length > 0
+            ? `Recent Email Alerts (${emails.length}):\n${emails
+                .slice(0, 6)
+                .map((e, i) => `${i + 1}. ${e.title} — ${e.text.slice(0, 120)}`)
+                .join('\n')}`
+            : 'No recent email notifications captured yet. Keep Notification Access enabled.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'EmailInbox');
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'charging-telemetry') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Detailed charging wattage & voltage require the installed Android APK.' });
+          return;
+        }
+        const t = getChargingTelemetryNative();
+        const reply = t
+          ? `Charging Telemetry: ${t.batteryLevel}% · ${t.chargeType} · ${t.wattage}W (${t.voltageMv} mV, ${t.currentMa} mA, ${t.temperatureC}°C).`
+          : 'Unable to read BatteryManager telemetry.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'Telemetry');
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'system-diagnostics') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'RAM/ROM hardware diagnostics require the installed Android APK.' });
+          return;
+        }
+        const d = getSystemDiagnosticsNative();
+        const reply = d
+          ? `${d.manufacturer} ${d.model} (${d.androidVersion})\nRAM: ${d.usedRamMb} MB used / ${d.totalRamMb} MB total (${d.availRamMb} MB free)\nStorage: ${d.usedRomGb} GB used / ${d.totalRomGb} GB total (${d.freeRomGb} GB free)\nBattery: ${d.batteryLevel}% · ${d.temperatureC}°C · ${d.wattage}W`
+          : 'Could not query Android ActivityManager / StatFs diagnostics.';
+        appendMessage({ role: 'nexus', text: reply });
+        if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'Diagnostics');
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'screen-time') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'App usage statistics require the installed Android APK.' });
+          return;
+        }
+        if (!hasUsageStatsPermissionNative()) {
+          openUsageStatsSettingsNative();
+          appendMessage({
+            role: 'nexus',
+            text: 'Opened Android Usage Access settings. Enable NEXUS to inspect daily Screen Time.',
+          });
+          return;
+        }
+        const stats = getAppUsageStatsNative();
+        const reply =
+          stats.length > 0
+            ? `Today's Top App Usage:\n${stats
+                .slice(0, 6)
+                .map((s, i) => `${i + 1}. ${s.name}: ${s.formatted}`)
+                .join('\n')}`
+            : 'No foreground app usage recorded yet today.';
+        appendMessage({ role: 'nexus', text: reply });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'network-audit') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'ARP network neighbor table audit requires the installed Android APK.' });
+          return;
+        }
+        const devices = getNetworkArpTableNative();
+        const reply =
+          devices.length > 0
+            ? `Local Network ARP Neighbors (${devices.length}):\n${devices
+                .map((dev) => `• ${dev.ip} (${dev.mac}) [${dev.device}]`)
+                .join('\n')}`
+            : 'No reachable ARP peers cached in /proc/net/arp right now.';
+        appendMessage({ role: 'nexus', text: reply });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'storage-list') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Direct phone storage browsing requires the installed Android APK.' });
+          return;
+        }
+        if (!hasStorageManagePermissionNative()) {
+          openStorageManageSettingsNative();
+          appendMessage({
+            role: 'nexus',
+            text: 'Opened All Files Access settings. Grant permission to NEXUS to manage Downloads & Documents.',
+          });
+          return;
+        }
+        const res = manageStorageFileNative('list', matchedPhoneCmd.folder);
+        const list = res.files ?? [];
+        const reply = res.success
+          ? list.length > 0
+            ? `Files in ${matchedPhoneCmd.folder} (${list.length}):\n${list
+                .slice(0, 12)
+                .map((f) => `• ${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`)
+                .join('\n')}`
+            : `Folder ${matchedPhoneCmd.folder} is empty.`
+          : res.message || 'Storage read failed.';
+        appendMessage({ role: 'nexus', text: reply });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'storage-save') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Saving directly to phone storage requires the installed Android APK.' });
+          return;
+        }
+        const res = manageStorageFileNative(
+          'create',
+          matchedPhoneCmd.folder,
+          matchedPhoneCmd.fileName,
+          matchedPhoneCmd.content,
+          false
+        );
+        appendMessage({
+          role: 'nexus',
+          text: res.message || (res.success ? `Saved ${matchedPhoneCmd.fileName}.` : 'Save failed.'),
+        });
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'self-evolve') {
+        const controller = new AbortController();
+        abortRef.current = controller;
+        setIsStreaming(true);
+        onSetCoreState('thinking');
+        try {
+          const evolved = await evolveNexusProfile({
+            currentProfile: nexusProfile,
+            memories: memoryContext,
+            recentHistory: history.slice(-10).map((h) => `${h.role}: ${h.text}`),
+            model: selectedModel,
+          });
+          onUpdateNexusProfile({
+            ...nexusProfile,
+            operatorProfile: evolved.operatorProfile,
+            agentProtocols: evolved.agentProtocols,
+            lastEvolvedAt: new Date().toISOString(),
+          });
+          const reply = `NEXUS Self-Evolution complete: ${evolved.summary}`;
+          appendMessage({ role: 'nexus', text: reply });
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) speakResponse(reply, 'Evolve');
+        } catch (err) {
+          appendMessage({
+            role: 'nexus',
+            text: err instanceof Error ? err.message : 'Self-evolution failed.',
+            isError: true,
+          });
+        } finally {
+          abortRef.current = null;
+          setIsStreaming(false);
+          onSetCoreState('idle');
+        }
+        return;
+      }
+
+      if (matchedPhoneCmd.type === 'agent-goal') {
+        if (!isNativeAndroidApk()) {
+          appendMessage({ role: 'nexus', text: 'Autonomous Screen Agent requires the installed Android APK.' });
+          return;
+        }
+        const controller = new AbortController();
+        abortRef.current = controller;
+        setIsStreaming(true);
+        onSetCoreState('thinking');
+        const agentMsgId = `agent-${Date.now()}`;
+        onSetHistory((prev) => [
+          ...prev,
+          {
+            id: agentMsgId,
+            role: 'nexus',
+            text: `Starting Autonomous Screen Agent for: "${matchedPhoneCmd.goal}"...`,
+            timestamp: nowTime(),
+          },
+        ]);
+        try {
+          const outcome = await runAutonomousScreenAgent({
+            goal: matchedPhoneCmd.goal,
+            model: selectedModel,
+            signal: controller.signal,
+            onStep: (st) => {
+              onSetHistory((prev) =>
+                prev.map((entry) =>
+                  entry.id === agentMsgId
+                    ? {
+                        ...entry,
+                        text: `${entry.text}\nStep ${st.step} [${st.action}]: ${st.summary}`,
+                      }
+                    : entry
+                )
+              );
+            },
+          });
+          onSetHistory((prev) =>
+            prev.map((entry) =>
+              entry.id === agentMsgId
+                ? { ...entry, text: `${entry.text}\n\nResult: ${outcome.finalSummary}` }
+                : entry
+            )
+          );
+          if (shouldSpeakReply && autoSpeakResponses && ttsAvailable) {
+            speakResponse(outcome.finalSummary, 'ScreenAgent');
+          }
+        } catch (err) {
+          appendMessage({
+            role: 'nexus',
+            text: err instanceof Error ? err.message : 'Screen Agent failed.',
+            isError: true,
+          });
+        } finally {
+          abortRef.current = null;
+          setIsStreaming(false);
+          onSetCoreState('idle');
+        }
+        return;
+      }
+
       if (matchedPhoneCmd.type === 'battery-info') {
         const snap = await getLiveDeviceSnapshot();
         const reply =
@@ -1152,6 +1520,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         thinkingLevel,
         recentHistory: recentContext,
         memoryContext: shareMemoryWithAI && memoryContext.length > 0 ? memoryContext : undefined,
+        personaContext: buildProfileContextString(nexusProfile),
         signal: controller.signal,
         onDelta: (chunk) => {
           onSetHistory((prev) =>
@@ -1302,18 +1671,18 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   return (
     <section
       aria-label="Command Interaction"
-      className="nexus-panel flex h-full flex-col rounded-2xl p-4 sm:p-5"
+      className="nexus-panel flex h-full flex-col rounded-xl p-4 sm:p-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/20 pb-3">
         <div className="flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-sky-400" aria-hidden="true" />
-          <h2 className="font-display text-sm font-semibold tracking-wide text-slate-100">
+          <Terminal className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+          <h2 className="font-display text-sm font-semibold tracking-wider text-slate-50">
             AI & Voice Interface
           </h2>
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="hidden sm:inline text-xs text-slate-400">
+          <span className="hidden sm:inline font-mono-tabular text-xs text-slate-400">
             {selectedModel === 'gemini-3.5-flash-lite' ? 'Fast Mode' : 'Hydrogen'} ·{' '}
             {geminiReady === false ? 'Key missing' : 'Ready'}
             {shareMemoryWithAI && memoryContext.length > 0
@@ -1334,7 +1703,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             }
             className={`flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
               autoSpeakResponses && ttsAvailable
-                ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
                 : 'border-slate-700/80 text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -1350,7 +1719,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             type="button"
             onClick={handleNewConversation}
             title="Start new conversation"
-            className="flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-700/80 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-sky-400/40 hover:text-sky-200 transition-colors"
+            className="flex min-h-[34px] items-center gap-1 rounded-lg border border-cyan-400/25 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-amber-400/55 hover:text-amber-200 transition-colors"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
             <span>New</span>
@@ -1414,12 +1783,12 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         {history.map((item) => (
           <div
             key={item.id}
-            className={`rounded-xl px-3.5 py-2.5 text-sm leading-relaxed ${
+            className={`rounded-lg px-3.5 py-2.5 text-sm leading-relaxed ${
               item.isError
-                ? 'mr-4 border border-red-400/35 bg-red-500/10 text-red-200'
+                ? 'mr-4 border border-red-400/40 bg-red-500/10 text-red-200'
                 : item.role === 'user'
-                  ? 'ml-6 bg-sky-500/12 border border-sky-400/25 text-sky-100'
-                  : 'mr-4 bg-slate-900/75 border border-slate-800/90 text-slate-200'
+                  ? 'ml-6 bg-cyan-500/12 border border-cyan-400/35 text-cyan-50'
+                  : 'mr-4 bg-[#030916]/85 border border-cyan-400/20 text-slate-200'
             }`}
           >
             <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
@@ -1563,17 +1932,85 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         </div>
       )}
 
+      {/* Quick NEXUS Command HUD Bar */}
+      <div className="mt-3 flex flex-wrap gap-1.5 border-t border-cyan-400/15 pt-3">
+        <button
+          type="button"
+          onClick={() => onOpenBrainDump()}
+          className="flex min-h-[34px] items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
+        >
+          <Zap className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+          <span>Brain Dump</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('modules', 'automation')}
+          className="flex min-h-[34px] items-center gap-1.5 rounded-md border border-cyan-400/30 bg-[#030814]/85 px-2.5 text-[11px] font-medium text-cyan-100 hover:border-cyan-400/60"
+        >
+          <Brain className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+          <span>Screen Agent</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!isNativeAndroidApk()) {
+              appendMessage({ role: 'nexus', text: 'Air Gestures require the installed Android APK.' });
+              return;
+            }
+            const ok = airArmed ? stopAirGesturesNative() : startAirGesturesNative();
+            setAirArmed(isAirGesturesArmedNative());
+            onLogEvent(ok ? 'info' : 'warn', 'AirGestures', airArmed ? 'Disarmed.' : 'Armed.');
+          }}
+          className={`flex min-h-[34px] items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+            airArmed
+              ? 'border-cyan-400/65 bg-cyan-500/20 text-cyan-50'
+              : 'border-cyan-400/25 bg-[#030814]/85 text-slate-300 hover:border-cyan-400/50'
+          }`}
+        >
+          <Hand className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+          <span>{airArmed ? 'Air Gestures: ON' : 'Air Gestures'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (!isNativeAndroidApk()) {
+              appendMessage({ role: 'nexus', text: 'Sentry Watchdog requires the installed Android APK.' });
+              return;
+            }
+            const ok = sentryArmed ? stopSentryModeNative() : startSentryModeNative();
+            setSentryArmed(isSentryArmedNative());
+            onLogEvent(ok ? 'info' : 'warn', 'Sentry', sentryArmed ? 'Disarmed.' : 'Armed.');
+          }}
+          className={`flex min-h-[34px] items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+            sentryArmed
+              ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+              : 'border-cyan-400/25 bg-[#030814]/85 text-slate-300 hover:border-amber-400/45'
+          }`}
+        >
+          <Smartphone className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+          <span>{sentryArmed ? 'Sentry: ARMED' : 'Sentry'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={onTriggerCodeBlack}
+          className="flex min-h-[34px] items-center gap-1.5 rounded-md border border-red-400/40 bg-red-500/12 px-2.5 text-[11px] font-medium text-red-200 hover:bg-red-500/22"
+        >
+          <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Code Black</span>
+        </button>
+      </div>
+
       {/* Input & Controls */}
-      <form onSubmit={handleSubmit} className="mt-3 flex items-center gap-2">
+      <form onSubmit={handleSubmit} className="mt-2.5 flex items-center gap-2">
         <button
           type="button"
           onClick={handleTogglePushToTalk}
           disabled={isStreaming}
-          className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 ${
+          className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
             isListening
-              ? 'border-cyan-300 bg-cyan-500 text-slate-950'
+              ? 'border-amber-300 bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(245,158,11,0.45)]'
               : speechRecAvailable
-                ? 'border-sky-400/35 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                ? 'border-cyan-400/50 bg-cyan-500/12 text-cyan-300 hover:border-amber-400/60 hover:text-amber-200'
                 : 'border-slate-700 bg-slate-800/70 text-slate-400'
           }`}
           aria-label={isListening ? 'Stop listening' : 'Start push-to-talk voice input'}
@@ -1603,17 +2040,17 @@ export const CommandDock: React.FC<CommandDockProps> = ({
               : 'Tap mic to speak, or type a message...'
           }
           aria-label="Command or AI prompt input"
-          className="h-12 min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16]/90 px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none disabled:opacity-60"
+          className="h-12 min-w-0 flex-1 rounded-lg border border-cyan-400/30 bg-[#030712]/92 px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-400/75 focus:outline-none disabled:opacity-60"
         />
 
         <button
           type="submit"
           disabled={!input.trim() || isStreaming}
-          className="flex h-12 min-w-[48px] shrink-0 items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 text-sm font-medium text-slate-950 transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+          className="hud-chamfer-btn flex h-11 min-w-[54px] shrink-0 items-center justify-center gap-2 bg-amber-500 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
           aria-label="Send message"
         >
           <Send className="h-4 w-4" aria-hidden="true" />
-          <span className="hidden sm:inline">Send</span>
+          <span className="hidden sm:inline font-display">Send</span>
         </button>
       </form>
     </section>

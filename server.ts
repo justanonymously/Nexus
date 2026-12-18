@@ -95,6 +95,7 @@ interface ChatRequestBody {
   thinkingLevel?: 'low' | 'medium' | 'high';
   recentHistory?: ChatHistoryTurn[];
   memoryContext?: string[];
+  personaContext?: string;
 }
 
 interface VisionRequestBody {
@@ -212,17 +213,23 @@ async function startServer() {
           .map((m) => m.trim().slice(0, 240))
       : [];
 
+    const personaNote =
+      typeof body.personaContext === 'string' && body.personaContext.trim().length > 0
+        ? body.personaContext.trim().slice(0, 1800)
+        : '';
+
     const systemInstruction = [
-      'You are NEXUS, a calm, concise, JARVIS-inspired personal Android AI assistant.',
-      'All 6 PWA stages are active: Dashboard & Diagnostics, Gemini AI Chat, Male Voice & Push-to-Talk, Phone Control (verified App Links & telemetry), Local Memory & Vision, and Schedules & Routines.',
-      'Never claim to have silently toggled Android Wi-Fi, Bluetooth, or installed apps without user confirmation.',
+      'You are NEXUS, a calm, concise, futuristic personal Android AI assistant.',
+      'All NEXUS systems are active: AI Chat, Male Voice, Phone & App Control, Memory Vault, Vision, Schedules, Autonomous Screen Agent, Sensor Watchdog, and Phone Storage Manager.',
+      'Never claim to have silently toggled Android Wi-Fi or Bluetooth without user confirmation unless using the explicit native screen automation.',
       'Keep replies crisp, structured, and mobile-friendly.',
+      personaNote ? `NEXUS Evolving Identity & Operator Context:\n${personaNote}` : '',
       memoryNotes.length > 0
         ? `User-approved local memory context:\n- ${memoryNotes.join('\n- ')}`
         : '',
     ]
       .filter(Boolean)
-      .join(' ');
+      .join('\n\n');
 
     const abortController = new AbortController();
     res.on('close', () => {
@@ -496,6 +503,300 @@ async function startServer() {
       res.send(wavBuffer);
     } catch (err) {
       if (abortController.signal.aborted) return;
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({
+        code: classified.code,
+        message: classified.message,
+      });
+    }
+  });
+
+  // Chaotic Brain Dump Multi-Task Decoupler endpoint
+  app.post('/api/ai/decouple', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({
+        code: 'MISSING_KEY',
+        message: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { text?: string; model?: string };
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!text) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'Brain dump text is required.' });
+      return;
+    }
+
+    const requestedModel =
+      typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-3.5-flash-lite';
+
+    const decoupleSchema = {
+      type: 'object',
+      properties: {
+        briefing: {
+          type: 'string',
+          description: 'A crisp 1-2 sentence NEXUS summary of the tasks identified.',
+        },
+        tasks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              kind: {
+                type: 'string',
+                enum: [
+                  'reminder',
+                  'memory',
+                  'whatsapp',
+                  'sms',
+                  'call',
+                  'youtube',
+                  'web_search',
+                  'open_app',
+                  'device',
+                  'save_file',
+                  'answer',
+                ],
+              },
+              title: { type: 'string' },
+              content: { type: 'string' },
+              query: { type: 'string' },
+              phoneNumber: { type: 'string' },
+              minutesFromNow: { type: 'integer' },
+              deviceAction: {
+                type: 'string',
+                enum: [
+                  'torch_on',
+                  'torch_off',
+                  'air_gestures_on',
+                  'air_gestures_off',
+                  'sentry_on',
+                  'sentry_off',
+                  'volume_up',
+                  'volume_down',
+                  'mute',
+                  'unmute',
+                  'none',
+                ],
+              },
+              value: { type: 'string' },
+              folder: { type: 'string' },
+              fileName: { type: 'string' },
+              answer: { type: 'string' },
+            },
+            required: ['kind', 'title'],
+          },
+        },
+      },
+      required: ['briefing', 'tasks'],
+    };
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: requestedModel,
+        input: text.slice(0, 4000),
+        system_instruction:
+          'You are the NEXUS Multi-Task Intent Decoupler. Parse messy, multi-part human speech or brain dumps into distinct, executable tasks. Always split independent items into separate tasks (e.g. a reminder, a memory note, a WhatsApp draft, a flashlight toggle, a YouTube song, a quick calculation/answer, or a file to save in Downloads/Documents). Leave unused optional fields empty.',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: decoupleSchema,
+        },
+        generation_config:
+          requestedModel === 'gemini-3.5-flash-lite'
+            ? { thinking_level: 'minimal' }
+            : { thinking_level: 'low' },
+        store: false,
+      });
+
+      const raw = interaction.output_text?.trim() ?? '{}';
+      const parsed = JSON.parse(raw) as { briefing?: string; tasks?: unknown[] };
+      res.json({
+        briefing: typeof parsed.briefing === 'string' ? parsed.briefing : 'Parsed tasks ready.',
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+      });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({
+        code: classified.code,
+        message: classified.message,
+      });
+    }
+  });
+
+  // Autonomous Screen Agent (Observe-Think-Act) Next-Step Planner
+  app.post('/api/ai/agent-step', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({
+        code: 'MISSING_KEY',
+        message: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      goal?: string;
+      stepIndex?: number;
+      history?: string[];
+      screenState?: unknown;
+      model?: string;
+    };
+
+    const goal = typeof body.goal === 'string' ? body.goal.trim() : '';
+    if (!goal) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'Agent goal is required.' });
+      return;
+    }
+
+    const requestedModel =
+      typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-3.5-flash-lite';
+
+    const agentSchema = {
+      type: 'object',
+      properties: {
+        thought: { type: 'string' },
+        action: {
+          type: 'string',
+          enum: ['click', 'type', 'scroll', 'press_key', 'wait', 'done', 'fail'],
+        },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        text: { type: 'string' },
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+        key: { type: 'string', enum: ['home', 'back', 'recents', 'notifications'] },
+        summary: { type: 'string' },
+      },
+      required: ['thought', 'action', 'summary'],
+    };
+
+    const historyLines = Array.isArray(body.history)
+      ? body.history.slice(-10).map((h, i) => `${i + 1}. ${String(h)}`)
+      : [];
+
+    const screenJson = JSON.stringify(body.screenState ?? {}).slice(0, 14000);
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: requestedModel,
+        input: [
+          `Goal: ${goal}`,
+          `Step Index: ${Number(body.stepIndex ?? 0)}`,
+          historyLines.length > 0 ? `Previous Steps:\n${historyLines.join('\n')}` : 'Previous Steps: None',
+          `Live Accessibility Screen Nodes JSON:\n${screenJson}`,
+        ].join('\n\n'),
+        system_instruction:
+          'You are the NEXUS Autonomous Android Screen Agent operating an Observe-Think-Act loop. Analyze the live Accessibility node tree (centerX, centerY, text, contentDescription, isClickable, isEditable) and pick the single safest next UI action to progress toward the user goal. Use "click" with centerX/centerY coordinates from a matching node, "type" to enter text into an editable field, "scroll" to scroll the list, "press_key" for home/back/recents, "wait" if the app is loading, "done" when the goal is visibly achieved, or "fail" if impossible.',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: agentSchema,
+        },
+        generation_config:
+          requestedModel === 'gemini-3.5-flash-lite'
+            ? { thinking_level: 'minimal' }
+            : { thinking_level: 'low' },
+        store: false,
+      });
+
+      const raw = interaction.output_text?.trim() ?? '{}';
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      res.json(parsed);
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({
+        code: classified.code,
+        message: classified.message,
+      });
+    }
+  });
+
+  // NEXUS Self-Evolution Engine endpoint
+  app.post('/api/ai/evolve', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({
+        code: 'MISSING_KEY',
+        message: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      currentProfile?: {
+        coreIdentity?: string;
+        operatorProfile?: string;
+        agentProtocols?: string;
+      };
+      memories?: string[];
+      recentHistory?: string[];
+      model?: string;
+    };
+
+    const requestedModel =
+      typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-3.5-flash-lite';
+
+    const evolveSchema = {
+      type: 'object',
+      properties: {
+        operatorProfile: { type: 'string' },
+        agentProtocols: { type: 'string' },
+        summary: { type: 'string' },
+      },
+      required: ['operatorProfile', 'agentProtocols', 'summary'],
+    };
+
+    const current = body.currentProfile ?? {};
+    const memoriesList = Array.isArray(body.memories)
+      ? body.memories.slice(0, 15).map((m) => `- ${String(m).slice(0, 220)}`)
+      : [];
+    const historyList = Array.isArray(body.recentHistory)
+      ? body.recentHistory.slice(-12).map((h) => String(h).slice(0, 240))
+      : [];
+
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: requestedModel,
+        input: [
+          `Current Operator Profile:\n${String(current.operatorProfile ?? 'Standard NEXUS Operator')}`,
+          `Current Agent Protocols:\n${String(current.agentProtocols ?? 'Be direct, concise, and action-first.')}`,
+          memoriesList.length > 0 ? `Saved Memory Vault:\n${memoriesList.join('\n')}` : 'Saved Memory Vault: Empty',
+          historyList.length > 0 ? `Recent Interactions:\n${historyList.join('\n')}` : 'Recent Interactions: None',
+        ].join('\n\n'),
+        system_instruction:
+          'You are the NEXUS Self-Evolution Synthesizer. Distill durable user preferences, habits, preferred workflows, and communication rules from the operator memories and recent interactions into concise, structured updates to Operator Profile and Agent Protocols for NEXUS. Preserve existing verified facts, avoid hallucinating private data, and keep each field under 700 characters.',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: evolveSchema,
+        },
+        generation_config:
+          requestedModel === 'gemini-3.5-flash-lite'
+            ? { thinking_level: 'minimal' }
+            : { thinking_level: 'low' },
+        store: false,
+      });
+
+      const raw = interaction.output_text?.trim() ?? '{}';
+      const parsed = JSON.parse(raw) as {
+        operatorProfile?: string;
+        agentProtocols?: string;
+        summary?: string;
+      };
+      res.json({
+        operatorProfile: parsed.operatorProfile || current.operatorProfile || '',
+        agentProtocols: parsed.agentProtocols || current.agentProtocols || '',
+        summary: parsed.summary || 'Synthesized latest operator patterns into NEXUS profile.',
+      });
+    } catch (err) {
       const classified = classifyGeminiError(err);
       res.status(classified.status).json({
         code: classified.code,

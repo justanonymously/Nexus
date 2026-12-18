@@ -169,15 +169,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   key={presetId}
                   type="button"
                   onClick={() => onUpdateSettings({ accentPreset: presetId })}
-                  className={`flex min-h-[44px] items-center gap-3 rounded-xl border px-3.5 py-2 text-left text-xs font-medium transition-colors ${
+                  className={`flex min-h-[44px] items-center gap-3 rounded-lg border px-3.5 py-2 text-left text-xs font-medium transition-colors ${
                     active
-                      ? 'border-sky-400/60 bg-sky-500/15 text-slate-100'
-                      : 'border-slate-800 bg-[#060B16]/70 text-slate-300 hover:border-slate-700'
+                      ? 'border-cyan-400/65 bg-cyan-500/15 text-slate-50'
+                      : 'border-cyan-400/15 bg-[#030712]/80 text-slate-300 hover:border-cyan-400/40'
                   }`}
                 >
                   <span
-                    className="h-4 w-4 rounded-full shrink-0"
-                    style={{ backgroundColor: preset.primary }}
+                    className="h-4 w-4 rounded-full shrink-0 border border-white/20"
+                    style={{
+                      background: `linear-gradient(135deg, ${preset.primary} 55%, ${preset.amber} 55%)`,
+                    }}
                   />
                   <span>{preset.name}</span>
                 </button>

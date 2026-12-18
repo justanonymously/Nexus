@@ -157,3 +157,174 @@ export interface RoutineExecutionLog {
   summary: string;
 }
 
+export interface ChargingTelemetry {
+  isCharging: boolean;
+  batteryLevel: number;
+  voltageMv: number;
+  temperatureC: number;
+  currentMa: number;
+  chargeType: string;
+  wattage: number;
+  timestamp: number;
+}
+
+export interface SystemDiagnostics extends ChargingTelemetry {
+  androidVersion: string;
+  manufacturer: string;
+  model: string;
+  device: string;
+  totalRamMb: number;
+  availRamMb: number;
+  usedRamMb: number;
+  totalRomGb: number;
+  freeRomGb: number;
+  usedRomGb: number;
+}
+
+export interface AppUsageStat {
+  name: string;
+  packageName: string;
+  minutes: number;
+  formatted: string;
+}
+
+export interface InboxMessage {
+  id: string;
+  title: string;
+  text: string;
+  timestamp: number;
+  isRead?: boolean;
+  package: string;
+}
+
+export interface ArpDevice {
+  ip: string;
+  mac: string;
+  device: string;
+}
+
+export interface StorageFileEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  lastModified: number;
+}
+
+export interface ScreenNodeInfo {
+  index: number;
+  text: string;
+  contentDescription: string;
+  className: string;
+  viewId: string;
+  isClickable: boolean;
+  isEditable: boolean;
+  isScrollable: boolean;
+  isCheckable: boolean;
+  isEnabled: boolean;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  centerX: number;
+  centerY: number;
+}
+
+export interface ScreenDump {
+  packageName?: string;
+  screenWidth?: number;
+  screenHeight?: number;
+  error?: string;
+  nodes: ScreenNodeInfo[];
+}
+
+export interface AgentStepDecision {
+  thought: string;
+  action: 'click' | 'type' | 'scroll' | 'press_key' | 'wait' | 'done' | 'fail';
+  x?: number;
+  y?: number;
+  text?: string;
+  direction?: 'up' | 'down' | 'left' | 'right';
+  key?: 'home' | 'back' | 'recents' | 'notifications';
+  summary: string;
+}
+
+export interface MacroRecordedStep {
+  type: 'click' | 'type' | 'scroll';
+  label?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  direction?: 'up' | 'down' | 'left' | 'right';
+  packageName?: string;
+  viewId?: string;
+  timestamp?: number;
+}
+
+export interface NexusMacro {
+  id: string;
+  name: string;
+  createdAt: string;
+  steps: MacroRecordedStep[];
+}
+
+export interface NexusProfile {
+  coreIdentity: string;
+  operatorProfile: string;
+  agentProtocols: string;
+  lastEvolvedAt?: string;
+}
+
+export type DecoupledTaskKind =
+  | 'reminder'
+  | 'memory'
+  | 'whatsapp'
+  | 'sms'
+  | 'call'
+  | 'youtube'
+  | 'web_search'
+  | 'open_app'
+  | 'device'
+  | 'save_file'
+  | 'answer';
+
+export interface DecoupledTask {
+  kind: DecoupledTaskKind;
+  title: string;
+  content?: string;
+  query?: string;
+  phoneNumber?: string;
+  minutesFromNow?: number;
+  deviceAction?:
+    | 'torch_on'
+    | 'torch_off'
+    | 'air_gestures_on'
+    | 'air_gestures_off'
+    | 'sentry_on'
+    | 'sentry_off'
+    | 'volume_up'
+    | 'volume_down'
+    | 'mute'
+    | 'unmute'
+    | 'none';
+  value?: string;
+  folder?: string;
+  fileName?: string;
+  answer?: string;
+}
+
+export interface AirGestureEventData {
+  gesture: 'wave' | 'double_wave' | 'palm_hover' | string;
+  durationMs: number;
+  action: string;
+  timestamp: number;
+}
+
+export interface SentryBreachEventData {
+  timestamp: number;
+  delta: number;
+  base64: string;
+  path: string;
+}
+
+

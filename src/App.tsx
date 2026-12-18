@@ -1,15 +1,20 @@
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BatteryCharging,
   Bell,
   Cpu,
+  Hand,
   LayoutDashboard,
   Settings,
+  ShieldAlert,
   Smartphone,
   Terminal,
   X,
 } from 'lucide-react';
 import { AppControlView } from './components/AppControlView';
 import { AutomationView } from './components/AutomationView';
+import { BrainDumpModal } from './components/BrainDumpModal';
+import { CodeBlackOverlay } from './components/CodeBlackOverlay';
 import { CommandDock, type CommandEntry } from './components/CommandDock';
 import { DeveloperConsole } from './components/DeveloperConsole';
 import { HeaderBar } from './components/HeaderBar';
@@ -30,10 +35,15 @@ import {
   cancelNativeAlarm,
   isNativeAndroidApk,
   openNativeAccessibilitySettings,
+  openNotificationListenerSettingsNative,
+  openStorageManageSettingsNative,
+  openUsageStatsSettingsNative,
   requestNativeOverlayPermission,
   requestNativeRuntimePermission,
   requestNativeWriteSettingsPermission,
   scheduleNativeAlarm,
+  stopSentryModeNative,
+  subscribeNativeEvents,
 } from './core/nativeBridge';
 import {
   applyThemeVariables,
@@ -42,21 +52,29 @@ import {
   saveSettings,
 } from './core/settingsStore';
 import type {
+  AirGestureEventData,
   AssistantState,
   AutomationRoutine,
+  ChargingTelemetry,
   DeviceTelemetry,
   DiagnosticLogEntry,
   MemoryCategory,
   MemoryEntry,
   ModuleId,
   NavSection,
+  NexusProfile,
   NexusSettings,
   PermissionSnapshot,
   RepeatRule,
   RoutineExecutionLog,
   ScheduleReminder,
+  SentryBreachEventData,
   SystemStatusResponse,
 } from './core/types';
+import {
+  loadNexusProfile,
+  saveNexusProfile,
+} from './modules/ai/nexusAdvancedService';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   BUILTIN_ANDROID_SHORTCUTS,
@@ -203,15 +221,23 @@ export default function App() {
     createLogEntry(
       'info',
       'NEXUS',
-      'Stages 1–6 active: AI, Male Voice, Phone Control, Memory, Vision, Schedules & Routines initialized.'
+      'NEXUS Core active: AI, Male Voice, Phone Control, Autonomous Agent, Macros, Sensor Watchdog & Memory initialized.'
     ),
   ]);
+
+  const [nexusProfile, setNexusProfile] = useState<NexusProfile>(() => loadNexusProfile());
+  const [codeBlackOpen, setCodeBlackOpen] = useState(false);
+  const [brainDumpOpen, setBrainDumpOpen] = useState(false);
+  const [brainDumpInitialText, setBrainDumpInitialText] = useState('');
+  const [chargingBanner, setChargingBanner] = useState<ChargingTelemetry | null>(null);
+  const [airGestureToast, setAirGestureToast] = useState<string | null>(null);
+  const [sentryBreach, setSentryBreach] = useState<SentryBreachEventData | null>(null);
 
   const [commandHistory, setCommandHistory] = useState<CommandEntry[]>(() => [
     {
       id: 'welcome-1',
       role: 'nexus',
-      text: 'NEXUS is online with all 6 stages active. Speak or type to chat, open apps ("open YouTube"), save memories ("remember that ..."), or set reminders ("remind me in 10 minutes to ...").',
+      text: 'NEXUS is online. Speak or type to chat, run Autonomous Screen Agent ("agent: ..."), Brain Dump multiple tasks at once, read SMS/Emails, arm Air Gestures or Sentry Watchdog, or control any phone app.',
       timestamp: new Date().toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
@@ -289,6 +315,40 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [activeNav]);
 
+  // Native hardware & sensor events listener (Power telemetry, Air gestures, Sentry breaches)
+  useEffect(() => {
+    let toastTimer: number | null = null;
+    const unsubscribe = subscribeNativeEvents((eventType, raw) => {
+      if (eventType === 'power_connected') {
+        const telemetryData = raw as unknown as ChargingTelemetry;
+        setChargingBanner(telemetryData);
+        appendLog(
+          'info',
+          'PowerHUD',
+          `Charger connected: ${telemetryData.chargeType} · ${telemetryData.wattage}W (${telemetryData.batteryLevel}%)`
+        );
+      } else if (eventType === 'power_disconnected') {
+        setChargingBanner(null);
+        appendLog('info', 'PowerHUD', 'External power disconnected.');
+      } else if (eventType === 'air_gesture') {
+        const ev = raw as unknown as AirGestureEventData;
+        const msg = `Air Gesture [${ev.gesture}] → ${ev.action}`;
+        setAirGestureToast(msg);
+        appendLog('info', 'AirGestures', msg);
+        if (toastTimer) window.clearTimeout(toastTimer);
+        toastTimer = window.setTimeout(() => setAirGestureToast(null), 3200);
+      } else if (eventType === 'sentry_breach') {
+        const breach = raw as unknown as SentryBreachEventData;
+        setSentryBreach(breach);
+        appendLog('warn', 'Sentry', `Unauthorized movement detected (Δ${breach.delta?.toFixed?.(2) ?? ''}).`);
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (toastTimer) window.clearTimeout(toastTimer);
+    };
+  }, [appendLog]);
+
   // Stage 6 live reminder checker (every 12 seconds while NEXUS is active)
   useEffect(() => {
     const checkDue = () => {
@@ -354,6 +414,12 @@ export default function App() {
     settings.ttsRate,
     settings.voiceProfile,
   ]);
+
+  const handleUpdateNexusProfile = (nextProfile: NexusProfile) => {
+    setNexusProfile(nextProfile);
+    saveNexusProfile(nextProfile);
+    appendLog('info', 'SelfEvolution', 'Updated NEXUS evolving identity & protocols.');
+  };
 
   const handleUpdateSettings = (partial: Partial<NexusSettings>) => {
     setSettings((prev) => ({ ...prev, ...partial }));
@@ -551,12 +617,23 @@ export default function App() {
       } else if (permissionId === 'write_settings' && isNativeAndroidApk()) {
         requestNativeWriteSettingsPermission();
         appendLog('info', 'Permissions', 'Opened Android Modify System Settings permission.');
+      } else if (permissionId === 'notification_listener' && isNativeAndroidApk()) {
+        openNotificationListenerSettingsNative();
+        appendLog('info', 'Permissions', 'Opened Android Notification Listener settings.');
+      } else if (permissionId === 'usage_stats' && isNativeAndroidApk()) {
+        openUsageStatsSettingsNative();
+        appendLog('info', 'Permissions', 'Opened Android Usage Access settings.');
+      } else if (permissionId === 'manage_storage' && isNativeAndroidApk()) {
+        openStorageManageSettingsNative();
+        appendLog('info', 'Permissions', 'Opened Android All Files Access settings.');
       } else if (
         isNativeAndroidApk() &&
         (permissionId === 'microphone' ||
           permissionId === 'camera' ||
           permissionId === 'notifications' ||
-          permissionId === 'call')
+          permissionId === 'call' ||
+          permissionId === 'read_sms' ||
+          permissionId === 'read_contacts')
       ) {
         const alreadyGranted = requestNativeRuntimePermission(permissionId);
         appendLog(
@@ -589,13 +666,13 @@ export default function App() {
   const activeReminderCount = reminders.filter((r) => !r.completed).length;
 
   return (
-    <div className="min-h-screen bg-[#060B16] text-slate-100 flex flex-col">
-      {/* Subtle atmospheric radial depth */}
+    <div className="hud-grid-backdrop min-h-screen bg-[#040812] text-slate-100 flex flex-col">
+      {/* Subtle tactical visor atmospheric radial depth */}
       <div
         className="pointer-events-none fixed inset-0 z-0"
         style={{
           background:
-            'radial-gradient(circle at 50% 0%, rgba(37, 99, 235, 0.14) 0%, rgba(6, 11, 22, 0) 58%)',
+            'radial-gradient(circle at 50% 0%, rgba(0, 212, 255, 0.14) 0%, rgba(245, 158, 11, 0.04) 28%, rgba(4, 8, 18, 0) 62%)',
         }}
         aria-hidden="true"
       />
@@ -608,12 +685,12 @@ export default function App() {
       />
 
       <div className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 gap-6 px-4 pt-5 pb-24 sm:px-6 lg:pb-8">
-        {/* Desktop Sidebar Navigation */}
+        {/* Desktop Tactical Cockpit Navigation */}
         <aside
           aria-label="Primary Navigation"
           className="hidden lg:flex lg:w-60 lg:shrink-0 lg:flex-col lg:gap-1.5"
         >
-          <div className="nexus-panel sticky top-20 rounded-2xl p-3 space-y-1">
+          <div className="nexus-panel sticky top-20 rounded-xl p-3 space-y-1.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeNav === item.id;
@@ -622,20 +699,28 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveNav(item.id)}
-                  className={`flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                  className={`flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                     active
-                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/35'
-                      : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-100 border border-transparent'
+                      ? 'bg-cyan-500/18 text-cyan-50 border border-cyan-400/55 shadow-[inset_0_0_12px_rgba(0,212,255,0.16)]'
+                      : 'text-slate-400 hover:bg-slate-800/45 hover:text-slate-100 border border-transparent'
                   }`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{item.label}</span>
+                  <span
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border ${
+                      active
+                        ? 'border-amber-400/75 bg-amber-500/15 text-amber-200'
+                        : 'border-cyan-400/25 bg-[#030712]/70 text-cyan-300/80'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  </span>
+                  <span className="font-display tracking-wide">{item.label}</span>
                 </button>
               );
             })}
 
-            <div className="mt-4 border-t border-slate-800/80 pt-3 px-2 text-[11px] leading-relaxed text-slate-400">
-              <p className="font-medium text-slate-300">Stages 1–6 Complete</p>
+            <div className="mt-4 border-t border-cyan-400/15 pt-3 px-2 text-[11px] leading-relaxed text-slate-400">
+              <p className="font-display font-semibold text-cyan-200">NEXUS Cockpit</p>
               <p className="mt-0.5">AI · Voice · Phone · Vision · Memory · Routines</p>
             </div>
           </div>
@@ -643,22 +728,70 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="min-w-0 flex-1 space-y-6">
+          {/* Charging Telemetry HUD Banner */}
+          {chargingBanner && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/50 bg-amber-500/12 px-4 py-3 text-xs text-amber-100"
+              role="status"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <BatteryCharging className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="font-semibold">
+                    Charging Telemetry: {chargingBanner.wattage}W · {chargingBanner.batteryLevel}% ({chargingBanner.chargeType})
+                  </p>
+                  <p className="font-mono-tabular text-amber-200/85">
+                    {chargingBanner.voltageMv} mV · {chargingBanner.currentMa} mA · {chargingBanner.temperatureC}°C
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChargingBanner(null)}
+                aria-label="Dismiss charging telemetry"
+                className="text-amber-200 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Air Gesture Live Feedback Toast */}
+          {airGestureToast && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-4 py-2 text-xs text-cyan-100"
+              role="status"
+            >
+              <div className="flex items-center gap-2">
+                <Hand className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+                <span>{airGestureToast}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAirGestureToast(null)}
+                aria-label="Dismiss gesture toast"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Live Due Reminder Alert Banner */}
           {dueAlerts.length > 0 && (
             <div className="space-y-2" role="status">
               {dueAlerts.map((alert) => (
                 <div
                   key={alert.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-400/45 bg-sky-500/15 px-4 py-3 text-xs text-sky-100"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-4 py-3 text-xs text-cyan-100"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Bell className="h-4 w-4 shrink-0 text-sky-300" aria-hidden="true" />
+                    <Bell className="h-4 w-4 shrink-0 text-cyan-300" aria-hidden="true" />
                     <div className="min-w-0">
                       <p className="font-semibold truncate">
                         Reminder Due: {alert.title}
                       </p>
                       {alert.note && (
-                        <p className="text-sky-200/80 truncate">{alert.note}</p>
+                        <p className="text-cyan-200/80 truncate">{alert.note}</p>
                       )}
                     </div>
                   </div>
@@ -666,14 +799,14 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleSnoozeReminder(alert.id, 10)}
-                      className="min-h-[34px] rounded-lg border border-sky-300/40 px-2.5 text-[11px] font-medium hover:bg-sky-500/20"
+                      className="min-h-[34px] rounded-lg border border-cyan-300/40 px-2.5 text-[11px] font-medium hover:bg-cyan-500/20"
                     >
                       Snooze 10m
                     </button>
                     <button
                       type="button"
                       onClick={() => handleToggleReminderComplete(alert.id)}
-                      className="min-h-[34px] rounded-lg bg-sky-400 px-3 text-[11px] font-semibold text-slate-950 hover:bg-sky-300"
+                      className="min-h-[34px] rounded-lg bg-amber-400 px-3 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
                     >
                       Complete
                     </button>
@@ -683,7 +816,7 @@ export default function App() {
                         setDueAlerts((prev) => prev.filter((a) => a.id !== alert.id))
                       }
                       aria-label="Dismiss reminder alert"
-                      className="text-sky-200 hover:text-white"
+                      className="text-cyan-200 hover:text-white"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -704,6 +837,9 @@ export default function App() {
                   <NexusCoreOrb
                     state={coreState}
                     density={settings.coreDensity}
+                    batteryLevel={telemetry?.batteryLevel ?? null}
+                    batteryCharging={telemetry?.batteryCharging ?? null}
+                    isOnline={isOnline}
                     onCycleState={(next) => {
                       setCoreState(next);
                       appendLog('info', 'CoreOrb', `Previewed core state: ${next}`);
@@ -728,6 +864,7 @@ export default function App() {
                     requireConfirmationForActions={settings.requireConfirmationForActions}
                     shareMemoryWithAI={settings.shareMemoryWithAI}
                     memoryContext={memoryContext}
+                    nexusProfile={nexusProfile}
                     history={commandHistory}
                     onSetCoreState={setCoreState}
                     onSetHistory={setCommandHistory}
@@ -742,6 +879,12 @@ export default function App() {
                     onAddQuickReminder={(title, dueAt, repeat) =>
                       handleAddReminder(title, dueAt, repeat)
                     }
+                    onUpdateNexusProfile={handleUpdateNexusProfile}
+                    onOpenBrainDump={(initial) => {
+                      setBrainDumpInitialText(initial ?? '');
+                      setBrainDumpOpen(true);
+                    }}
+                    onTriggerCodeBlack={() => setCodeBlackOpen(true)}
                     onNavigate={handleNavigate}
                     onLogEvent={appendLog}
                   />
@@ -772,6 +915,7 @@ export default function App() {
               requireConfirmation={settings.requireConfirmationForActions}
               onAddCustomShortcut={handleAddCustomShortcut}
               onRemoveCustomShortcut={handleRemoveCustomShortcut}
+              onTriggerCodeBlack={() => setCodeBlackOpen(true)}
               onLogEvent={appendLog}
             />
           )}
@@ -779,7 +923,7 @@ export default function App() {
           {activeNav === 'modules' && (
             <div className="space-y-4">
               <div
-                className="flex flex-wrap gap-1.5 rounded-2xl border border-slate-800/80 bg-[#060B16]/75 p-1.5"
+                className="flex flex-wrap gap-1.5 rounded-xl border border-cyan-400/25 bg-[#030712]/90 p-1.5"
                 role="tablist"
                 aria-label="NEXUS Module Workspaces"
               >
@@ -792,9 +936,9 @@ export default function App() {
                       role="tab"
                       aria-selected={active}
                       onClick={() => setModuleTab(tab.id)}
-                      className={`min-h-[40px] flex-1 rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`min-h-[40px] flex-1 rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap ${
                         active
-                          ? 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
+                          ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/55'
                           : 'text-slate-400 hover:text-slate-200 border border-transparent'
                       }`}
                     >
@@ -831,9 +975,13 @@ export default function App() {
                   memories={memories}
                   storageBackend={memoryBackend}
                   shareMemoryWithAI={settings.shareMemoryWithAI}
+                  nexusProfile={nexusProfile}
+                  selectedModel={settings.selectedModel}
+                  recentHistoryText={commandHistory.slice(-10).map((c) => `${c.role}: ${c.text}`)}
                   onToggleShareMemory={(enabled) =>
                     handleUpdateSettings({ shareMemoryWithAI: enabled })
                   }
+                  onUpdateNexusProfile={handleUpdateNexusProfile}
                   onAddMemory={handleAddMemory}
                   onUpdateMemory={handleUpdateMemory}
                   onDeleteMemory={handleDeleteMemory}
@@ -922,10 +1070,10 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Thumb-Zone Bottom Tab Bar */}
+      {/* Mobile Rotary Dial Bottom Tab Bar */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-800/90 bg-[#060B16]/92 backdrop-blur-md pb-safe lg:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-cyan-400/30 bg-[#040812]/94 backdrop-blur-md pb-safe lg:hidden"
       >
         <div className="mx-auto grid h-16 max-w-lg grid-cols-5 items-center">
           {NAV_ITEMS.map((item) => {
@@ -936,17 +1084,127 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveNav(item.id)}
-                className={`flex min-h-[48px] flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
-                  active ? 'text-sky-300' : 'text-slate-400 hover:text-slate-200'
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+                  active ? 'text-amber-200' : 'text-slate-400 hover:text-cyan-200'
                 }`}
               >
-                <Icon className="h-5 w-5" aria-hidden="true" />
-                <span className="whitespace-nowrap">{item.label}</span>
+                <span
+                  className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
+                    active
+                      ? 'border-amber-400/80 bg-amber-500/20 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.32)]'
+                      : 'border-cyan-400/30 bg-cyan-500/8 text-cyan-300'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <span className="font-display whitespace-nowrap">{item.label}</span>
               </button>
             );
           })}
         </div>
       </nav>
+
+      {/* Brain Dump Multi-Tasker Modal */}
+      <BrainDumpModal
+        open={brainDumpOpen}
+        initialText={brainDumpInitialText}
+        selectedModel={settings.selectedModel}
+        speechLanguage={settings.speechLanguage}
+        onClose={() => setBrainDumpOpen(false)}
+        onSaveMemory={(title, content, category) =>
+          handleAddMemory(title, content, category, false)
+        }
+        onAddQuickReminder={(title, dueAt, repeat) =>
+          handleAddReminder(title, dueAt, repeat)
+        }
+        onReportSummary={(summaryText) => {
+          setCommandHistory((prev) => [
+            ...prev,
+            {
+              id: `bd-${Date.now()}`,
+              role: 'nexus',
+              text: summaryText,
+              timestamp: new Date().toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+              }),
+            },
+          ]);
+        }}
+        onLogEvent={appendLog}
+      />
+
+      {/* Sentry Security Breach Photo Alert Modal */}
+      {sentryBreach && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sentry Watchdog Security Breach"
+          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <div className="nexus-panel w-full max-w-md rounded-2xl border border-amber-400/50 p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-5 w-5 text-amber-400" aria-hidden="true" />
+                <h3 className="font-display text-base font-semibold text-amber-100">
+                  NEXUS Sentry Movement Alert
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSentryBreach(null)}
+                aria-label="Close sentry alert"
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-300">
+              Motion impulse detected at {new Date(sentryBreach.timestamp).toLocaleTimeString()} (Δ
+              {sentryBreach.delta.toFixed(2)} m/s²).
+            </p>
+            {sentryBreach.base64 ? (
+              <img
+                src={`data:image/jpeg;base64,${sentryBreach.base64}`}
+                alt="Sentry front camera capture"
+                className="w-full max-h-64 rounded-xl border border-slate-700 object-cover"
+              />
+            ) : (
+              <div className="rounded-xl border border-slate-800 bg-[#060B16] p-3 text-xs text-slate-400">
+                Front camera snapshot unavailable (grant Camera permission to enable silent captures).
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  stopSentryModeNative();
+                  setSentryBreach(null);
+                  appendLog('info', 'Sentry', 'Sentry Watchdog disarmed from breach alert.');
+                }}
+                className="min-h-[40px] rounded-xl border border-amber-400/40 bg-amber-500/20 px-4 text-xs font-semibold text-amber-100"
+              >
+                Disarm Sentry
+              </button>
+              <button
+                type="button"
+                onClick={() => setSentryBreach(null)}
+                className="min-h-[40px] rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950"
+              >
+                Acknowledge
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Code Black Deceptive Lockout Overlay */}
+      <CodeBlackOverlay
+        open={codeBlackOpen}
+        onUnlock={() => setCodeBlackOpen(false)}
+        onLogEvent={appendLog}
+      />
     </div>
   );
 }

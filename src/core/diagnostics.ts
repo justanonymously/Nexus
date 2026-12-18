@@ -4,9 +4,12 @@ import {
   canWriteNativeSettings,
   getNativeDeviceInfo,
   hasNativeRuntimePermission,
+  hasStorageManagePermissionNative,
+  hasUsageStatsPermissionNative,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
   isNativeTtsAvailable,
+  isNotificationListenerEnabledNative,
 } from './nativeBridge';
 import type {
   DeviceTelemetry,
@@ -223,6 +226,54 @@ export async function probePermissions(): Promise<PermissionSnapshot[]> {
           : 'prompt'
         : 'native-only',
       requiredFor: 'Direct screen brightness & system display control',
+      canTestInBrowser: nativeActive,
+    },
+    {
+      id: 'notification_listener',
+      label: 'Email & Notification Inbox',
+      androidEquivalent: 'BIND_NOTIFICATION_LISTENER_SERVICE',
+      state: nativeActive
+        ? isNotificationListenerEnabledNative()
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Live Gmail, Outlook & message notification reader',
+      canTestInBrowser: nativeActive,
+    },
+    {
+      id: 'read_sms',
+      label: 'SMS Inbox Access',
+      androidEquivalent: 'android.permission.READ_SMS',
+      state: nativeActive
+        ? hasNativeRuntimePermission('read_sms')
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Read incoming SMS texts & OTP alerts directly',
+      canTestInBrowser: nativeActive,
+    },
+    {
+      id: 'usage_stats',
+      label: 'App Usage & Screen Time',
+      androidEquivalent: 'android.permission.PACKAGE_USAGE_STATS',
+      state: nativeActive
+        ? hasUsageStatsPermissionNative()
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Daily screen time & most-used apps breakdown',
+      canTestInBrowser: nativeActive,
+    },
+    {
+      id: 'manage_storage',
+      label: 'Phone Storage Manager',
+      androidEquivalent: 'android.permission.MANAGE_EXTERNAL_STORAGE',
+      state: nativeActive
+        ? hasStorageManagePermissionNative()
+          ? 'granted'
+          : 'prompt'
+        : 'native-only',
+      requiredFor: 'Create, read & organize files in Downloads / Documents',
       canTestInBrowser: nativeActive,
     },
     {

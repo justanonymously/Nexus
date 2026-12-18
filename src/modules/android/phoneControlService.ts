@@ -292,6 +292,20 @@ export type MatchedPhoneCommand =
   | { type: 'tap-text'; query: string }
   | { type: 'type-text'; text: string; submit: boolean }
   | { type: 'read-screen' }
+  | { type: 'read-sms' }
+  | { type: 'read-emails' }
+  | { type: 'system-diagnostics' }
+  | { type: 'charging-telemetry' }
+  | { type: 'screen-time' }
+  | { type: 'network-audit' }
+  | { type: 'air-gestures'; enabled: boolean }
+  | { type: 'sentry-mode'; enabled: boolean }
+  | { type: 'code-black' }
+  | { type: 'self-evolve' }
+  | { type: 'brain-dump'; text?: string }
+  | { type: 'agent-goal'; goal: string }
+  | { type: 'storage-list'; folder: string }
+  | { type: 'storage-save'; folder: string; fileName: string; content: string }
   | { type: 'system-settings'; screen: SystemSettingsScreen; label: string }
   | { type: 'native-restricted'; requestedName: string; reason: string };
 
@@ -302,6 +316,116 @@ export function matchStage4Command(
   const trimmed = rawText.trim();
   const lower = trimmed.toLowerCase();
   const nativeMode = isNativeAndroidApk();
+
+  // 0. Security, Sensors, Inbox, Diagnostics, Storage, Screen Agent & Brain Dump
+  if (
+    lower === 'code black' ||
+    /\b(?:initiate|activate|enable|start|trigger)\s+(?:code\s*black|lockdown|security\s+lockout)\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'code-black' };
+  }
+
+  if (/\b(?:air\s*gestures?|zero\s*touch|wave\s*control)\b/.test(lower)) {
+    const off = /\b(?:off|disable|stop|disarm)\b/.test(lower);
+    return { type: 'air-gestures', enabled: !off };
+  }
+
+  if (/\b(?:sentry\s*mode|anti[\s-]*theft|watchdog|motion\s*guard)\b/.test(lower)) {
+    const off = /\b(?:off|disable|stop|disarm)\b/.test(lower);
+    return { type: 'sentry-mode', enabled: !off };
+  }
+
+  if (
+    /\b(?:read|check|show|get|open)\s+(?:my\s+)?(?:sms|text\s+messages?|texts|messages\s+inbox)\b/.test(
+      lower
+    ) ||
+    lower === 'read sms' ||
+    lower === 'check messages'
+  ) {
+    return { type: 'read-sms' };
+  }
+
+  if (
+    /\b(?:read|check|show|get)\s+(?:my\s+)?(?:emails?|gmail|inbox|unread\s+mails?)\b/.test(
+      lower
+    ) ||
+    lower === 'check email' ||
+    lower === 'read emails'
+  ) {
+    return { type: 'read-emails' };
+  }
+
+  if (
+    /\b(?:charging\s+(?:telemetry|speed|wattage|watts|stats)|charger\s+speed|voltage)\b/.test(lower)
+  ) {
+    return { type: 'charging-telemetry' };
+  }
+
+  if (
+    /\b(?:system\s+(?:diagnostics|specs|health|stats)|ram\s+(?:usage|status)|storage\s+(?:status|info|left))\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'system-diagnostics' };
+  }
+
+  if (
+    /\b(?:screen\s*time|app\s+usage|most\s+used\s+apps|usage\s+stats)\b/.test(lower)
+  ) {
+    return { type: 'screen-time' };
+  }
+
+  if (
+    /\b(?:network\s+(?:audit|scan|devices)|arp\s+table|scan\s+(?:wi-?fi|lan)|devices\s+on\s+wifi)\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'network-audit' };
+  }
+
+  if (
+    /\b(?:self[\s-]*evolve|evolve\s+(?:profile|nexus|memory)|update\s+operator\s+profile)\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'self-evolve' };
+  }
+
+  if (lower === 'brain dump' || lower === 'open brain dump') {
+    return { type: 'brain-dump' };
+  }
+  const brainDumpMatch = /^(?:brain\s*dump|multi\s*task)\s*:\s*(.+)$/i.exec(trimmed);
+  if (brainDumpMatch && brainDumpMatch[1].trim()) {
+    return { type: 'brain-dump', text: brainDumpMatch[1].trim() };
+  }
+
+  const agentMatch = /^(?:agent|auto|automate|autonomous)\s*:\s*(.+)$/i.exec(trimmed);
+  if (agentMatch && agentMatch[1].trim()) {
+    return { type: 'agent-goal', goal: agentMatch[1].trim() };
+  }
+
+  const listFilesMatch =
+    /^(?:list|show)\s+files(?:\s+in\s+(downloads?|documents?|pictures?|music|dcim))?$/i.exec(
+      lower
+    );
+  if (listFilesMatch) {
+    return { type: 'storage-list', folder: listFilesMatch[1] || 'downloads' };
+  }
+
+  const saveFileMatch =
+    /^(?:save|create|write)\s+file\s+([^\s]+)\s+(?:in\s+(downloads?|documents?)\s+)?(?:with\s+|:\s*)(.+)$/i.exec(
+      trimmed
+    );
+  if (saveFileMatch) {
+    return {
+      type: 'storage-save',
+      fileName: saveFileMatch[1].trim(),
+      folder: (saveFileMatch[2] || 'downloads').toLowerCase(),
+      content: saveFileMatch[3].trim(),
+    };
+  }
 
   // 1. Torch / Flashlight (flexible natural phrasing)
   if (/\b(?:torch|flashlight|flash\s*light)\b/.test(lower)) {

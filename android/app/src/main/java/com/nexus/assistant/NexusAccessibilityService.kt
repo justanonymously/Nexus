@@ -11,9 +11,17 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.ArrayDeque
 
 class NexusAccessibilityService : AccessibilityService() {
+
+    @Volatile
+    var isRecordingMacro: Boolean = false
+        private set
+
+    private val macroEvents = mutableListOf<Map<String, Any>>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -21,11 +29,72 @@ class NexusAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Active window inspection and gestures are executed on demand by user commands
+        if (!isRecordingMacro || event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg.isEmpty() || pkg == packageName) return
+
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val node = event.source
+                val rect = Rect()
+                node?.getBoundsInScreen(rect)
+                val text = event.text?.joinToString(" ")?.trim().orEmpty()
+                val desc = event.contentDescription?.toString()?.trim().orEmpty()
+                val label = text.ifEmpty { desc }
+                val viewId = node?.viewIdResourceName.orEmpty()
+
+                val item = mapOf<String, Any>(
+                    "type" to "click",
+                    "label" to label,
+                    "x" to rect.centerX(),
+                    "y" to rect.centerY(),
+                    "packageName" to pkg,
+                    "viewId" to viewId,
+                    "timestamp" to System.currentTimeMillis()
+                )
+                synchronized(macroEvents) {
+                    macroEvents.add(item)
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val text = event.text?.joinToString("") ?: ""
+                if (text.isNotEmpty()) {
+                    val item = mapOf<String, Any>(
+                        "type" to "type",
+                        "text" to text,
+                        "packageName" to pkg,
+                        "timestamp" to System.currentTimeMillis()
+                    )
+                    synchronized(macroEvents) {
+                        if (macroEvents.isNotEmpty() && macroEvents.last()["type"] == "type") {
+                            macroEvents[macroEvents.size - 1] = item
+                        } else {
+                            macroEvents.add(item)
+                        }
+                    }
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                val now = System.currentTimeMillis()
+                val item = mapOf<String, Any>(
+                    "type" to "scroll",
+                    "direction" to "down",
+                    "packageName" to pkg,
+                    "timestamp" to now
+                )
+                synchronized(macroEvents) {
+                    val last = macroEvents.lastOrNull()
+                    val lastTime = (last?.get("timestamp") as? Long) ?: 0L
+                    if (last?.get("type") != "scroll" || (now - lastTime > 600L)) {
+                        macroEvents.add(item)
+                    }
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {
-        // No continuous interruption cleanup needed
+        // Automation actions are driven explicitly by user requests
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -42,25 +111,64 @@ class NexusAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private fun dispatchTap(x: Float, y: Float, durationMs: Long = 90L): Boolean {
+    fun startMacroRecordingInternal() {
+        synchronized(macroEvents) {
+            macroEvents.clear()
+        }
+        isRecordingMacro = true
+    }
+
+    fun stopMacroRecordingJsonInternal(): String {
+        isRecordingMacro = false
+        val copy = synchronized(macroEvents) { ArrayList(macroEvents) }
+        val arr = JSONArray()
+        for (ev in copy) {
+            arr.put(JSONObject().apply {
+                for ((k, v) in ev) {
+                    put(k, v)
+                }
+            })
+        }
+        return arr.toString()
+    }
+
+    private fun getBestActiveRoot(preferForeign: Boolean = true): AccessibilityNodeInfo? {
+        val self = packageName
+        val active = rootInActiveWindow
+        if (!preferForeign) return active
+        if (active != null && active.packageName?.toString() != self) {
+            return active
+        }
+        val wins = try {
+            windows?.toList() ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val focused = wins.firstOrNull { (it.isActive || it.isFocused) && it.root?.packageName?.toString() != self }?.root
+        val foreign = wins.mapNotNull { it.root }.firstOrNull { it.packageName?.toString() != self }
+        return focused ?: foreign ?: active
+    }
+
+    private fun dispatchTap(x: Float, y: Float, durationMs: Long = 85L): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
     }
 
-    private fun dispatchSwipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 320L): Boolean {
+    private fun dispatchSwipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 340L): Boolean {
+        val clamped = durationMs.coerceIn(50L, 4000L)
         val path = Path().apply {
             moveTo(startX, startY)
             lineTo(endX, endY)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, clamped)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
     }
 
-    private fun collectAllNodes(): List<AccessibilityNodeInfo> {
-        val root = rootInActiveWindow ?: return emptyList()
+    private fun collectAllNodes(preferForeign: Boolean = true): List<AccessibilityNodeInfo> {
+        val root = getBestActiveRoot(preferForeign) ?: return emptyList()
         val list = mutableListOf<AccessibilityNodeInfo>()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
@@ -73,6 +181,58 @@ class NexusAccessibilityService : AccessibilityService() {
             }
         }
         return list
+    }
+
+    private fun dumpScreenJsonInternal(): String {
+        val root = getBestActiveRoot(preferForeign = true)
+        val dm = resources.displayMetrics
+        val outObj = JSONObject()
+        outObj.put("screenWidth", dm.widthPixels)
+        outObj.put("screenHeight", dm.heightPixels)
+        outObj.put("packageName", root?.packageName?.toString().orEmpty())
+
+        val nodesArr = JSONArray()
+        if (root != null) {
+            val allNodes = collectAllNodes(preferForeign = true)
+            var idx = 0
+            for (node in allNodes) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val viewId = node.viewIdResourceName.orEmpty()
+                val className = node.className?.toString().orEmpty()
+                val interactive = node.isClickable || node.isEditable || node.isScrollable ||
+                    node.isCheckable || node.isLongClickable
+                val hasLabel = text.isNotBlank() || desc.isNotBlank()
+                val onScreen = rect.width() > 0 && rect.height() > 0
+
+                if (node.isVisibleToUser && onScreen && (interactive || hasLabel)) {
+                    nodesArr.put(JSONObject().apply {
+                        put("index", idx)
+                        put("text", text.take(120))
+                        put("contentDescription", desc.take(120))
+                        put("className", className.substringAfterLast('.'))
+                        put("viewId", viewId.substringAfterLast('/'))
+                        put("isClickable", node.isClickable)
+                        put("isEditable", node.isEditable)
+                        put("isScrollable", node.isScrollable)
+                        put("isCheckable", node.isCheckable)
+                        put("isEnabled", node.isEnabled)
+                        put("left", rect.left)
+                        put("top", rect.top)
+                        put("right", rect.right)
+                        put("bottom", rect.bottom)
+                        put("centerX", rect.centerX())
+                        put("centerY", rect.centerY())
+                    })
+                    idx++
+                    if (idx >= 95) break
+                }
+            }
+        }
+        outObj.put("nodes", nodesArr)
+        return outObj.toString()
     }
 
     private fun clickSelfOrParent(node: AccessibilityNodeInfo?): Boolean {
@@ -162,7 +322,7 @@ class NexusAccessibilityService : AccessibilityService() {
     }
 
     private fun tryAutoClickFirstYouTubeResult(): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getBestActiveRoot(preferForeign = true) ?: return false
         val pkg = root.packageName?.toString().orEmpty()
         if (!pkg.contains("youtube", ignoreCase = true)) return false
 
@@ -171,7 +331,6 @@ class NexusAccessibilityService : AccessibilityService() {
         val screenW = metrics.widthPixels
         val nodes = collectAllNodes()
 
-        // If already inside a watching player (like/dislike/subscribe/pause controls visible), stop clicking
         val alreadyPlaying = nodes.any { node ->
             val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
             desc.contains("pause video") || desc.contains("play video") || desc.contains("enter fullscreen")
@@ -201,7 +360,6 @@ class NexusAccessibilityService : AccessibilityService() {
             return true
         }
 
-        // Fallback tap on first video thumbnail/title area in YouTube search results
         return dispatchTap(screenW * 0.45f, screenH * 0.34f)
     }
 
@@ -213,6 +371,40 @@ class NexusAccessibilityService : AccessibilityService() {
             private set
 
         fun isRunning(): Boolean = instance != null
+
+        fun dumpScreenJson(): String {
+            val service = instance ?: return "{\"error\":\"SERVICE_OFF\",\"nodes\":[]}"
+            return try {
+                service.dumpScreenJsonInternal()
+            } catch (e: Exception) {
+                "{\"error\":\"${e.message?.replace("\"", "'") ?: "DUMP_FAILED"}\",\"nodes\":[]}"
+            }
+        }
+
+        fun clickAt(x: Float, y: Float): Boolean {
+            val service = instance ?: return false
+            return service.dispatchTap(x, y)
+        }
+
+        fun swipeCoords(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean {
+            val service = instance ?: return false
+            return service.dispatchSwipe(startX, startY, endX, endY, durationMs)
+        }
+
+        fun startMacroRecording(): Boolean {
+            val service = instance ?: return false
+            service.startMacroRecordingInternal()
+            return true
+        }
+
+        fun stopMacroRecordingJson(): String {
+            val service = instance ?: return "[]"
+            return service.stopMacroRecordingJsonInternal()
+        }
+
+        fun isMacroRecording(): Boolean {
+            return instance?.isRecordingMacro ?: false
+        }
 
         fun performAction(action: String): Boolean {
             val service = instance ?: return false
@@ -305,7 +497,7 @@ class NexusAccessibilityService : AccessibilityService() {
 
         fun getScreenSummary(): String {
             val service = instance ?: return ""
-            val root = service.rootInActiveWindow ?: return ""
+            val root = service.getBestActiveRoot(preferForeign = true) ?: return ""
             val pkg = root.packageName?.toString().orEmpty()
             val items = mutableListOf<String>()
             val seen = HashSet<String>()

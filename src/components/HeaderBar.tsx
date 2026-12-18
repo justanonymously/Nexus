@@ -55,36 +55,38 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#060B16]/88 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-cyan-400/25 bg-[#040812]/90 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
           <button
             type="button"
             onClick={onLogoClick}
-            className="flex min-h-[44px] items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+            className="flex min-h-[44px] items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
             aria-label="NEXUS Dashboard Home"
           >
             <svg
               viewBox="0 0 36 36"
-              className="h-7 w-7 shrink-0"
+              className="h-8 w-8 shrink-0"
               aria-hidden="true"
             >
               <circle
                 cx="18"
                 cy="18"
-                r="15"
+                r="15.5"
                 fill="none"
                 stroke="var(--nexus-accent)"
-                strokeOpacity="0.35"
-                strokeWidth="1.5"
+                strokeOpacity="0.4"
+                strokeWidth="1.2"
+                strokeDasharray="10 4"
               />
               <circle
                 cx="18"
                 cy="18"
-                r="11"
+                r="11.5"
                 fill="none"
-                stroke="var(--nexus-accent)"
-                strokeWidth="2.2"
-                strokeDasharray="24 10"
+                stroke="var(--nexus-hud-amber)"
+                strokeOpacity="0.75"
+                strokeWidth="1.8"
+                strokeDasharray="18 8"
                 strokeLinecap="round"
               />
               <circle
@@ -94,7 +96,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 fill="var(--nexus-accent)"
               />
             </svg>
-            <span className="font-display text-lg font-semibold tracking-wider text-slate-50 whitespace-nowrap shrink-0">
+            <span className="font-display text-lg font-bold tracking-[0.14em] text-slate-50 whitespace-nowrap shrink-0">
               NEXUS
             </span>
           </button>
@@ -105,17 +107,17 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               aria-label={isOnline ? 'Network online' : 'Network offline'}
             >
               {isOnline ? (
-                <Wifi className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                <Wifi className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
               ) : (
                 <WifiOff className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
               )}
-              <span className={isOnline ? 'text-slate-200' : 'text-amber-300'}>
+              <span className={isOnline ? 'text-cyan-100' : 'text-amber-300'}>
                 {isOnline ? 'Online' : 'Offline'}
               </span>
             </div>
 
             <span
-              className="font-mono-tabular text-[11px] sm:text-xs text-slate-400 whitespace-nowrap shrink-0"
+              className="font-mono-tabular text-[11px] sm:text-xs text-slate-300 whitespace-nowrap shrink-0"
               aria-label="Current local time"
             >
               {timeText}
@@ -125,7 +127,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               <button
                 type="button"
                 onClick={handleInstallClick}
-                className="flex min-h-[40px] items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-500/25 whitespace-nowrap shrink-0"
+                className="flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/25 whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Install</span>
@@ -135,18 +137,22 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-sky-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+              className="flex h-10 w-10 items-center justify-center rounded-full border border-cyan-400/35 bg-cyan-500/10 text-cyan-200 transition-colors hover:border-amber-400/60 hover:text-amber-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
               aria-label="Open Settings"
             >
-              <Settings className="h-5 w-5" aria-hidden="true" />
+              <Settings className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
           </div>
         </div>
+        <div
+          className="h-[2px] w-full bg-gradient-to-r from-transparent via-cyan-400/55 to-transparent"
+          aria-hidden="true"
+        />
       </header>
 
       {showIOSHint && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="nexus-panel w-full max-w-sm rounded-2xl p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="nexus-panel w-full max-w-sm rounded-xl p-6">
             <h3 className="font-display text-lg font-semibold text-slate-100">
               Install NEXUS on Home Screen
             </h3>
@@ -156,7 +162,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <button
               type="button"
               onClick={() => setShowIOSHint(false)}
-              className="mt-5 w-full min-h-[44px] rounded-xl bg-sky-500/20 border border-sky-400/40 text-sm font-medium text-sky-100 hover:bg-sky-500/30 transition-colors"
+              className="mt-5 w-full min-h-[44px] rounded-lg bg-cyan-500/20 border border-cyan-400/45 text-sm font-medium text-cyan-100 hover:bg-cyan-500/30 transition-colors"
             >
               Close
             </button>

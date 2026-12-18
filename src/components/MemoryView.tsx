@@ -2,22 +2,37 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   BrainCircuit,
   Download,
+  Loader2,
   Pencil,
   Pin,
   Plus,
   Search,
   Shield,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { MemoryCategory, MemoryEntry } from '../core/types';
-import { parseImportedMemories } from '../modules/memory/memoryService';
+import type {
+  GeminiModelId,
+  MemoryCategory,
+  MemoryEntry,
+  NexusProfile,
+} from '../core/types';
+import { evolveNexusProfile } from '../modules/ai/nexusAdvancedService';
+import {
+  buildMemoryContextForAI,
+  parseImportedMemories,
+} from '../modules/memory/memoryService';
 
 interface MemoryViewProps {
   memories: MemoryEntry[];
   storageBackend: 'IndexedDB' | 'localStorage';
   shareMemoryWithAI: boolean;
+  nexusProfile: NexusProfile;
+  selectedModel: GeminiModelId;
+  recentHistoryText: string[];
   onToggleShareMemory: (enabled: boolean) => void;
+  onUpdateNexusProfile: (profile: NexusProfile) => void;
   onAddMemory: (title: string, content: string, category: MemoryCategory, pinned: boolean) => void;
   onUpdateMemory: (entry: MemoryEntry) => void;
   onDeleteMemory: (id: string) => void;
@@ -38,7 +53,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   memories,
   storageBackend,
   shareMemoryWithAI,
+  nexusProfile,
+  selectedModel,
+  recentHistoryText,
   onToggleShareMemory,
+  onUpdateNexusProfile,
   onAddMemory,
   onUpdateMemory,
   onDeleteMemory,
@@ -57,8 +76,39 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   const [pinned, setPinned] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [isEvolving, setIsEvolving] = useState(false);
+  const [showEvolutionPanel, setShowEvolutionPanel] = useState(false);
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSelfEvolve = async () => {
+    if (isEvolving) return;
+    setIsEvolving(true);
+    setStatusMessage(null);
+    try {
+      const memList = buildMemoryContextForAI(memories);
+      const evolved = await evolveNexusProfile({
+        currentProfile: nexusProfile,
+        memories: memList,
+        recentHistory: recentHistoryText,
+        model: selectedModel,
+      });
+      onUpdateNexusProfile({
+        ...nexusProfile,
+        operatorProfile: evolved.operatorProfile,
+        agentProtocols: evolved.agentProtocols,
+        lastEvolvedAt: new Date().toISOString(),
+      });
+      setStatusMessage(`NEXUS Self-Evolution updated: ${evolved.summary}`);
+      onLogEvent('info', 'SelfEvolution', evolved.summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Self-evolution failed.';
+      setStatusMessage(msg);
+      onLogEvent('error', 'SelfEvolution', msg);
+    } finally {
+      setIsEvolving(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -229,6 +279,91 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         >
           {shareMemoryWithAI ? 'Disable AI Sharing' : 'Allow in AI Prompts'}
         </button>
+      </div>
+
+      {/* NEXUS Self-Evolution Engine */}
+      <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-sm font-semibold text-slate-100">
+              NEXUS Evolving Identity &amp; Protocols
+            </h3>
+            <p className="text-xs text-slate-400">
+              Distills your preferences, habits, and response rules into NEXUS&apos;s permanent system prompt.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowEvolutionPanel((prev) => !prev)}
+              className="min-h-[38px] rounded-xl border border-slate-700/80 px-3 text-xs font-medium text-slate-200 hover:border-sky-400/40"
+            >
+              {showEvolutionPanel ? 'Hide Profile' : 'Edit Profile'}
+            </button>
+            <button
+              type="button"
+              disabled={isEvolving}
+              onClick={() => void handleSelfEvolve()}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+            >
+              {isEvolving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{isEvolving ? 'Evolving...' : 'Self-Evolve'}</span>
+            </button>
+          </div>
+        </div>
+
+        {showEvolutionPanel && (
+          <div className="space-y-3 pt-1">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                NEXUS Core Identity
+              </label>
+              <textarea
+                rows={2}
+                value={nexusProfile.coreIdentity}
+                onChange={(e) =>
+                  onUpdateNexusProfile({ ...nexusProfile, coreIdentity: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                Operator Profile (Habits &amp; Context)
+              </label>
+              <textarea
+                rows={2}
+                value={nexusProfile.operatorProfile}
+                onChange={(e) =>
+                  onUpdateNexusProfile({ ...nexusProfile, operatorProfile: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                Agent Protocols (Execution Rules)
+              </label>
+              <textarea
+                rows={3}
+                value={nexusProfile.agentProtocols}
+                onChange={(e) =>
+                  onUpdateNexusProfile({ ...nexusProfile, agentProtocols: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-700/80 bg-[#060B16] p-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+            {nexusProfile.lastEvolvedAt && (
+              <p className="text-[11px] text-slate-400">
+                Last evolved: {new Date(nexusProfile.lastEvolvedAt).toLocaleString()}
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {statusMessage && (

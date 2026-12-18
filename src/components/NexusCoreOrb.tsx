@@ -4,6 +4,9 @@ import type { AssistantState, NexusSettings } from '../core/types';
 interface NexusCoreOrbProps {
   state: AssistantState;
   density: NexusSettings['coreDensity'];
+  batteryLevel?: number | null;
+  batteryCharging?: boolean | null;
+  isOnline?: boolean;
   onCycleState: (next: AssistantState) => void;
 }
 
@@ -20,17 +23,17 @@ const STATE_META: Record<
   }
 > = {
   idle: {
-    label: 'Idle',
-    description: 'Event horizon nominal · All 6 NEXUS stages active',
+    label: 'Standby',
+    description: 'Visor calibration nominal · Voice and phone telemetry ready',
     speed: 0.45,
     turbulence: 0.35,
     pulseAmp: 0.04,
-    rgb: [56, 189, 248],
-    coreRgb: [190, 238, 255],
+    rgb: [0, 212, 255],
+    coreRgb: [204, 246, 255],
   },
   listening: {
     label: 'Listening',
-    description: 'Microphone active · Capturing Push-to-Talk speech input',
+    description: 'Audio input open · Capturing Push-to-Talk speech command',
     speed: 0.95,
     turbulence: 0.62,
     pulseAmp: 0.14,
@@ -38,26 +41,26 @@ const STATE_META: Record<
     coreRgb: [224, 251, 255],
   },
   thinking: {
-    label: 'Thinking',
-    description: 'Streaming response via server-proxied Google Gemini API',
+    label: 'Processing',
+    description: 'Reasoning stream active via server-proxied Gemini engine',
     speed: 1.85,
     turbulence: 0.95,
     pulseAmp: 0.08,
-    rgb: [96, 165, 250],
-    coreRgb: [219, 234, 254],
+    rgb: [245, 158, 11],
+    coreRgb: [254, 243, 199],
   },
   speaking: {
     label: 'Speaking',
-    description: 'Voice output active · Speaking response aloud via Gemini Male TTS',
+    description: 'Vocal response channel active via NEXUS voice synthesis',
     speed: 1.15,
     turbulence: 0.72,
     pulseAmp: 0.22,
-    rgb: [56, 189, 248],
+    rgb: [0, 212, 255],
     coreRgb: [240, 249, 255],
   },
   error: {
-    label: 'Error',
-    description: 'Fault alert · Inspect error banner or Developer Console',
+    label: 'Alert',
+    description: 'Attention required · Inspect alert banner or Console',
     speed: 0.3,
     turbulence: 0.85,
     pulseAmp: 0.12,
@@ -79,8 +82,8 @@ interface HaloStreak {
 }
 
 interface DiskParticle {
-  xNorm: number; // -1 to 1 along disk width
-  yOffset: number; // spread perpendicular to disk plane
+  xNorm: number;
+  yOffset: number;
   speed: number;
   length: number;
   alpha: number;
@@ -129,6 +132,9 @@ function buildParticles(density: NexusSettings['coreDensity']): {
 export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   state,
   density,
+  batteryLevel = null,
+  batteryCharging = null,
+  isOnline = true,
   onCycleState,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -151,7 +157,6 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
     let lastTime = performance.now();
     let simTime = 0;
 
-    // Smoothly interpolated visual parameters
     let curSpeed = STATE_META[stateRef.current].speed;
     let curRgb = [...STATE_META[stateRef.current].rgb];
     let curCoreRgb = [...STATE_META[stateRef.current].coreRgb];
@@ -204,8 +209,8 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       const pulse = reduced
         ? 1
         : 1 + Math.sin(now * 0.0065) * curPulseAmp * 0.35;
-      const R = minDim * 0.215 * pulse; // Event horizon radius
-      const tilt = -0.26; // ~ -15 degrees diagonal Gargantua accretion plane
+      const R = minDim * 0.21 * pulse;
+      const tilt = -0.24;
 
       const rCol = Math.round(curRgb[0]);
       const gCol = Math.round(curRgb[1]);
@@ -215,29 +220,32 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       const gCore = Math.round(curCoreRgb[1]);
       const bCore = Math.round(curCoreRgb[2]);
 
-      // 1. Deep void clear
       ctx.clearRect(0, 0, w, h);
-      const bgGrad = ctx.createRadialGradient(cx, cy, R * 0.6, cx, cy, minDim * 0.68);
-      bgGrad.addColorStop(0, `rgba(${rCol}, ${gCol}, ${bCol}, 0.20)`);
-      bgGrad.addColorStop(0.5, `rgba(${Math.round(rCol * 0.35)}, ${Math.round(gCol * 0.45)}, ${Math.round(bCol * 0.7)}, 0.09)`);
+      const bgGrad = ctx.createRadialGradient(cx, cy, R * 0.6, cx, cy, minDim * 0.72);
+      bgGrad.addColorStop(0, `rgba(${rCol}, ${gCol}, ${bCol}, 0.22)`);
+      bgGrad.addColorStop(
+        0.5,
+        `rgba(${Math.round(rCol * 0.35)}, ${Math.round(gCol * 0.45)}, ${Math.round(bCol * 0.7)}, 0.09)`
+      );
       bgGrad.addColorStop(1, 'rgba(2, 4, 10, 0)');
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
 
-      // 2. Gravitational lensing halo base glow (outer soft aura)
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      const haloAura = ctx.createRadialGradient(cx, cy, R * 0.96, cx, cy, R * 1.92);
+      const haloAura = ctx.createRadialGradient(cx, cy, R * 0.96, cx, cy, R * 1.9);
       haloAura.addColorStop(0, `rgba(${rCore}, ${gCore}, ${bCore}, 0.42)`);
       haloAura.addColorStop(0.28, `rgba(${rCol}, ${gCol}, ${bCol}, 0.28)`);
-      haloAura.addColorStop(0.68, `rgba(${Math.round(rCol * 0.45)}, ${Math.round(gCol * 0.65)}, ${bCol}, 0.08)`);
+      haloAura.addColorStop(
+        0.68,
+        `rgba(${Math.round(rCol * 0.45)}, ${Math.round(gCol * 0.65)}, ${bCol}, 0.08)`
+      );
       haloAura.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = haloAura;
       ctx.beginPath();
-      ctx.arc(cx, cy, R * 1.92, 0, Math.PI * 2);
+      ctx.arc(cx, cy, R * 1.9, 0, Math.PI * 2);
       ctx.fill();
 
-      // 3. Swirling lensing filaments around top & bottom arcs
       ctx.translate(cx, cy);
       ctx.rotate(tilt);
 
@@ -255,8 +263,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
         ctx.stroke();
       }
 
-      // 4. Back/far side of accretion disk + lensing flare shoulders
-      const diskSpan = w * 0.49;
+      const diskSpan = w * 0.47;
       const shoulderGrad = ctx.createLinearGradient(-diskSpan, 0, diskSpan, 0);
       shoulderGrad.addColorStop(0, 'rgba(0,0,0,0)');
       shoulderGrad.addColorStop(0.18, `rgba(${rCol}, ${gCol}, ${bCol}, 0.22)`);
@@ -270,7 +277,6 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       ctx.fill();
       ctx.restore();
 
-      // 5. Event Horizon (pure black shadow sphere + razor-sharp photon ring)
       ctx.save();
       ctx.translate(cx, cy);
       ctx.beginPath();
@@ -278,7 +284,6 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       ctx.fillStyle = '#020409';
       ctx.fill();
 
-      // Subtle inner rim glow (photon ring)
       ctx.strokeStyle = `rgba(${rCore}, ${gCore}, ${bCore}, 0.85)`;
       ctx.lineWidth = Math.max(1.2, minDim * 0.0042);
       ctx.shadowColor = `rgba(${rCol}, ${gCol}, ${bCol}, 0.9)`;
@@ -288,13 +293,11 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       ctx.stroke();
       ctx.restore();
 
-      // 6. Front relativistic accretion disk slicing cleanly across the black hole!
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(tilt);
       ctx.globalCompositeOperation = 'lighter';
 
-      // Main luminous plasma band across the front
       const bandGrad = ctx.createLinearGradient(-diskSpan, 0, diskSpan, 0);
       bandGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
       bandGrad.addColorStop(0.12, `rgba(${rCol}, ${gCol}, ${bCol}, 0.24)`);
@@ -309,7 +312,6 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       ctx.ellipse(0, R * 0.04, diskSpan, R * 0.115, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Razor bright white-cyan equatorial filament
       const filamentGrad = ctx.createLinearGradient(-diskSpan * 0.88, 0, diskSpan * 0.88, 0);
       filamentGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
       filamentGrad.addColorStop(0.25, `rgba(${rCore}, ${gCore}, ${bCore}, 0.55)`);
@@ -322,17 +324,15 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
       ctx.ellipse(0, R * 0.035, diskSpan * 0.9, R * 0.032, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Streaming plasma streaks moving from left to right along the front plane
       for (let i = 0; i < disk.length; i++) {
         const p = disk[i];
-        // Continuous horizontal wrap -1 -> +1
         const rawPos = ((p.xNorm + 1 + simTime * p.speed) % 2) - 1;
         const edgeFade = Math.max(0, 1 - Math.abs(rawPos) * 1.04);
         if (edgeFade <= 0.01) continue;
 
         const px = rawPos * diskSpan;
-        // Slight gravitational upward bend near the outer shoulders
-        const bend = Math.abs(rawPos) > 0.36 ? Math.pow(Math.abs(rawPos) - 0.36, 2) * R * 0.14 : 0;
+        const bend =
+          Math.abs(rawPos) > 0.36 ? Math.pow(Math.abs(rawPos) - 0.36, 2) * R * 0.14 : 0;
         const py = R * 0.035 + p.yOffset * R * 0.068 - bend;
         const streakLen = p.length * diskSpan * (0.65 + 0.5 * edgeFade);
 
@@ -367,32 +367,154 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
   return (
     <section
       aria-label="NEXUS Core Visualizer"
-      className="nexus-panel relative flex h-full flex-col items-center justify-between overflow-hidden rounded-2xl bg-[#02040A]/95 px-4 py-6 sm:px-5 sm:py-7"
+      className="nexus-panel relative flex h-full flex-col justify-between overflow-hidden rounded-xl px-4 py-5 sm:px-5 sm:py-6"
     >
-      <div className="relative w-full max-w-[380px] aspect-[16/11] flex items-center justify-center">
-        <canvas
-          ref={canvasRef}
-          className="h-full w-full"
-          role="img"
-          aria-label={`NEXUS Event Horizon Core in ${meta.label} state`}
-        />
+      {/* Top visor telemetry bar */}
+      <div className="flex items-center justify-between gap-3 text-[11px] font-mono-tabular text-slate-300">
+        <span>
+          <span className="text-slate-500">Power </span>
+          <span className="text-cyan-300">
+            {batteryLevel !== null ? `${batteryLevel}%` : 'AC'}
+            {batteryCharging ? ' +' : ''}
+          </span>
+        </span>
+        <span className="text-slate-500">·</span>
+        <span className={isOnline ? 'text-cyan-300' : 'text-amber-300'}>
+          {isOnline ? 'Link Ready' : 'Offline'}
+        </span>
+        <span className="text-slate-500">·</span>
+        <span className={isError ? 'text-red-300' : 'text-amber-300'}>
+          {meta.label}
+        </span>
       </div>
 
-      <div className="mt-2 text-center max-w-md">
+      {/* Main Holographic Reticle & Visor Stage */}
+      <div className="relative my-3 flex w-full items-center justify-center">
+        {/* Outer Curved Cockpit Visor Frame & Concentric Calibration Rings */}
+        <svg
+          viewBox="0 0 400 240"
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          aria-hidden="true"
+        >
+          {/* Left & Right Curved Visor Rails */}
+          <path
+            d="M 56 16 C 14 54 14 186 56 224"
+            fill="none"
+            stroke="var(--nexus-accent)"
+            strokeOpacity="0.48"
+            strokeWidth="1.4"
+          />
+          <path
+            d="M 62 32 C 30 68 30 172 62 208"
+            fill="none"
+            stroke="var(--nexus-hud-amber)"
+            strokeOpacity="0.55"
+            strokeWidth="1"
+            strokeDasharray="6 6"
+          />
+          <path
+            d="M 344 16 C 386 54 386 186 344 224"
+            fill="none"
+            stroke="var(--nexus-accent)"
+            strokeOpacity="0.48"
+            strokeWidth="1.4"
+          />
+          <path
+            d="M 338 32 C 370 68 370 172 338 208"
+            fill="none"
+            stroke="var(--nexus-hud-amber)"
+            strokeOpacity="0.55"
+            strokeWidth="1"
+            strokeDasharray="6 6"
+          />
+
+          {/* Horizontal Calibration Crosshairs */}
+          <line
+            x1="44"
+            y1="120"
+            x2="114"
+            y2="120"
+            stroke="var(--nexus-accent)"
+            strokeOpacity="0.28"
+            strokeWidth="1"
+          />
+          <line
+            x1="286"
+            y1="120"
+            x2="356"
+            y2="120"
+            stroke="var(--nexus-accent)"
+            strokeOpacity="0.28"
+            strokeWidth="1"
+          />
+
+          {/* Concentric Rotating Outer HUD Reticle */}
+          <g transform="translate(200 120)">
+            <g className="animate-nexus-ring-slow">
+              <circle
+                r="98"
+                fill="none"
+                stroke="var(--nexus-accent)"
+                strokeOpacity="0.34"
+                strokeWidth="1.2"
+                strokeDasharray="18 8 4 8"
+              />
+              <circle
+                r="90"
+                fill="none"
+                stroke="var(--nexus-hud-amber)"
+                strokeOpacity="0.3"
+                strokeWidth="1"
+                strokeDasharray="3 12"
+              />
+            </g>
+            <g className="animate-nexus-ring-reverse">
+              <circle
+                r="76"
+                fill="none"
+                stroke="var(--nexus-accent)"
+                strokeOpacity="0.5"
+                strokeWidth="1.5"
+                strokeDasharray="34 14 10 14"
+              />
+            </g>
+            {/* Cardinal Amber Reticle Locks */}
+            <rect x="-2" y="-102" width="4" height="7" fill="var(--nexus-hud-amber)" opacity="0.85" />
+            <rect x="-2" y="95" width="4" height="7" fill="var(--nexus-hud-amber)" opacity="0.85" />
+            <rect x="-102" y="-2" width="7" height="4" fill="var(--nexus-hud-amber)" opacity="0.85" />
+            <rect x="95" y="-2" width="7" height="4" fill="var(--nexus-hud-amber)" opacity="0.85" />
+          </g>
+        </svg>
+
+        <div className="relative w-full max-w-[360px] aspect-[16/10] flex items-center justify-center">
+          <canvas
+            ref={canvasRef}
+            className="h-full w-full"
+            role="img"
+            aria-label={`NEXUS Core in ${meta.label} state`}
+          />
+        </div>
+      </div>
+
+      {/* Signature Cockpit Horizon Beam */}
+      <div className="hud-horizon-bar w-full rounded-sm" aria-hidden="true" />
+
+      <div className="mt-3 text-center">
         <p
           className={`font-display text-lg font-semibold tracking-wide ${
-            isError ? 'text-red-300' : 'text-slate-100'
+            isError ? 'text-red-300' : 'text-slate-50'
           }`}
         >
-          Core State: {meta.label}
+          Core Mode: {meta.label}
         </p>
-        <p className="mt-1 text-xs leading-relaxed text-slate-400">
+        <p className="mt-0.5 text-xs leading-relaxed text-slate-300/85">
           {meta.description}
         </p>
       </div>
 
+      {/* Segmented Mode Selector */}
       <div
-        className="mt-4 flex flex-wrap items-center justify-center gap-1.5 rounded-xl border border-slate-800/80 bg-[#050A14]/85 p-1"
+        className="mt-4 grid grid-cols-5 gap-1 rounded-lg border border-cyan-400/25 bg-[#030712]/90 p-1"
         role="group"
         aria-label="Preview Core Visual States"
       >
@@ -403,12 +525,14 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
               key={item}
               type="button"
               onClick={() => onCycleState(item)}
-              className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[38px] rounded-md px-1.5 text-[11px] font-medium capitalize transition-colors whitespace-nowrap truncate ${
                 active
                   ? item === 'error'
-                    ? 'bg-red-500/20 text-red-200 border border-red-400/40'
-                    : 'bg-sky-500/20 text-sky-100 border border-sky-400/40'
-                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    ? 'bg-red-500/25 text-red-200 border border-red-400/50'
+                    : item === 'thinking'
+                      ? 'bg-amber-500/25 text-amber-100 border border-amber-400/60'
+                      : 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/60'
+                  : 'text-slate-400 hover:text-slate-100 border border-transparent'
               }`}
             >
               {item}

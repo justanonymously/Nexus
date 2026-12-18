@@ -39,12 +39,12 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({
 }) => {
   return (
     <section aria-label="NEXUS Modules">
-      <div className="mb-3 flex items-baseline justify-between gap-4">
-        <h2 className="font-display text-base font-semibold tracking-wide text-slate-100">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="font-display text-base font-semibold tracking-wider text-slate-50">
           Assistant Modules
         </h2>
         <span className="text-xs text-slate-400">
-          Select a module to inspect Stage status & requirements
+          Select a module to inspect status & controls
         </span>
       </div>
 
@@ -56,33 +56,33 @@ export const ModuleCardsGrid: React.FC<ModuleCardsGridProps> = ({
               key={mod.id}
               type="button"
               onClick={() => onSelectModule(mod.id)}
-              className="nexus-panel-interactive group flex min-h-[116px] flex-col justify-between rounded-2xl p-4 text-left focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="nexus-panel-interactive group flex min-h-[116px] flex-col justify-between rounded-xl p-4 text-left focus-visible:outline-2 focus-visible:outline-cyan-400"
             >
               <div className="flex w-full items-start justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/12 border border-sky-400/25 text-sky-300">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-cyan-400/40 bg-cyan-500/10 text-cyan-300 transition-colors group-hover:border-amber-400/70 group-hover:text-amber-200">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </div>
-                  <h3 className="font-display text-sm font-semibold tracking-wider text-slate-100">
+                  <h3 className="font-display text-sm font-semibold tracking-wider text-slate-50">
                     {mod.title}
                   </h3>
                 </div>
                 <ChevronRight
-                  className="h-4 w-4 shrink-0 text-slate-500 transition-transform group-hover:translate-x-0.5 group-hover:text-sky-300"
+                  className="h-4 w-4 shrink-0 text-slate-500 transition-transform group-hover:translate-x-0.5 group-hover:text-amber-300"
                   aria-hidden="true"
                 />
               </div>
 
-              <p className="mt-2.5 line-clamp-2 text-xs leading-relaxed text-slate-400">
+              <p className="mt-2.5 line-clamp-2 text-xs leading-relaxed text-slate-300/85">
                 {mod.summary}
               </p>
 
-              <div className="mt-3 flex items-center gap-2 text-[11px] text-slate-400">
-                <span className="text-sky-300/90 font-medium">
+              <div className="mt-3 flex items-center gap-2 font-mono-tabular text-[11px] text-slate-400">
+                <span className="text-amber-300 font-medium">
                   Stage {mod.stage}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{statusLabel(mod)}</span>
+                <span className="text-cyan-200/90">{statusLabel(mod)}</span>
               </div>
             </button>
           );

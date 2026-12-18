@@ -1,3 +1,14 @@
+import type {
+  AppUsageStat,
+  ArpDevice,
+  ChargingTelemetry,
+  InboxMessage,
+  MacroRecordedStep,
+  ScreenDump,
+  StorageFileEntry,
+  SystemDiagnostics,
+} from './types';
+
 export interface InstalledAndroidApp {
   name: string;
   packageName: string;
@@ -14,6 +25,11 @@ export interface NativeDeviceInfo {
   overlayGranted?: boolean;
   accessibilityEnabled?: boolean;
   writeSettingsGranted?: boolean;
+  notificationListenerEnabled?: boolean;
+  usageStatsGranted?: boolean;
+  storageManageGranted?: boolean;
+  airGesturesArmed?: boolean;
+  sentryArmed?: boolean;
 }
 
 export type SystemSettingsScreen =
@@ -29,6 +45,10 @@ export type SystemSettingsScreen =
   | 'accessibility'
   | 'overlay'
   | 'write-settings'
+  | 'usage-access'
+  | 'notification-listener'
+  | 'battery-optimization'
+  | 'storage-manage'
   | 'app-details'
   | 'settings';
 
@@ -46,7 +66,13 @@ export type NativeGlobalAction =
 export type AudioStreamType = 'media' | 'ring' | 'alarm' | 'notification' | 'call';
 export type MediaControlAction = 'play-pause' | 'next' | 'previous' | 'stop';
 export type ScrollDirection = 'up' | 'down' | 'left' | 'right';
-export type NativeRuntimePermissionType = 'microphone' | 'camera' | 'notifications' | 'call';
+export type NativeRuntimePermissionType =
+  | 'microphone'
+  | 'camera'
+  | 'notifications'
+  | 'call'
+  | 'read_sms'
+  | 'read_contacts';
 
 interface NexusNativeInterface {
   isNativeAndroid?: () => boolean;
@@ -87,7 +113,44 @@ interface NexusNativeInterface {
   accessibilityClickText?: (query: string) => boolean;
   accessibilityTypeText?: (text: string, submit: boolean) => boolean;
   accessibilityTapPercent?: (xPct: number, yPct: number) => boolean;
+  accessibilityClickAt?: (x: number, y: number) => boolean;
+  accessibilitySwipe?: (
+    startX: number,
+    startY: number,
+    endX: number,
+    endY: number,
+    durationMs: number
+  ) => boolean;
+  dumpScreenJson?: () => string;
   getScreenSummary?: () => string;
+  startMacroRecording?: () => boolean;
+  stopMacroRecordingJson?: () => string;
+  isMacroRecording?: () => boolean;
+  isNotificationListenerEnabled?: () => boolean;
+  openNotificationListenerSettings?: () => boolean;
+  getEmailNotifications?: () => string;
+  getSmsMessages?: (limit: number) => string;
+  getChargingTelemetry?: () => string;
+  getSystemDiagnostics?: () => string;
+  hasUsageStatsPermission?: () => boolean;
+  openUsageStatsSettings?: () => boolean;
+  getAppUsageStats?: () => string;
+  getNetworkArpTable?: () => string;
+  startAirGestures?: () => boolean;
+  stopAirGestures?: () => boolean;
+  isAirGesturesArmed?: () => boolean;
+  startSentryMode?: () => boolean;
+  stopSentryMode?: () => boolean;
+  isSentryArmed?: () => boolean;
+  hasStorageManagePermission?: () => boolean;
+  openStorageManageSettings?: () => boolean;
+  manageStorageFile?: (
+    action: string,
+    folder: string,
+    fileName: string,
+    content: string,
+    append: boolean
+  ) => string;
   requestRuntimePermission?: (permissionType: string) => boolean;
   hasRuntimePermission?: (permissionType: string) => boolean;
   isNativeTtsAvailable?: () => boolean;
@@ -640,3 +703,317 @@ export function getNativeDeviceInfo(): NativeDeviceInfo | null {
     return null;
   }
 }
+
+export function dumpScreenNative(): ScreenDump {
+  const bridge = getBridge();
+  if (!bridge?.dumpScreenJson) {
+    return { error: 'APK_ONLY', nodes: [] };
+  }
+  try {
+    const parsed = JSON.parse(bridge.dumpScreenJson()) as ScreenDump;
+    return {
+      ...parsed,
+      nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+    };
+  } catch {
+    return { error: 'PARSE_ERROR', nodes: [] };
+  }
+}
+
+export function accessibilityClickAtNative(x: number, y: number): boolean {
+  const bridge = getBridge();
+  if (!bridge?.accessibilityClickAt) return false;
+  try {
+    return Boolean(bridge.accessibilityClickAt(x, y));
+  } catch {
+    return false;
+  }
+}
+
+export function accessibilitySwipeNative(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  durationMs = 340
+): boolean {
+  const bridge = getBridge();
+  if (!bridge?.accessibilitySwipe) return false;
+  try {
+    return Boolean(bridge.accessibilitySwipe(startX, startY, endX, endY, durationMs));
+  } catch {
+    return false;
+  }
+}
+
+export function startMacroRecordingNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.startMacroRecording) return false;
+  try {
+    return Boolean(bridge.startMacroRecording());
+  } catch {
+    return false;
+  }
+}
+
+export function stopMacroRecordingNative(): MacroRecordedStep[] {
+  const bridge = getBridge();
+  if (!bridge?.stopMacroRecordingJson) return [];
+  try {
+    const parsed = JSON.parse(bridge.stopMacroRecordingJson()) as MacroRecordedStep[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function isMacroRecordingNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isMacroRecording) return false;
+  try {
+    return Boolean(bridge.isMacroRecording());
+  } catch {
+    return false;
+  }
+}
+
+export function isNotificationListenerEnabledNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isNotificationListenerEnabled) return false;
+  try {
+    return Boolean(bridge.isNotificationListenerEnabled());
+  } catch {
+    return false;
+  }
+}
+
+export function openNotificationListenerSettingsNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.openNotificationListenerSettings) return false;
+  try {
+    return Boolean(bridge.openNotificationListenerSettings());
+  } catch {
+    return false;
+  }
+}
+
+export function getEmailNotificationsNative(): InboxMessage[] {
+  const bridge = getBridge();
+  if (!bridge?.getEmailNotifications) return [];
+  try {
+    const parsed = JSON.parse(bridge.getEmailNotifications()) as InboxMessage[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getSmsMessagesNative(limit = 15): InboxMessage[] {
+  const bridge = getBridge();
+  if (!bridge?.getSmsMessages) return [];
+  try {
+    const parsed = JSON.parse(bridge.getSmsMessages(limit)) as InboxMessage[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getChargingTelemetryNative(): ChargingTelemetry | null {
+  const bridge = getBridge();
+  if (!bridge?.getChargingTelemetry) return null;
+  try {
+    const parsed = JSON.parse(bridge.getChargingTelemetry()) as ChargingTelemetry;
+    return typeof parsed.batteryLevel === 'number' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getSystemDiagnosticsNative(): SystemDiagnostics | null {
+  const bridge = getBridge();
+  if (!bridge?.getSystemDiagnostics) return null;
+  try {
+    const parsed = JSON.parse(bridge.getSystemDiagnostics()) as SystemDiagnostics;
+    return typeof parsed.totalRamMb === 'number' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasUsageStatsPermissionNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.hasUsageStatsPermission) return false;
+  try {
+    return Boolean(bridge.hasUsageStatsPermission());
+  } catch {
+    return false;
+  }
+}
+
+export function openUsageStatsSettingsNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.openUsageStatsSettings) return false;
+  try {
+    return Boolean(bridge.openUsageStatsSettings());
+  } catch {
+    return false;
+  }
+}
+
+export function getAppUsageStatsNative(): AppUsageStat[] {
+  const bridge = getBridge();
+  if (!bridge?.getAppUsageStats) return [];
+  try {
+    const parsed = JSON.parse(bridge.getAppUsageStats()) as AppUsageStat[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getNetworkArpTableNative(): ArpDevice[] {
+  const bridge = getBridge();
+  if (!bridge?.getNetworkArpTable) return [];
+  try {
+    const parsed = JSON.parse(bridge.getNetworkArpTable()) as ArpDevice[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function startAirGesturesNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.startAirGestures) return false;
+  try {
+    return Boolean(bridge.startAirGestures());
+  } catch {
+    return false;
+  }
+}
+
+export function stopAirGesturesNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.stopAirGestures) return false;
+  try {
+    return Boolean(bridge.stopAirGestures());
+  } catch {
+    return false;
+  }
+}
+
+export function isAirGesturesArmedNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isAirGesturesArmed) return false;
+  try {
+    return Boolean(bridge.isAirGesturesArmed());
+  } catch {
+    return false;
+  }
+}
+
+export function startSentryModeNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.startSentryMode) return false;
+  try {
+    return Boolean(bridge.startSentryMode());
+  } catch {
+    return false;
+  }
+}
+
+export function stopSentryModeNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.stopSentryMode) return false;
+  try {
+    return Boolean(bridge.stopSentryMode());
+  } catch {
+    return false;
+  }
+}
+
+export function isSentryArmedNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isSentryArmed) return false;
+  try {
+    return Boolean(bridge.isSentryArmed());
+  } catch {
+    return false;
+  }
+}
+
+export function hasStorageManagePermissionNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.hasStorageManagePermission) return false;
+  try {
+    return Boolean(bridge.hasStorageManagePermission());
+  } catch {
+    return false;
+  }
+}
+
+export function openStorageManageSettingsNative(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.openStorageManageSettings) return false;
+  try {
+    return Boolean(bridge.openStorageManageSettings());
+  } catch {
+    return false;
+  }
+}
+
+export function manageStorageFileNative(
+  action: 'list' | 'create' | 'write' | 'read' | 'delete',
+  folder: string,
+  fileName = '',
+  content = '',
+  append = false
+): {
+  success: boolean;
+  message?: string;
+  folder?: string;
+  path?: string;
+  content?: string;
+  size?: number;
+  files?: StorageFileEntry[];
+} {
+  const bridge = getBridge();
+  if (!bridge?.manageStorageFile) {
+    return {
+      success: false,
+      message: 'Phone storage file management requires the native Android APK.',
+    };
+  }
+  try {
+    return JSON.parse(
+      bridge.manageStorageFile(action, folder, fileName, content, append)
+    ) as {
+      success: boolean;
+      message?: string;
+      folder?: string;
+      path?: string;
+      content?: string;
+      size?: number;
+      files?: StorageFileEntry[];
+    };
+  } catch {
+    return { success: false, message: 'Failed to parse storage response.' };
+  }
+}
+
+export function subscribeNativeEvents(
+  handler: (eventType: string, data: Record<string, unknown>) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const listener = (ev: Event) => {
+    const custom = ev as CustomEvent<{ type?: string; data?: Record<string, unknown> }>;
+    const detail = custom.detail;
+    if (detail?.type) {
+      handler(detail.type, detail.data ?? {});
+    }
+  };
+  window.addEventListener('nexus-native-event', listener);
+  return () => window.removeEventListener('nexus-native-event', listener);
+}
+

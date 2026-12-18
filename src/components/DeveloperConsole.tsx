@@ -80,7 +80,7 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
           type="button"
           onClick={onRefresh}
           disabled={isRefreshing}
-          className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/80 px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/50 hover:text-sky-200 disabled:opacity-50"
+          className="flex min-h-[42px] items-center gap-2 rounded-lg border border-cyan-400/35 bg-[#030814]/90 px-4 py-2 text-xs font-medium text-cyan-100 transition-colors hover:border-amber-400/60 hover:text-amber-100 disabled:opacity-50"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
@@ -92,33 +92,33 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
 
       {/* Top diagnostic status cards */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        <div className="nexus-panel rounded-2xl p-4">
+        <div className="nexus-panel rounded-xl p-4">
           <p className="text-xs text-slate-400">Connection Status</p>
           <div className="mt-2 flex items-center gap-2">
             {isOnline ? (
-              <CheckCircle2 className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <CheckCircle2 className="h-4 w-4 text-cyan-300" aria-hidden="true" />
             ) : (
               <XCircle className="h-4 w-4 text-amber-400" aria-hidden="true" />
             )}
-            <span className="font-display text-base font-semibold text-slate-100">
+            <span className="font-display text-base font-semibold text-slate-50">
               {isOnline ? 'Network Connected' : 'Offline Mode'}
             </span>
           </div>
-          <p className="mt-1.5 text-xs text-slate-400">
+          <p className="mt-1.5 font-mono-tabular text-xs text-slate-400">
             {telemetry?.platformLabel ?? 'Detecting platform...'}
             {telemetry?.connectionType ? ` · ${telemetry.connectionType.toUpperCase()}` : ''}
           </p>
         </div>
 
-        <div className="nexus-panel rounded-2xl p-4">
+        <div className="nexus-panel rounded-xl p-4">
           <p className="text-xs text-slate-400">AI Model & Backend</p>
           <div className="mt-2 flex items-center gap-2">
             {serverStatus?.serverOnline ? (
-              <Activity className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <Activity className="h-4 w-4 text-cyan-300" aria-hidden="true" />
             ) : (
               <ShieldAlert className="h-4 w-4 text-red-400" aria-hidden="true" />
             )}
-            <span className="font-display text-base font-semibold text-slate-100 truncate">
+            <span className="font-display text-base font-semibold text-slate-50 truncate">
               {settings.selectedModel}
             </span>
           </div>
@@ -133,16 +133,16 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
           </p>
         </div>
 
-        <div className="nexus-panel rounded-2xl p-4">
+        <div className="nexus-panel rounded-xl p-4">
           <p className="text-xs text-slate-400">Service Availability</p>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-base font-semibold text-slate-100">
+            <span className="font-mono-tabular text-base font-semibold text-amber-200">
               {telemetry?.batteryLevel !== null && telemetry?.batteryLevel !== undefined
                 ? `${telemetry.batteryLevel}% Battery`
-                : 'Stages 1–6 Active'}
+                : 'All Systems Active'}
             </span>
             {telemetry?.batteryCharging && (
-              <span className="text-xs text-sky-300">Charging</span>
+              <span className="text-xs text-cyan-300">Charging</span>
             )}
           </div>
           <p className="mt-1.5 text-xs text-slate-400">
@@ -153,8 +153,8 @@ export const DeveloperConsole: React.FC<DeveloperConsoleProps> = ({
       </div>
 
       {/* Permission table */}
-      <div className="nexus-panel rounded-2xl p-4 sm:p-5">
-        <h3 className="font-display text-sm font-semibold text-slate-100">
+      <div className="nexus-panel rounded-xl p-4 sm:p-5">
+        <h3 className="font-display text-sm font-semibold text-slate-50">
           Permission Status & Native Android Boundaries
         </h3>
         <div className="mt-3 divide-y divide-slate-800/80">

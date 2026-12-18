@@ -1,20 +1,32 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  Bot,
   CheckCircle2,
+  CircleDot,
   ExternalLink,
   Info,
   Loader2,
   Play,
   Plus,
   ShieldCheck,
+  Square,
   Trash2,
   Workflow,
   XCircle,
 } from 'lucide-react';
+import {
+  isMacroRecordingNative,
+  isNativeAccessibilityEnabled,
+  isNativeAndroidApk,
+  openNativeAccessibilitySettings,
+  startMacroRecordingNative,
+  stopMacroRecordingNative,
+} from '../core/nativeBridge';
 import type {
   AutomationRoutine,
   GeminiMaleVoice,
   GeminiModelId,
+  NexusMacro,
   RoutineExecutionLog,
   RoutineStep,
   RoutineStepKind,
@@ -22,6 +34,13 @@ import type {
   TtsEngineMode,
   VoiceProfilePreset,
 } from '../core/types';
+import {
+  loadMacros,
+  replayNexusMacro,
+  runAutonomousScreenAgent,
+  saveMacros,
+  type AgentStepLog,
+} from '../modules/ai/nexusAdvancedService';
 import type { AppShortcut } from '../modules/android/phoneControlService';
 import {
   executeApprovedRoutine,
@@ -93,6 +112,127 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
   const [runningRoutineName, setRunningRoutineName] = useState<string | null>(null);
   const [stepOutcomes, setStepOutcomes] = useState<RoutineStepOutcome[]>([]);
   const [pendingLinks, setPendingLinks] = useState<AppShortcut[]>([]);
+
+  // Autonomous Screen Agent state
+  const [agentGoal, setAgentGoal] = useState('');
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [agentSteps, setAgentSteps] = useState<AgentStepLog[]>([]);
+  const [agentResult, setAgentResult] = useState<string | null>(null);
+  const agentAbortRef = useRef<AbortController | null>(null);
+
+  // Macro Skill Recorder state
+  const [macros, setMacros] = useState<NexusMacro[]>(() => loadMacros());
+  const [isRecordingMacro, setIsRecordingMacro] = useState(() =>
+    isNativeAndroidApk() ? isMacroRecordingNative() : false
+  );
+  const [macroNameInput, setMacroNameInput] = useState('');
+  const [macroStatus, setMacroStatus] = useState<string | null>(null);
+  const [replayingMacroId, setReplayingMacroId] = useState<string | null>(null);
+
+  const nativeMode = isNativeAndroidApk();
+  const accessibilityReady = nativeMode ? isNativeAccessibilityEnabled() : false;
+
+  const handleStartAgent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const goal = agentGoal.trim();
+    if (!goal || agentRunning) return;
+
+    const controller = new AbortController();
+    agentAbortRef.current = controller;
+    setAgentRunning(true);
+    setAgentSteps([]);
+    setAgentResult(null);
+    onLogEvent('info', 'ScreenAgent', `Started autonomous goal: "${goal}"`);
+
+    try {
+      const outcome = await runAutonomousScreenAgent({
+        goal,
+        model: selectedModel,
+        signal: controller.signal,
+        onStep: (st) => setAgentSteps((prev) => [...prev, st]),
+      });
+      setAgentResult(outcome.finalSummary);
+      onLogEvent(
+        outcome.completed ? 'info' : 'warn',
+        'ScreenAgent',
+        outcome.finalSummary
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Screen Agent error.';
+      setAgentResult(msg);
+      onLogEvent('error', 'ScreenAgent', msg);
+    } finally {
+      agentAbortRef.current = null;
+      setAgentRunning(false);
+    }
+  };
+
+  const handleStopAgent = () => {
+    agentAbortRef.current?.abort();
+    setAgentRunning(false);
+  };
+
+  const handleToggleMacroRecord = () => {
+    if (!nativeMode) {
+      setMacroStatus('Macro recording requires the installed Android APK.');
+      return;
+    }
+    if (!accessibilityReady) {
+      openNativeAccessibilitySettings();
+      setMacroStatus('Opened Accessibility Settings. Enable NEXUS first to record screen gestures.');
+      return;
+    }
+    if (!isRecordingMacro) {
+      const ok = startMacroRecordingNative();
+      setIsRecordingMacro(ok);
+      setMacroStatus(
+        ok
+          ? 'Recording taps, typing & scrolls across apps... Perform your steps, then tap Stop & Save.'
+          : 'Could not start macro recorder.'
+      );
+    } else {
+      const steps = stopMacroRecordingNative();
+      setIsRecordingMacro(false);
+      if (steps.length === 0) {
+        setMacroStatus('Stopped recording, but no UI interactions were captured.');
+        return;
+      }
+      const nextMacro: NexusMacro = {
+        id: `macro-${Date.now()}`,
+        name: macroNameInput.trim() || `Macro ${macros.length + 1} (${steps.length} steps)`,
+        createdAt: new Date().toISOString(),
+        steps,
+      };
+      const updated = [nextMacro, ...macros];
+      setMacros(updated);
+      saveMacros(updated);
+      setMacroNameInput('');
+      setMacroStatus(`Saved "${nextMacro.name}" with ${steps.length} recorded actions.`);
+      onLogEvent('info', 'MacroRecorder', `Saved macro "${nextMacro.name}".`);
+    }
+  };
+
+  const handleReplayMacro = async (macro: NexusMacro) => {
+    if (!nativeMode || !accessibilityReady) {
+      setMacroStatus('Enable NEXUS Accessibility Service in the Phone tab to replay macros.');
+      return;
+    }
+    setReplayingMacroId(macro.id);
+    setMacroStatus(`Replaying "${macro.name}"...`);
+    try {
+      const res = await replayNexusMacro(macro, (msg) => setMacroStatus(msg));
+      setMacroStatus(`Finished "${macro.name}": ${res.executed}/${res.total} steps executed.`);
+      onLogEvent('info', 'MacroRecorder', `Replayed "${macro.name}" (${res.executed}/${res.total}).`);
+    } finally {
+      setReplayingMacroId(null);
+    }
+  };
+
+  const handleDeleteMacro = (id: string) => {
+    const updated = macros.filter((m) => m.id !== id);
+    setMacros(updated);
+    saveMacros(updated);
+  };
 
   const handleAddDraftStep = (kind: RoutineStepKind) => {
     const meta = STEP_OPTIONS.find((s) => s.kind === kind)!;
@@ -202,10 +342,10 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-100">
-            Automation Routines
+            Autonomous Agent, Macros &amp; Routines
           </h2>
           <p className="text-xs text-slate-400">
-            Stage 6 · User-approved multi-step routines with live execution logs
+            Observe-Think-Act Screen Agent, Recorded Action Macros &amp; Multi-Step Routines
           </p>
         </div>
 
@@ -217,6 +357,163 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
           <Plus className="h-4 w-4" aria-hidden="true" />
           <span>{showBuilder ? 'Close Builder' : 'New Routine'}</span>
         </button>
+      </div>
+
+      {/* Autonomous Screen Agent (Observe-Think-Act) */}
+      <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bot className="h-4 w-4 text-sky-400" aria-hidden="true" />
+            <h3 className="font-display text-sm font-semibold text-slate-100">
+              Autonomous Screen Agent (Observe-Think-Act)
+            </h3>
+          </div>
+          <span
+            className={`text-[11px] font-medium ${
+              accessibilityReady ? 'text-sky-300' : 'text-amber-300'
+            }`}
+          >
+            {nativeMode
+              ? accessibilityReady
+                ? 'Accessibility Vision Active'
+                : 'Accessibility Service OFF'
+              : 'APK Required'}
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleStartAgent(e)} className="flex flex-col gap-2 sm:flex-row">
+          <input
+            type="text"
+            value={agentGoal}
+            onChange={(e) => setAgentGoal(e.target.value)}
+            placeholder='Describe multi-step UI goal (e.g. "Open Settings and check Wi-Fi")...'
+            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+          />
+          {agentRunning ? (
+            <button
+              type="button"
+              onClick={handleStopAgent}
+              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-red-400/50 bg-red-500/20 px-4 text-xs font-semibold text-red-100"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+              <span>Stop Agent</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!agentGoal.trim()}
+              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Run Agent</span>
+            </button>
+          )}
+        </form>
+
+        {(agentSteps.length > 0 || agentResult) && (
+          <div className="space-y-1.5 rounded-xl border border-slate-800 bg-[#060B16]/80 p-3 text-xs">
+            {agentSteps.map((st) => (
+              <div key={st.step} className="flex items-start gap-2">
+                {st.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-sky-400 mt-0.5" />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5 shrink-0 text-amber-300 mt-0.5" />
+                )}
+                <div>
+                  <p className="text-slate-200 font-medium">
+                    Step {st.step} [{st.action}]: {st.summary}
+                  </p>
+                  <p className="text-slate-400 text-[11px]">{st.thought}</p>
+                </div>
+              </div>
+            ))}
+            {agentResult && (
+              <p className="pt-1 font-medium text-sky-200 border-t border-slate-800/80">
+                Final Status: {agentResult}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Macro Skill Recorder */}
+      <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CircleDot
+              className={`h-4 w-4 ${isRecordingMacro ? 'animate-pulse text-red-400' : 'text-sky-400'}`}
+              aria-hidden="true"
+            />
+            <h3 className="font-display text-sm font-semibold text-slate-100">
+              Macro Skill Recorder
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            {macros.length} saved macro{macros.length === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            type="text"
+            value={macroNameInput}
+            onChange={(e) => setMacroNameInput(e.target.value)}
+            placeholder="Macro name (optional before saving)..."
+            className="h-11 flex-1 rounded-xl border border-slate-700/80 bg-[#060B16] px-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={handleToggleMacroRecord}
+            className={`min-h-[44px] rounded-xl border px-4 text-xs font-semibold transition-colors ${
+              isRecordingMacro
+                ? 'border-red-400 bg-red-500 text-white'
+                : 'border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25'
+            }`}
+          >
+            {isRecordingMacro ? 'Stop & Save Macro' : 'Record Actions'}
+          </button>
+        </div>
+
+        {macroStatus && (
+          <p className="text-xs text-sky-200 bg-sky-500/10 border border-sky-400/25 rounded-xl px-3 py-2">
+            {macroStatus}
+          </p>
+        )}
+
+        {macros.length > 0 && (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {macros.map((m) => (
+              <div
+                key={m.id}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060B16]/75 px-3 py-2.5 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-100 truncate">{m.name}</p>
+                  <p className="text-[11px] text-slate-400">{m.steps.length} recorded gestures</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={replayingMacroId === m.id}
+                    onClick={() => void handleReplayMacro(m)}
+                    className="flex min-h-[34px] items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/25"
+                  >
+                    <Play className="h-3 w-3" aria-hidden="true" />
+                    <span>{replayingMacroId === m.id ? 'Running...' : 'Replay'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteMacro(m.id)}
+                    aria-label={`Delete ${m.name}`}
+                    className="p-1.5 text-slate-400 hover:text-red-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {showBuilder && (

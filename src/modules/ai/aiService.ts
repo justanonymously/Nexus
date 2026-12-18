@@ -13,6 +13,7 @@ export interface StreamChatParams {
   previousInteractionId?: string;
   recentHistory?: AiTurnContext[];
   memoryContext?: string[];
+  personaContext?: string;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
   onMeta?: (meta: { interactionId: string; model: string }) => void;
@@ -51,6 +52,7 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
         previousInteractionId: params.previousInteractionId,
         recentHistory: params.recentHistory,
         memoryContext: params.memoryContext,
+        personaContext: params.personaContext,
       }),
     });
   } catch (err) {

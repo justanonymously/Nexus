@@ -2,23 +2,24 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+  --font-display: "Chakra Petch", "Plus Jakarta Sans", system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 :root {
-  --nexus-accent: #38bdf8;
-  --nexus-accent-strong: #2563eb;
-  --nexus-accent-glow: rgba(56, 189, 248, 0.22);
-  --nexus-surface-alpha: 0.72;
+  --nexus-accent: #00d4ff;
+  --nexus-accent-strong: #0284c7;
+  --nexus-hud-amber: #f59e0b;
+  --nexus-accent-glow: rgba(0, 212, 255, 0.22);
+  --nexus-surface-alpha: 0.76;
 }
 
 html,
 body {
   font-family: var(--font-sans);
-  background-color: #060b16;
-  color: #e2e8f0;
+  background-color: #040812;
+  color: #e6f0ff;
   overscroll-behavior-y: contain;
 }
 
@@ -31,27 +32,132 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle glass panel surface controlled by theme preferences */
+/* Precision cockpit calibration grid backdrop */
+.hud-grid-backdrop {
+  background-image:
+    linear-gradient(to right, rgba(0, 212, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 212, 255, 0.04) 1px, transparent 1px);
+  background-size: 38px 38px;
+}
+
+/* Tactical HUD visor surface with precision corner reticle framing */
 .nexus-panel {
-  background-color: rgba(11, 20, 38, var(--nexus-surface-alpha));
+  position: relative;
+  background:
+    linear-gradient(180deg, rgba(10, 21, 42, var(--nexus-surface-alpha)) 0%, rgba(5, 11, 24, 0.88) 100%);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(0, 212, 255, 0.2);
+  box-shadow:
+    inset 0 1px 0 rgba(125, 211, 252, 0.12),
+    inset 0 0 28px rgba(0, 212, 255, 0.035);
+}
+
+.nexus-panel::before,
+.nexus-panel::after {
+  content: "";
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.nexus-panel::before {
+  top: -1px;
+  left: -1px;
+  border-top: 2px solid var(--nexus-accent);
+  border-left: 2px solid var(--nexus-accent);
+  border-top-left-radius: 4px;
+}
+
+.nexus-panel::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 2px solid var(--nexus-hud-amber);
+  border-right: 2px solid var(--nexus-hud-amber);
+  border-bottom-right-radius: 4px;
 }
 
 .nexus-panel-interactive {
-  background-color: rgba(11, 20, 38, var(--nexus-surface-alpha));
+  position: relative;
+  background:
+    linear-gradient(180deg, rgba(10, 21, 42, var(--nexus-surface-alpha)) 0%, rgba(5, 11, 24, 0.88) 100%);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(0, 212, 255, 0.2);
+  box-shadow:
+    inset 0 1px 0 rgba(125, 211, 252, 0.1),
+    inset 0 0 22px rgba(0, 212, 255, 0.03);
   transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
     border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
-    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    background 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.nexus-panel-interactive::before,
+.nexus-panel-interactive::after {
+  content: "";
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.nexus-panel-interactive::before {
+  top: -1px;
+  left: -1px;
+  border-top: 2px solid var(--nexus-accent);
+  border-left: 2px solid var(--nexus-accent);
+  border-top-left-radius: 4px;
+}
+
+.nexus-panel-interactive::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 2px solid rgba(0, 212, 255, 0.45);
+  border-right: 2px solid rgba(0, 212, 255, 0.45);
+  border-bottom-right-radius: 4px;
 }
 
 .nexus-panel-interactive:hover {
-  border-color: rgba(56, 189, 248, 0.36);
-  background-color: rgba(15, 27, 51, 0.84);
+  border-color: rgba(0, 212, 255, 0.46);
+  background:
+    linear-gradient(180deg, rgba(14, 30, 58, 0.88) 0%, rgba(7, 15, 32, 0.92) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, 0.18),
+    0 0 20px rgba(0, 212, 255, 0.1);
+}
+
+.nexus-panel-interactive:hover::after {
+  border-color: var(--nexus-hud-amber);
+}
+
+/* Signature amber tactical horizon bar from cockpit visor UI */
+.hud-horizon-bar {
+  height: 4px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 158, 11, 0.35) 12%,
+    var(--nexus-hud-amber) 50%,
+    rgba(245, 158, 11, 0.35) 88%,
+    transparent 100%
+  );
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.42);
+}
+
+/* Chamfered tactical primary button geometry */
+.hud-chamfer-btn {
+  clip-path: polygon(
+    10px 0%,
+    calc(100% - 10px) 0%,
+    100% 50%,
+    calc(100% - 10px) 100%,
+    10px 100%,
+    0% 50%
+  );
 }
 
 /* Core Orb compositor-only animations */
