@@ -1,7 +1,72 @@
 import { apiUrl } from '../../core/nativeBridge';
-import type { GeminiModelId, MemoryCategory, MemoryEntry } from '../../core/types';
+import type {
+  GeminiModelId,
+  MemoryCategory,
+  MemoryEntry,
+  MemoryExpirationPolicy,
+  MemoryFactStatus,
+  MemoryLayer,
+} from '../../core/types';
 import { resolveModelForTask } from '../ai/modelManager';
 import { recordTimelineEvent } from '../timeline/timelineStore';
+import {
+  buildKnowledgeGraphFromMemories,
+  clearKnowledgeGraphCache,
+  createLocalKnowledgeGraphProvider,
+  loadKnowledgeGraphSnapshot,
+} from './knowledgeGraph';
+import {
+  checkContradiction,
+  computeEntrySimilarity,
+  computeMemoryStats,
+  ingestMemoryCandidates,
+  isLowValueStatement,
+  resolveConflictPair,
+  retrieveMemoriesForTask,
+  setWorkingMemoryItem,
+} from './memoryEngine';
+import { computeVaultChecksum, filterSensitiveMemoryContent } from './memoryPrivacy';
+import {
+  buildVaultEnvelope,
+  computeExpiresAt,
+  enforceMemoryStorageLimits,
+  inferExpirationPolicy,
+  inferFactStatus,
+  inferMemoryLayer,
+  migrateMemoryEntry,
+  migrateMemoryPayload,
+  validateMemoryVault,
+} from './memorySchema';
+import {
+  DEFAULT_MEMORY_STORAGE_LIMITS,
+  MEMORY_SCHEMA_VERSION,
+  type ConflictResolutionAction,
+  type MemoryBackupSnapshotV2,
+  type MemoryCandidate,
+  type MemoryIngestionReport,
+  type MemoryIntegrityReport,
+  type MemoryRetrievalRequest,
+  type MemoryRetrievalResult,
+  type MemoryStats,
+} from './memoryTypes';
+
+export {
+  buildKnowledgeGraphFromMemories,
+  clearKnowledgeGraphCache,
+  computeMemoryStats,
+  createLocalKnowledgeGraphProvider,
+  enforceMemoryStorageLimits,
+  filterSensitiveMemoryContent,
+  ingestMemoryCandidates,
+  loadKnowledgeGraphSnapshot,
+  migrateMemoryEntry,
+  migrateMemoryPayload,
+  resolveConflictPair,
+  retrieveMemoriesForTask,
+  setWorkingMemoryItem,
+  validateMemoryVault,
+};
+export * from './memoryTypes';
 
 const DB_NAME = 'nexus_memory_db_v1';
 const STORE_NAME = 'memories';
@@ -32,12 +97,20 @@ export const ALL_MEMORY_CATEGORIES: { id: MemoryCategory; label: string }[] = [
 
 const VALID_CATEGORIES = new Set<MemoryCategory>(ALL_MEMORY_CATEGORIES.map((c) => c.id));
 
-export interface MemoryBackupSnapshot {
+export interface MemoryBackupSnapshot extends Partial<MemoryBackupSnapshotV2> {
   id: string;
   timestamp: string;
   count: number;
   reason: string;
   entries: MemoryEntry[];
+}
+
+function hasLocalStorage(): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
+  } catch {
+    return false;
+  }
 }
 
 function openMemoryDb(): Promise<IDBDatabase> {
@@ -46,6 +119,7 @@ function openMemoryDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
+    // Keep DB version 1 & object store 'memories' so existing IndexedDB data is preserved with zero lock/reset risk.
     const request = window.indexedDB.open(DB_NAME, 1);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -58,26 +132,35 @@ function openMemoryDb(): Promise<IDBDatabase> {
   });
 }
 
-function readLocalFallback(): MemoryEntry[] {
+function readLocalFallbackEnvelope(): {
+  entries: MemoryEntry[];
+  migrated: boolean;
+  fromVersion: number;
+} {
+  if (!hasLocalStorage()) return { entries: [], migrated: false, fromVersion: MEMORY_SCHEMA_VERSION };
   try {
     const raw = window.localStorage.getItem(FALLBACK_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as MemoryEntry[];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!raw) return { entries: [], migrated: false, fromVersion: MEMORY_SCHEMA_VERSION };
+    const parsed = JSON.parse(raw) as unknown;
+    const res = migrateMemoryPayload(parsed);
+    return { entries: res.entries, migrated: res.migrated, fromVersion: res.fromVersion };
   } catch {
-    return [];
+    return { entries: [], migrated: false, fromVersion: MEMORY_SCHEMA_VERSION };
   }
 }
 
-function writeLocalFallback(entries: MemoryEntry[]): void {
+function writeLocalFallbackEnvelope(entries: MemoryEntry[], migratedFromVersion?: number): void {
+  if (!hasLocalStorage()) return;
   try {
-    window.localStorage.setItem(FALLBACK_KEY, JSON.stringify(entries));
+    const envelope = buildVaultEnvelope(entries, migratedFromVersion);
+    window.localStorage.setItem(FALLBACK_KEY, JSON.stringify(envelope));
   } catch {
     // Ignore quota errors
   }
 }
 
 export function loadMemoryBackups(): MemoryBackupSnapshot[] {
+  if (!hasLocalStorage()) return [];
   try {
     const raw = window.localStorage.getItem(BACKUP_KEY);
     if (!raw) return [];
@@ -88,54 +171,137 @@ export function loadMemoryBackups(): MemoryBackupSnapshot[] {
   }
 }
 
-export function saveMemoryBackup(entries: MemoryEntry[], reason: string): void {
+export function saveMemoryBackup(entries: MemoryEntry[], reason: string): MemoryBackupSnapshot | null {
+  if (!hasLocalStorage()) return null;
   try {
     const existing = loadMemoryBackups();
+    const trimmed = entries.slice(0, DEFAULT_MEMORY_STORAGE_LIMITS.maxEntries);
     const snapshot: MemoryBackupSnapshot = {
       id: `bk-${Date.now()}`,
+      schemaVersion: MEMORY_SCHEMA_VERSION,
       timestamp: new Date().toISOString(),
-      count: entries.length,
+      count: trimmed.length,
       reason,
-      entries: entries.slice(0, 200),
+      integrityChecksum: computeVaultChecksum(trimmed),
+      entries: trimmed,
     };
-    window.localStorage.setItem(BACKUP_KEY, JSON.stringify([snapshot, ...existing].slice(0, 5)));
+    window.localStorage.setItem(BACKUP_KEY, JSON.stringify([snapshot, ...existing].slice(0, 6)));
+    recordTimelineEvent({
+      category: 'memory',
+      status: 'success',
+      title: 'Memory backup created',
+      summary: `Saved snapshot (${trimmed.length} entries): ${reason}.`,
+      source: 'MemoryService',
+      metadata: { count: trimmed.length, schemaVersion: MEMORY_SCHEMA_VERSION },
+    });
+    return snapshot;
   } catch {
-    // Ignore storage errors
+    return null;
   }
+}
+
+export function restoreMemoryBackup(backupId: string): MemoryEntry[] | null {
+  const backups = loadMemoryBackups();
+  const target = backups.find((b) => b.id === backupId);
+  if (!target || !Array.isArray(target.entries)) return null;
+  const migrated = migrateMemoryPayload(target.entries);
+  const limited = enforceMemoryStorageLimits(migrated.entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+  buildKnowledgeGraphFromMemories(limited.entries);
+  recordTimelineEvent({
+    category: 'memory',
+    status: 'success',
+    title: 'Memory backup restored',
+    summary: `Restored ${limited.entries.length} entries from backup (${target.reason}).`,
+    source: 'MemoryService',
+    metadata: { backupId, restoredCount: limited.entries.length, schemaVersion: MEMORY_SCHEMA_VERSION },
+  });
+  return sortMemories(limited.entries);
 }
 
 export async function loadMemories(): Promise<{
   entries: MemoryEntry[];
   backend: 'IndexedDB' | 'localStorage';
+  migratedFromVersion?: number;
 }> {
   try {
     const db = await openMemoryDb();
-    const entries = await new Promise<MemoryEntry[]>((resolve, reject) => {
+    const rawEntries = await new Promise<unknown[]>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.getAll();
-      req.onsuccess = () => resolve((req.result as MemoryEntry[]) ?? []);
+      req.onsuccess = () => resolve((req.result as unknown[]) ?? []);
       req.onerror = () => reject(req.error ?? new Error('Read failed'));
     });
     db.close();
 
-    if (entries.length === 0) {
-      const local = readLocalFallback();
-      if (local.length > 0) {
-        return { entries: pruneExpiredMemories(sortMemories(local)), backend: 'localStorage' };
+    if (rawEntries.length === 0) {
+      const local = readLocalFallbackEnvelope();
+      if (local.entries.length > 0) {
+        const limited = enforceMemoryStorageLimits(local.entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+        const sorted = sortMemories(limited.entries);
+        if (local.migrated) {
+          writeLocalFallbackEnvelope(sorted, local.fromVersion);
+          recordTimelineEvent({
+            category: 'memory',
+            status: 'success',
+            title: 'Memory schema migrated',
+            summary: `Upgraded ${sorted.length} entries from v${local.fromVersion} to v${MEMORY_SCHEMA_VERSION}.`,
+            source: 'MemoryService',
+            metadata: { fromVersion: local.fromVersion, toVersion: MEMORY_SCHEMA_VERSION, count: sorted.length },
+          });
+        }
+        buildKnowledgeGraphFromMemories(sorted);
+        return {
+          entries: sorted,
+          backend: 'localStorage',
+          migratedFromVersion: local.migrated ? local.fromVersion : undefined,
+        };
       }
     }
-    const sorted = pruneExpiredMemories(sortMemories(entries));
-    writeLocalFallback(sorted);
-    return { entries: sorted, backend: 'IndexedDB' };
+
+    const migration = migrateMemoryPayload(rawEntries);
+    const limited = enforceMemoryStorageLimits(migration.entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+    const sorted = sortMemories(limited.entries);
+    writeLocalFallbackEnvelope(sorted, migration.migrated ? migration.fromVersion : undefined);
+    buildKnowledgeGraphFromMemories(sorted);
+
+    if (migration.migrated || limited.removedExpired > 0 || limited.removedOverflow > 0) {
+      await persistAllMemories(sorted);
+      if (migration.migrated) {
+        recordTimelineEvent({
+          category: 'memory',
+          status: 'success',
+          title: 'Memory schema migrated',
+          summary: `Upgraded ${sorted.length} entries from v${migration.fromVersion} to v${MEMORY_SCHEMA_VERSION}.`,
+          source: 'MemoryService',
+          metadata: { fromVersion: migration.fromVersion, toVersion: MEMORY_SCHEMA_VERSION, count: sorted.length },
+        });
+      }
+    }
+
+    return {
+      entries: sorted,
+      backend: 'IndexedDB',
+      migratedFromVersion: migration.migrated ? migration.fromVersion : undefined,
+    };
   } catch {
-    return { entries: pruneExpiredMemories(sortMemories(readLocalFallback())), backend: 'localStorage' };
+    const local = readLocalFallbackEnvelope();
+    const limited = enforceMemoryStorageLimits(local.entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+    const sorted = sortMemories(limited.entries);
+    if (local.migrated) writeLocalFallbackEnvelope(sorted, local.fromVersion);
+    buildKnowledgeGraphFromMemories(sorted);
+    return {
+      entries: sorted,
+      backend: 'localStorage',
+      migratedFromVersion: local.migrated ? local.fromVersion : undefined,
+    };
   }
 }
 
 export async function persistAllMemories(entries: MemoryEntry[]): Promise<void> {
-  const sorted = sortMemories(entries);
-  writeLocalFallback(sorted);
+  const limited = enforceMemoryStorageLimits(entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+  const sorted = sortMemories(limited.entries);
+  writeLocalFallbackEnvelope(sorted);
 
   try {
     const db = await openMemoryDb();
@@ -151,88 +317,54 @@ export async function persistAllMemories(entries: MemoryEntry[]): Promise<void> 
     });
     db.close();
   } catch {
-    // Already mirrored in localStorage
+    // Already mirrored in versioned localStorage envelope
   }
 }
 
 export function pruneExpiredMemories(entries: MemoryEntry[]): MemoryEntry[] {
-  const now = Date.now();
-  return entries.filter((e) => {
-    if (!e.expiresAt || e.pinned) return true;
-    const exp = Date.parse(e.expiresAt);
-    return Number.isNaN(exp) || exp > now;
-  });
+  return enforceMemoryStorageLimits(entries, DEFAULT_MEMORY_STORAGE_LIMITS).entries;
 }
 
 export function sortMemories(entries: MemoryEntry[]): MemoryEntry[] {
   return [...entries].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (Boolean(a.supersededById) !== Boolean(b.supersededById)) return a.supersededById ? 1 : -1;
     const impDiff = (b.importance ?? 5) - (a.importance ?? 5);
     if (impDiff !== 0) return impDiff;
     return b.updatedAt.localeCompare(a.updatedAt);
   });
 }
 
-function tokenize(text: string): Set<string> {
-  const stopWords = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'have', 'you', 'your']);
-  return new Set(
-    text
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length >= 3 && !stopWords.has(w))
-  );
-}
-
 export function computeSimilarity(a: string, b: string): number {
-  const ta = tokenize(a);
-  const tb = tokenize(b);
-  if (ta.size === 0 || tb.size === 0) return 0;
-  let overlap = 0;
-  for (const word of ta) {
-    if (tb.has(word)) overlap++;
-  }
-  return overlap / Math.min(ta.size, tb.size);
+  return computeEntrySimilarity(a, b);
 }
 
 export function searchMemoriesContextual(entries: MemoryEntry[], query: string, limit = 10): MemoryEntry[] {
-  const q = query.trim().toLowerCase();
+  const q = query.trim();
   if (!q) return sortMemories(entries).slice(0, limit);
-  const qTokens = tokenize(q);
-
-  const results = [...entries]
-    .map((entry) => {
-      const hay = `${entry.title} ${entry.content} ${entry.category} ${(entry.tags ?? []).join(' ')}`.toLowerCase();
-      let score = 0;
-      if (hay.includes(q)) score += 6;
-      const eTokens = tokenize(hay);
-      for (const tok of qTokens) {
-        if (eTokens.has(tok)) score += 2.5;
-      }
-      if (entry.pinned) score += 2;
-      score += ((entry.importance ?? 5) / 10) * 1.5;
-      score += (entry.confidence ?? 0.85) * 0.8;
-      return { entry, score };
-    })
-    .filter((x) => x.score >= 2.2)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
-    .map((x) => x.entry);
+  const result = retrieveMemoriesForTask(entries, {
+    query: q,
+    limit,
+    minScore: 1.8,
+    includeOutdated: false,
+    includeWorkingMemory: false,
+  });
   if (entries.length > 0 && q.length >= 2) {
     recordTimelineEvent({
       category: 'memory',
       status: 'success',
       title: 'Memory retrieval',
-      summary: `Found ${results.length} matching memory record(s) out of ${entries.length}.`,
+      summary: `Found ${result.items.length} matching memory record(s) out of ${entries.length}.`,
       source: 'MemoryService',
       metadata: {
         queryLength: q.length,
-        matchCount: results.length,
+        matchCount: result.items.length,
         totalScanned: entries.length,
+        estimatedTokens: result.contextSignal.estimatedTokens,
       },
     });
   }
-  return results;
+  return result.items.map((item) => item.entry);
 }
 
 export interface MemoryConflict {
@@ -243,62 +375,41 @@ export interface MemoryConflict {
   reason: string;
 }
 
-const NEGATION_RX = /\b(not|never|don't|dont|no|hate|dislike|avoid|stop|without|disabled|disable|off)\b/i;
-const OPPOSING_PAIRS: [RegExp, RegExp][] = [
-  [/\bshort(?:er)?\b|\bbrief\b|\bconcise\b/i, /\blong(?:er)?\b|\bdetailed\b|\bthorough\b/i],
-  [/\bprefer\b|\blike\b|\blove\b|\balways\b/i, /\bhate\b|\bdislike\b|\bavoid\b|\bnever\b/i],
-  [/\bdark\b|\bamoled\b/i, /\blight\b|\bbright\b/i],
-  [/\benable(?:d)?\b|\bon\b/i, /\bdisable(?:d)?\b|\boff\b/i],
-];
-
 export function isContradictoryPair(a: MemoryEntry, b: MemoryEntry): boolean {
-  const sim = computeSimilarity(`${a.title} ${a.content}`, `${b.title} ${b.content}`);
-  if (sim < 0.5) return false;
-  if (NEGATION_RX.test(a.content) !== NEGATION_RX.test(b.content)) {
-    return true;
-  }
-  for (const [rxA, rxB] of OPPOSING_PAIRS) {
-    const aHasFirst = rxA.test(a.content);
-    const aHasSecond = rxB.test(a.content);
-    const bHasFirst = rxA.test(b.content);
-    const bHasSecond = rxB.test(b.content);
-    if ((aHasFirst && bHasSecond && !aHasSecond && !bHasFirst) || (aHasSecond && bHasFirst && !aHasFirst && !bHasSecond)) {
-      return true;
-    }
-  }
-  return false;
+  return checkContradiction(a, b).contradicts;
 }
 
 export function detectMemoryConflicts(entries: MemoryEntry[]): MemoryConflict[] {
   const conflicts: MemoryConflict[] = [];
+  const active = entries.filter((e) => !e.supersededById);
 
-  for (let i = 0; i < entries.length; i++) {
-    for (let j = i + 1; j < entries.length; j++) {
-      const a = entries[i];
-      const b = entries[j];
-      const sim = computeSimilarity(`${a.title} ${a.content}`, `${b.title} ${b.content}`);
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      const a = active[i];
+      const b = active[j];
+      const check = checkContradiction(a, b);
       // Check contradictions BEFORE duplicates so opposing negated statements
       // with high token overlap are never misclassified as duplicates.
-      if (isContradictoryPair(a, b)) {
+      if (check.contradicts) {
         conflicts.push({
           type: 'contradiction',
           entryA: a,
           entryB: b,
-          score: sim,
-          reason: `Opposing preference, negation, or conflicting value detected (${Math.round(sim * 100)}% topic overlap).`,
+          score: check.similarity,
+          reason: check.reason ?? `Opposing preference, negation, or conflicting value detected (${Math.round(check.similarity * 100)}% topic overlap).`,
         });
-      } else if (sim >= 0.78) {
+      } else if (check.similarity >= 0.78) {
         conflicts.push({
           type: 'duplicate',
           entryA: a,
           entryB: b,
-          score: sim,
-          reason: `${Math.round(sim * 100)}% overlapping terms in ${a.category}/${b.category}.`,
+          score: check.similarity,
+          reason: `${Math.round(check.similarity * 100)}% overlapping terms in ${a.category}/${b.category}.`,
         });
       }
     }
   }
-  return conflicts.slice(0, 20);
+  return conflicts.slice(0, 30);
 }
 
 export function consolidateMemories(entries: MemoryEntry[]): {
@@ -315,6 +426,8 @@ export function consolidateMemories(entries: MemoryEntry[]): {
     // First check if this item is a true (non-contradictory) duplicate of an already-kept entry
     const dupIndex = kept.findIndex(
       (k) =>
+        !k.supersededById &&
+        !item.supersededById &&
         !isContradictoryPair(k, item) &&
         computeSimilarity(`${k.title} ${k.content}`, `${item.title} ${item.content}`) >= 0.85
     );
@@ -326,22 +439,34 @@ export function consolidateMemories(entries: MemoryEntry[]): {
         confidence: Math.max(existing.confidence ?? 0.8, item.confidence ?? 0.8),
         pinned: existing.pinned || item.pinned,
         version: (existing.version ?? 1) + 1,
+        lastVerifiedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
+        tags: Array.from(new Set([...(existing.tags ?? []), ...(item.tags ?? [])])).slice(0, 12),
       };
       removedCount++;
       continue;
     }
 
-    // Never merge opposing statements; keep both as separate records for owner review
-    const conflictIdx = kept.findIndex((k) => isContradictoryPair(k, item));
+    // Never merge opposing statements; keep both as separate records and link conflictsWithIds
+    const conflictIdx = kept.findIndex((k) => !k.supersededById && isContradictoryPair(k, item));
     if (conflictIdx >= 0) {
       preservedConflicts++;
-      kept.push(item);
+      const other = kept[conflictIdx];
+      kept[conflictIdx] = {
+        ...other,
+        conflictsWithIds: Array.from(new Set([...(other.conflictsWithIds ?? []), item.id])),
+      };
+      kept.push({
+        ...item,
+        conflictsWithIds: Array.from(new Set([...(item.conflictsWithIds ?? []), other.id])),
+      });
       continue;
     }
 
     kept.push(item);
   }
+
+  buildKnowledgeGraphFromMemories(kept);
   if (removedCount > 0 || preservedConflicts > 0) {
     recordTimelineEvent({
       category: 'memory',
@@ -355,6 +480,51 @@ export function consolidateMemories(entries: MemoryEntry[]): {
   return { entries: kept, removedCount, preservedConflicts };
 }
 
+export function resolveMemoryConflict(
+  entries: MemoryEntry[],
+  entryAId: string,
+  entryBId: string,
+  action: ConflictResolutionAction
+): MemoryEntry[] {
+  const next = resolveConflictPair(entries, entryAId, entryBId, action);
+  recordTimelineEvent({
+    category: 'memory',
+    status: 'success',
+    title: 'Memory conflict resolved',
+    summary: `Applied "${action}" resolution between two memory entries.`,
+    source: 'MemoryService',
+    metadata: { action, entryAId, entryBId },
+  });
+  return next;
+}
+
+export function runMemoryMaintenance(entries: MemoryEntry[]): {
+  entries: MemoryEntry[];
+  removedExpired: number;
+  removedOverflow: number;
+  cleanedRefs: number;
+  integrity: MemoryIntegrityReport;
+} {
+  const result = enforceMemoryStorageLimits(entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+  buildKnowledgeGraphFromMemories(result.entries);
+  const integrity = validateMemoryVault(result.entries, DEFAULT_MEMORY_STORAGE_LIMITS);
+  if (result.removedExpired > 0 || result.removedOverflow > 0 || result.cleanedRefs > 0) {
+    recordTimelineEvent({
+      category: 'memory',
+      status: 'success',
+      title: 'Memory maintenance cleanup',
+      summary: `Removed ${result.removedExpired} expired, ${result.removedOverflow} overflow, cleaned ${result.cleanedRefs} stale link(s).`,
+      source: 'MemoryService',
+      metadata: {
+        removedExpired: result.removedExpired,
+        removedOverflow: result.removedOverflow,
+        cleanedRefs: result.cleanedRefs,
+      },
+    });
+  }
+  return { ...result, integrity };
+}
+
 export function createMemoryEntry(params: {
   title: string;
   content: string;
@@ -365,72 +535,106 @@ export function createMemoryEntry(params: {
   source?: MemoryEntry['source'];
   tags?: string[];
   expiresAt?: string;
+  memoryLayer?: MemoryLayer;
+  factStatus?: MemoryFactStatus;
+  expirationPolicy?: MemoryExpirationPolicy;
+  projectId?: string;
+  conversationId?: string;
 }): MemoryEntry {
   const now = new Date().toISOString();
+  const contentFilter = filterSensitiveMemoryContent(params.content);
+  const titleFilter = filterSensitiveMemoryContent(params.title || 'Untitled Note');
+  const memoryLayer = inferMemoryLayer(params.category, params.memoryLayer);
+  const factStatus = inferFactStatus({
+    source: params.source ?? 'user',
+    category: params.category,
+    content: contentFilter.text,
+    explicit: params.factStatus,
+  });
+  const expirationPolicy = inferExpirationPolicy({
+    layer: memoryLayer,
+    factStatus,
+    expiresAt: params.expiresAt,
+    explicit: params.expirationPolicy,
+  });
+  const expiresAt = params.expiresAt ?? computeExpiresAt(expirationPolicy, now);
+
   return {
     id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    title: params.title.trim() || 'Untitled Note',
-    content: params.content.trim(),
+    title: titleFilter.blocked ? 'Redacted Note' : titleFilter.text.trim() || 'Untitled Note',
+    content: contentFilter.blocked
+      ? '[BLOCKED_SENSITIVE_VALUE]'
+      : contentFilter.text.trim().slice(0, DEFAULT_MEMORY_STORAGE_LIMITS.maxContentChars),
     category: params.category,
     pinned: Boolean(params.pinned),
     importance: params.importance ?? 6,
-    confidence: params.confidence ?? 0.9,
+    confidence: params.confidence ?? (factStatus === 'confirmed-fact' ? 0.95 : 0.85),
     source: params.source ?? 'user',
     tags: params.tags ?? [],
     version: 1,
-    expiresAt: params.expiresAt,
+    expiresAt,
+    schemaVersion: MEMORY_SCHEMA_VERSION,
+    memoryLayer,
+    factStatus,
+    expirationPolicy,
+    lastVerifiedAt: now,
+    projectId: params.projectId?.trim().slice(0, 80) || undefined,
+    conversationId: params.conversationId?.trim().slice(0, 100) || undefined,
+    outdated: false,
+    accessCount: 0,
+    redacted: Boolean(contentFilter.redacted || titleFilter.redacted) || undefined,
     createdAt: now,
     updatedAt: now,
   };
 }
 
-export function buildMemoryContextForAI(entries: MemoryEntry[], query?: string): string[] {
-  const selected = query
-    ? searchMemoriesContextual(entries, query, 8)
-    : sortMemories(entries).slice(0, 10);
-  return selected.map(
+export function buildMemoryContextForAI(
+  entries: MemoryEntry[],
+  query?: string,
+  opts?: Omit<MemoryRetrievalRequest, 'query'>
+): string[] {
+  if (query && query.trim()) {
+    return retrieveMemoriesForTask(entries, { query, ...opts }).promptLines;
+  }
+  const active = sortMemories(entries)
+    .filter((e) => !e.supersededById && !e.outdated)
+    .slice(0, 8);
+  return active.map(
     (e) =>
-      `[${e.category}|imp:${e.importance ?? 5}] ${e.title}: ${e.content}`
+      `[${e.memoryLayer ?? inferMemoryLayer(e.category)}|${e.category}|${e.factStatus ?? 'user-stated'}|imp:${e.importance ?? 5}] ${e.title}: ${e.content}`
+  );
+}
+
+export function exportMemoryVaultJson(entries: MemoryEntry[]): string {
+  const envelope = buildVaultEnvelope(entries);
+  const graph = loadKnowledgeGraphSnapshot();
+  return JSON.stringify(
+    {
+      ...envelope,
+      exportType: 'nexus-memory-intelligence-vault',
+      knowledgeGraph: {
+        nodeCount: graph.nodes.length,
+        edgeCount: graph.edges.length,
+        nodes: graph.nodes,
+        edges: graph.edges,
+      },
+    },
+    null,
+    2
   );
 }
 
 export function parseImportedMemories(rawJson: string): MemoryEntry[] {
   const parsed = JSON.parse(rawJson) as unknown;
-  const list = Array.isArray(parsed)
-    ? parsed
-    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { entries?: unknown }).entries)
-      ? (parsed as { entries: unknown[] }).entries
-      : null;
-
-  if (!list) {
-    throw new Error('JSON file must contain an array of memory entries.');
+  const migration = migrateMemoryPayload(parsed);
+  if (
+    migration.entries.length === 0 &&
+    !Array.isArray(parsed) &&
+    !(parsed && typeof parsed === 'object' && Array.isArray((parsed as { entries?: unknown }).entries))
+  ) {
+    throw new Error('JSON file must contain an array of memory entries or a v2 memory vault envelope.');
   }
-
-  const normalized: MemoryEntry[] = [];
-
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Partial<MemoryEntry>;
-    if (typeof obj.content !== 'string' || !obj.content.trim()) continue;
-    const now = new Date().toISOString();
-    normalized.push({
-      id: typeof obj.id === 'string' && obj.id ? obj.id : `mem-${Date.now()}-${normalized.length}`,
-      title: typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : 'Imported Note',
-      content: obj.content.trim(),
-      category: obj.category && VALID_CATEGORIES.has(obj.category) ? obj.category : 'note',
-      pinned: Boolean(obj.pinned),
-      importance: typeof obj.importance === 'number' ? Math.min(10, Math.max(1, obj.importance)) : 5,
-      confidence: typeof obj.confidence === 'number' ? Math.min(1, Math.max(0, obj.confidence)) : 0.85,
-      source: obj.source ?? 'import',
-      tags: Array.isArray(obj.tags) ? obj.tags.map(String) : [],
-      version: typeof obj.version === 'number' ? obj.version : 1,
-      expiresAt: typeof obj.expiresAt === 'string' ? obj.expiresAt : undefined,
-      createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
-      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
-    });
-  }
-
-  return normalized;
+  return enforceMemoryStorageLimits(migration.entries, DEFAULT_MEMORY_STORAGE_LIMITS).entries;
 }
 
 export function matchMemorySaveCommand(rawText: string): string | null {
@@ -449,50 +653,70 @@ export function matchMemorySaveCommand(rawText: string): string | null {
   return null;
 }
 
-export function extractLocalHeuristicMemories(userMessage: string): MemoryEntry[] {
+export function extractLocalHeuristicMemories(
+  userMessage: string,
+  meta?: { conversationId?: string; projectId?: string }
+): MemoryEntry[] {
   const text = userMessage.trim();
-  if (text.length < 10) return [];
+  if (isLowValueStatement(text)) return [];
+  const privacy = filterSensitiveMemoryContent(text);
+  if (privacy.blocked) return [];
+  const safeText = privacy.text;
   const extracted: MemoryEntry[] = [];
 
-  if (/\b(i prefer|always\s+(?:use|reply|answer|keep)|shorter answers|concise answers|detailed answers)\b/i.test(text)) {
+  if (/\b(i prefer|always\s+(?:use|reply|answer|keep)|shorter answers|concise answers|detailed answers)\b/i.test(safeText)) {
     extracted.push(
       createMemoryEntry({
         title: 'Communication / Workflow Preference',
-        content: text.slice(0, 220),
+        content: safeText.slice(0, 220),
         category: 'preference',
+        memoryLayer: 'preference',
+        factStatus: 'user-stated',
         importance: 8,
         confidence: 0.85,
         source: 'auto-learned',
         tags: ['auto', 'preference'],
+        conversationId: meta?.conversationId,
+        projectId: meta?.projectId,
       })
     );
-  } else if (/\b(you made a mistake|wrong|correction|actually i meant|next time)\b/i.test(text)) {
+  } else if (/\b(you made a mistake|wrong|correction|actually i meant|next time)\b/i.test(safeText)) {
     extracted.push(
       createMemoryEntry({
         title: 'Learned Correction',
-        content: text.slice(0, 220),
+        content: safeText.slice(0, 220),
         category: 'correction',
+        memoryLayer: 'preference',
+        factStatus: 'confirmed-fact',
         importance: 9,
-        confidence: 0.88,
+        confidence: 0.9,
         source: 'correction',
         tags: ['auto', 'correction'],
+        conversationId: meta?.conversationId,
+        projectId: meta?.projectId,
       })
     );
-  } else if (/\b(my name is|i am working on|my project|my goal is|i live in|i study)\b/i.test(text)) {
-    const category: MemoryCategory = /goal/i.test(text)
+  } else if (/\b(my name is|i am working on|my project|my goal is|i live in|i study|i use)\b/i.test(safeText)) {
+    const category: MemoryCategory = /goal/i.test(safeText)
       ? 'goal'
-      : /project|working on/i.test(text)
+      : /project|working on/i.test(safeText)
         ? 'project'
         : 'fact';
+    const isTemporary = /\b(temporarily|for now|today|this week)\b/i.test(safeText);
     extracted.push(
       createMemoryEntry({
         title: `Auto-Learned ${category === 'goal' ? 'Goal' : category === 'project' ? 'Project' : 'Fact'}`,
-        content: text.slice(0, 220),
+        content: safeText.slice(0, 220),
         category,
-        importance: 7,
-        confidence: 0.82,
+        memoryLayer: inferMemoryLayer(category),
+        factStatus: isTemporary ? 'temporary' : 'user-stated',
+        expirationPolicy: isTemporary ? '7d' : 'never',
+        importance: isTemporary ? 5 : 7,
+        confidence: isTemporary ? 0.68 : 0.84,
         source: 'auto-learned',
         tags: ['auto', category],
+        conversationId: meta?.conversationId,
+        projectId: meta?.projectId,
       })
     );
   }
@@ -503,32 +727,66 @@ export async function extractMemoriesFromTurn(params: {
   userMessage: string;
   assistantReply: string;
   model?: GeminiModelId;
+  conversationId?: string;
+  projectId?: string;
 }): Promise<MemoryEntry[]> {
+  if (isLowValueStatement(params.userMessage)) return [];
+  const msgPrivacy = filterSensitiveMemoryContent(params.userMessage);
+  if (msgPrivacy.blocked) return [];
+
   try {
     const routed = resolveModelForTask('memory-extract', params.model);
     const res = await fetch(apiUrl('/api/ai/memory-extract'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...params, model: routed.model }),
+      body: JSON.stringify({
+        userMessage: msgPrivacy.text,
+        assistantReply: filterSensitiveMemoryContent(params.assistantReply).text,
+        model: routed.model,
+      }),
     });
-    if (!res.ok) return extractLocalHeuristicMemories(params.userMessage);
+    if (!res.ok) {
+      return extractLocalHeuristicMemories(msgPrivacy.text, {
+        conversationId: params.conversationId,
+        projectId: params.projectId,
+      });
+    }
     const data = (await res.json()) as {
-      memories?: { title?: string; content?: string; category?: MemoryCategory; importance?: number; confidence?: number }[];
+      memories?: {
+        title?: string;
+        content?: string;
+        category?: MemoryCategory;
+        memoryLayer?: MemoryLayer;
+        factStatus?: MemoryFactStatus;
+        expirationPolicy?: MemoryExpirationPolicy;
+        importance?: number;
+        confidence?: number;
+      }[];
     };
     if (!Array.isArray(data.memories) || data.memories.length === 0) return [];
-    const extracted = data.memories
-      .filter((m) => typeof m.content === 'string' && m.content.trim().length >= 5)
-      .map((m) =>
+    const extracted: MemoryEntry[] = [];
+    for (const m of data.memories) {
+      if (typeof m.content !== 'string' || m.content.trim().length < 8) continue;
+      if (isLowValueStatement(m.content)) continue;
+      const filter = filterSensitiveMemoryContent(m.content);
+      if (filter.blocked) continue;
+      extracted.push(
         createMemoryEntry({
           title: m.title || 'Learned Insight',
-          content: m.content!.trim(),
+          content: filter.text.trim(),
           category: m.category && VALID_CATEGORIES.has(m.category) ? m.category : 'insight',
+          memoryLayer: m.memoryLayer,
+          factStatus: m.factStatus,
+          expirationPolicy: m.expirationPolicy,
           importance: typeof m.importance === 'number' ? Math.min(10, Math.max(1, m.importance)) : 7,
-          confidence: typeof m.confidence === 'number' ? Math.min(1, Math.max(0, m.confidence)) : 0.85,
+          confidence: typeof m.confidence === 'number' ? Math.min(1, Math.max(0, m.confidence)) : 0.82,
           source: 'auto-learned',
           tags: ['auto-learned'],
+          conversationId: params.conversationId,
+          projectId: params.projectId,
         })
       );
+    }
     if (extracted.length > 0) {
       recordTimelineEvent({
         category: 'memory',
@@ -541,7 +799,41 @@ export async function extractMemoriesFromTurn(params: {
     }
     return extracted;
   } catch {
-    return extractLocalHeuristicMemories(params.userMessage);
+    return extractLocalHeuristicMemories(msgPrivacy.text, {
+      conversationId: params.conversationId,
+      projectId: params.projectId,
+    });
   }
 }
 
+export function ingestExtractedMemories(
+  existingEntries: MemoryEntry[],
+  candidates: MemoryCandidate[]
+): MemoryIngestionReport {
+  const report = ingestMemoryCandidates(existingEntries, candidates);
+  if (
+    report.accepted.length > 0 ||
+    report.mergedDuplicates.length > 0 ||
+    report.preservedContradictions.length > 0 ||
+    report.blockedSensitive.length > 0
+  ) {
+    recordTimelineEvent({
+      category: 'memory',
+      status: report.blockedSensitive.length > 0 ? 'pending' : 'success',
+      title: 'Memory ingestion',
+      summary: `Saved ${report.accepted.length}, merged ${report.mergedDuplicates.length} duplicate(s), flagged ${report.preservedContradictions.length} contradiction(s), blocked ${report.blockedSensitive.length} sensitive item(s).`,
+      source: 'MemoryEngine',
+      metadata: {
+        accepted: report.accepted.length,
+        mergedDuplicates: report.mergedDuplicates.length,
+        contradictions: report.preservedContradictions.length,
+        blockedSensitive: report.blockedSensitive.length,
+      },
+    });
+  }
+  return report;
+}
+
+export function getMemoryEngineStats(entries: MemoryEntry[]): MemoryStats {
+  return computeMemoryStats(entries);
+}

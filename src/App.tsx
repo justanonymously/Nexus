@@ -183,11 +183,15 @@ import {
   saveRoutines,
 } from './modules/automation/automationService';
 import {
+  buildKnowledgeGraphFromMemories,
   buildMemoryContextForAI,
-  createMemoryEntry,
+  clearKnowledgeGraphCache,
   extractMemoriesFromTurn,
+  ingestExtractedMemories,
   loadMemories,
   persistAllMemories,
+  retrieveMemoriesForTask,
+  setWorkingMemoryItem,
 } from './modules/memory/memoryService';
 import {
   computeNextOccurrence,
@@ -900,32 +904,58 @@ export default function App() {
     appendLog('info', 'AppControl', 'Removed custom app shortcut.');
   };
 
-  // Stage 5 Memory handlers
+  // Stage 5 / Phase 4.5 Memory handlers
   const handleAddMemory = (
     title: string,
     content: string,
     category: MemoryCategory,
-    pinned = false
+    pinned = false,
+    extras?: Partial<Pick<MemoryEntry, 'importance' | 'confidence' | 'factStatus' | 'expirationPolicy' | 'memoryLayer' | 'projectId'>>
   ) => {
-    const entry = createMemoryEntry({ title, content, category, pinned });
-    setMemories((prev) => {
-      const next = [entry, ...prev];
-      void persistAllMemories(next);
-      return next;
-    });
+    const report = ingestExtractedMemories(memories, [
+      {
+        title,
+        content,
+        category,
+        pinned,
+        source: 'user',
+        importance: extras?.importance,
+        confidence: extras?.confidence,
+        factStatus: extras?.factStatus,
+        expirationPolicy: extras?.expirationPolicy,
+        memoryLayer: extras?.memoryLayer,
+        projectId: extras?.projectId,
+      },
+    ]);
+    if (report.blockedSensitive.length > 0) {
+      appendLog('warn', 'MemoryPrivacy', report.blockedSensitive[0].reason);
+      return;
+    }
+    setMemories(report.entries);
+    void persistAllMemories(report.entries);
+    if (report.preservedContradictions.length > 0) {
+      appendLog('warn', 'Memory', 'Contradiction detected — both memories preserved for review.');
+    }
+    const created = report.accepted[0];
     recordTimelineEvent({
       category: 'memory',
       status: 'success',
-      title: 'Memory created',
-      summary: `${entry.category}: ${entry.title}`,
+      title: created ? 'Memory created' : 'Duplicate memory updated',
+      summary: created ? `${created.category}: ${created.title}` : `Merged duplicate: ${title}`,
       source: 'MemoryVault',
-      metadata: { memoryId: entry.id, category: entry.category, pinned: entry.pinned },
+      metadata: {
+        memoryId: created?.id ?? null,
+        category,
+        pinned,
+        conflictsFlagged: report.preservedContradictions.length,
+      },
     });
   };
 
   const handleUpdateMemory = (updated: MemoryEntry) => {
     setMemories((prev) => {
       const next = prev.map((m) => (m.id === updated.id ? updated : m));
+      buildKnowledgeGraphFromMemories(next);
       void persistAllMemories(next);
       return next;
     });
@@ -941,7 +971,14 @@ export default function App() {
 
   const handleDeleteMemory = (id: string) => {
     setMemories((prev) => {
-      const next = prev.filter((m) => m.id !== id);
+      const next = prev
+        .filter((m) => m.id !== id)
+        .map((m) => ({
+          ...m,
+          conflictsWithIds: m.conflictsWithIds?.filter((cid) => cid !== id),
+          relatedIds: m.relatedIds?.filter((rid) => rid !== id),
+        }));
+      buildKnowledgeGraphFromMemories(next);
       void persistAllMemories(next);
       return next;
     });
@@ -956,19 +993,16 @@ export default function App() {
   };
 
   const handleImportMemories = (imported: MemoryEntry[]) => {
-    setMemories((prev) => {
-      const existingIds = new Set(prev.map((m) => m.id));
-      const merged = [
-        ...imported.filter((item) => !existingIds.has(item.id)),
-        ...prev,
-      ];
-      void persistAllMemories(merged);
-      return merged;
+    setMemories(() => {
+      buildKnowledgeGraphFromMemories(imported);
+      void persistAllMemories(imported);
+      return imported;
     });
   };
 
   const handleClearMemories = () => {
     setMemories([]);
+    clearKnowledgeGraphCache();
     void persistAllMemories([]);
     appendLog('warn', 'Memory', 'Cleared all local memory records.');
   };
@@ -1422,6 +1456,15 @@ export default function App() {
         }
       };
 
+      // Phase 4.5: Query-aware memory retrieval (strictly informational, zero tool authorization)
+      const retrieval = settings.shareMemoryWithAI
+        ? retrieveMemoriesForTask(memories, {
+            query: cmd,
+            conversationId: activeSession.id,
+            limit: 8,
+          })
+        : null;
+
       try {
         // Backend ModelRouter handles classification, capability matching, retries,
         // circuit breaking, and pre-delta provider fallback across Gemini + Groq.
@@ -1431,7 +1474,14 @@ export default function App() {
           thinkingLevel: settings.thinkingLevel,
           previousInteractionId: activeSession.interactionId,
           recentHistory: historyForModel,
-          memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
+          memoryContext: retrieval ? retrieval.promptLines : [],
+          memorySignal: retrieval
+            ? {
+                matchCount: retrieval.contextSignal.matchCount,
+                estimatedTokens: retrieval.contextSignal.estimatedTokens,
+                projectMatched: retrieval.contextSignal.projectMatched,
+              }
+            : undefined,
           personaContext: buildProfileContextString(nexusProfile),
           assistantName: settings.assistantName,
           personalityTone: settings.personalityTone,
@@ -1524,7 +1574,7 @@ export default function App() {
             routingMode,
             usedFallback,
             historyTurns: historyForModel.length,
-            memoryContextCount: settings.shareMemoryWithAI ? memoryContext.length : 0,
+            memoryContextCount: retrieval ? retrieval.contextSignal.matchCount : 0,
             conversationId: activeSession.id,
           },
         });
@@ -1538,14 +1588,22 @@ export default function App() {
             userMessage: cmd,
             assistantReply: reply,
             model: settings.selectedModel,
+            conversationId: activeSession.id,
           }).then((learned) => {
             if (learned.length === 0) return;
             setMemories((prev) => {
-              const merged = [...learned, ...prev];
-              void persistAllMemories(merged);
-              return merged;
+              const report = ingestExtractedMemories(prev, learned);
+              void persistAllMemories(report.entries);
+              if (report.preservedContradictions.length > 0) {
+                appendLog(
+                  'warn',
+                  'AutoMemory',
+                  `Preserved ${report.preservedContradictions.length} contradiction(s) for review.`
+                );
+              }
+              return report.entries;
             });
-            appendLog('info', 'AutoMemory', `Learned ${learned.length} memory item(s) automatically.`);
+            appendLog('info', 'AutoMemory', `Processed ${learned.length} extracted memory candidate(s).`);
           });
         }
       } catch (err) {
@@ -1620,6 +1678,7 @@ export default function App() {
       activeExecutionRun,
       appendLog,
       handleRunAutonomousGoal,
+      memories,
       memoryContext,
       nexusProfile,
       pendingSafetyAction,
@@ -1876,12 +1935,15 @@ export default function App() {
       setIsPlanningTask(true);
       setCoreState('thinking');
       try {
+        const planHints = settings.shareMemoryWithAI
+          ? retrieveMemoriesForTask(memories, { query: cleaned, limit: 6 }).promptLines
+          : [];
         const plan = await createIntelligentTaskPlan({
           request: cleaned,
           model: settings.selectedModel,
           context: {
             serverOnline: serverHealth.status === 'online',
-            memoryHints: memoryContext,
+            memoryHints: planHints,
           },
         });
         setActiveTaskPlan(plan);
@@ -1902,7 +1964,7 @@ export default function App() {
         setIsPlanningTask(false);
       }
     },
-    [appendLog, isPlanningTask, memoryContext, serverHealth.status, settings.selectedModel]
+    [appendLog, isPlanningTask, memories, serverHealth.status, settings.selectedModel, settings.shareMemoryWithAI]
   );
 
   const handleApplyRevisedPlan = useCallback(
@@ -1927,15 +1989,23 @@ export default function App() {
       const prior = getLatestRunForPlan(plan.id);
       setCoreState('executing');
       try {
+        const execHints = settings.shareMemoryWithAI
+          ? retrieveMemoriesForTask(memories, { query: plan.summary, limit: 6 }).promptLines
+          : [];
         const result = await startPlanExecution(plan, {
           model: settings.selectedModel,
           memories,
           context: {
             serverOnline: serverHealth.status === 'online',
-            memoryHints: memoryContext,
+            memoryHints: execHints,
           },
           alreadyCompletedSignatures:
             prior?.status === 'interrupted' ? prior.completedSignatures : undefined,
+        });
+        setWorkingMemoryItem({
+          key: `last-execution-${plan.id.slice(-6)}`,
+          value: `Plan "${plan.summary.slice(0, 80)}" finished ${result.status} (${result.completedCount}/${result.totalSteps} verified steps).`,
+          source: 'planner',
         });
         setActiveExecutionRun(result);
         setCoreState(result.status === 'completed' ? 'success' : result.status === 'cancelled' ? 'idle' : 'error');
@@ -1953,7 +2023,7 @@ export default function App() {
         );
       }
     },
-    [appendLog, memories, memoryContext, serverHealth.status, settings.selectedModel]
+    [appendLog, memories, serverHealth.status, settings.selectedModel, settings.shareMemoryWithAI]
   );
 
   const handleTestPermission = async (permissionId: string) => {

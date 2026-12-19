@@ -20,6 +20,8 @@ export interface ClassifierInput {
   isVoiceTranscription?: boolean;
   requiresJson?: boolean;
   requiresStreaming?: boolean;
+  /** Non-sensitive estimated token count of retrieved memory context (never stores content). */
+  extraContextTokens?: number;
   /** Optional explicit hint from trusted internal callers (e.g. Task Planner). */
   categoryHint?: RoutingCategory;
 }
@@ -51,9 +53,10 @@ const SIMPLE_FACTUAL_RE =
 const SHORT_CONTINUATION_RE =
   /^(?:yes|yeah|yep|ok|okay|sure|no|nope|continue|proceed|go\s+ahead|cancel|next|resume)[.!]*$/i;
 
-function estimateTokens(message: string, historyTextLength = 0): number {
+function estimateTokens(message: string, historyTextLength = 0, extraContextTokens = 0): number {
   const totalChars = Math.max(0, message.length + historyTextLength);
-  return Math.max(1, Math.ceil(totalChars / 4));
+  const extra = Number.isFinite(extraContextTokens) && extraContextTokens > 0 ? Math.round(extraContextTokens) : 0;
+  return Math.max(1, Math.ceil(totalChars / 4) + extra);
 }
 
 function dedupeCaps(caps: ProviderCapability[]): ProviderCapability[] {
@@ -64,7 +67,7 @@ export function classifyRoutingRequest(input: ClassifierInput): RoutingClassific
   const text = (input.message ?? '').trim();
   const lower = text.toLowerCase();
   const words = text ? text.split(/\s+/).length : 0;
-  const contextEstimateTokens = estimateTokens(text, input.historyTextLength);
+  const contextEstimateTokens = estimateTokens(text, input.historyTextLength, input.extraContextTokens);
   const streaming = input.requiresStreaming !== false;
 
   const baseCaps = (extras: ProviderCapability[] = []): ProviderCapability[] => {

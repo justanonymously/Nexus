@@ -289,11 +289,18 @@ export const NEXUS_21_MODULE_REGISTRY: NexusModuleDescriptor[] = [
   },
   {
     id: 'knowledge-graph',
-    name: 'Knowledge Graph',
-    phase: 'NEXUS 2.1 · Phase 2',
-    readiness: 'planned',
-    description: 'Interface prepared for entity/relationship extraction, contradiction edges, and subgraph retrieval over Memory Vault.',
-    dependsOn: ['src/modules/memory/memoryService.ts'],
+    name: 'Knowledge Graph & Memory Intelligence',
+    phase: 'NEXUS 2.1 · Phase 4.5',
+    readiness: 'ready',
+    description: '8-layer v2 memory engine, local typed KnowledgeGraphProvider with contradiction/supersede edges, semantic/graph-boosted retrieval, privacy filtering, and integrity validation.',
+    dependsOn: [
+      'src/modules/memory/memoryService.ts',
+      'src/modules/memory/memoryEngine.ts',
+      'src/modules/memory/memoryRetrieval.ts',
+      'src/modules/memory/knowledgeGraph.ts',
+      'src/modules/memory/memorySchema.ts',
+      'src/modules/memory/memoryPrivacy.ts',
+    ],
   },
   {
     id: 'visual-automation',

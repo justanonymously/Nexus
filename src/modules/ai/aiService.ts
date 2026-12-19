@@ -22,6 +22,7 @@ export interface StreamChatParams {
   customInstructions?: string;
   clientRequestId?: string;
   routingPreferences?: Partial<UserRoutingPreferences>;
+  memorySignal?: { matchCount: number; estimatedTokens: number; projectMatched?: boolean };
   allowDuplicate?: boolean;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
@@ -171,6 +172,7 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
         customInstructions: params.customInstructions,
         clientRequestId: params.clientRequestId,
         routingPreferences: params.routingPreferences,
+        memorySignal: params.memorySignal,
         allowDuplicate: params.allowDuplicate,
         stream: true,
       }),

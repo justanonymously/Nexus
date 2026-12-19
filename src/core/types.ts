@@ -188,6 +188,39 @@ export type MemoryCategory =
   | 'short-term'
   | 'event';
 
+export type MemoryLayer =
+  | 'working'
+  | 'short-term'
+  | 'long-term'
+  | 'episodic'
+  | 'semantic'
+  | 'procedural'
+  | 'project'
+  | 'preference';
+
+export type MemoryFactStatus =
+  | 'confirmed-fact'
+  | 'user-stated'
+  | 'assumption'
+  | 'temporary'
+  | 'ai-conclusion';
+
+export type MemoryExpirationPolicy =
+  | 'never'
+  | 'session'
+  | '24h'
+  | '7d'
+  | '30d'
+  | '90d'
+  | 'custom';
+
+export interface MemoryRelationship {
+  targetId: string;
+  relation: 'related-to' | 'depends-on' | 'supports' | 'contradicts' | 'supersedes' | 'part-of';
+  weight: number; // 0..1
+  updatedAt: string;
+}
+
 export interface MemoryEntry {
   id: string;
   title: string;
@@ -201,6 +234,21 @@ export interface MemoryEntry {
   version?: number;
   expiresAt?: string;
   relatedIds?: string[];
+  // Phase 4.5 optional extensions (fully backward compatible with v1)
+  schemaVersion?: number;
+  memoryLayer?: MemoryLayer;
+  factStatus?: MemoryFactStatus;
+  expirationPolicy?: MemoryExpirationPolicy;
+  lastVerifiedAt?: string;
+  projectId?: string;
+  conversationId?: string;
+  supersededById?: string;
+  conflictsWithIds?: string[];
+  outdated?: boolean;
+  accessCount?: number;
+  lastAccessedAt?: string;
+  redacted?: boolean;
+  relationships?: MemoryRelationship[];
   createdAt: string;
   updatedAt: string;
 }

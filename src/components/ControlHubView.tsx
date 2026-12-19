@@ -78,6 +78,7 @@ interface ControlHubViewProps {
 type HubTab = 'agents' | 'device' | 'timeline' | 'evolution' | 'trust' | 'models';
 
 const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[] = [
+  { feature: 'Memory Intelligence Engine (P4.5)', status: 'IMPLEMENTED AND TESTED', note: '8-layer v2 schema, migration, privacy filter, semantic/graph retrieval, conflict resolution, Knowledge Graph & backups.' },
   { feature: 'Automatic Model Router (P4.4)', status: 'IMPLEMENTED AND TESTED', note: '9-category classifier, capability matching, fallback, retries, circuit breaker, dedup, telemetry & overrides.' },
   { feature: 'Multi-Model Infrastructure (P4.3)', status: 'IMPLEMENTED AND TESTED', note: 'ModelRegistry, ProviderManager, GeminiProvider, OpenAI-compatible adapter (Groq verified) & health probes.' },
   { feature: 'Persistent Conversation & Transcript (2.1 P4.2.1)', status: 'IMPLEMENTED AND TESTED', note: 'IndexedDB (+localStorage fallback), redaction, dedup, short-reply resolver, live SSE streaming & recovery.' },
@@ -85,7 +86,7 @@ const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[]
   { feature: 'Intelligent Task Planner (2.1 P4.1)', status: 'IMPLEMENTED AND TESTED', note: 'Plan-only analyzer, DAG wave ordering, priority/deadlines, validation, revised plans & Timeline sync.' },
   { feature: 'Device Intelligence Center (2.1 P3)', status: 'IMPLEMENTED (APK DEVICE CHECK PENDING)', note: 'Real Kotlin + Web provider, 5-state permissions, latency, alerts & Timeline sync. No fake metrics.' },
   { feature: 'Activity & Intelligence Timeline (2.1 P1)', status: 'IMPLEMENTED AND TESTED', note: 'Persistent redacted timeline wired to commands, AI, agents, tools, memory, reminders, errors & trust.' },
-  { feature: 'NEXUS 2.1 Phase 2 Interfaces', status: 'CONTRACTS PREPARED', note: 'Knowledge Graph, Visual Automation & Multi-Model contracts ready; Device Intelligence implemented.' },
+  { feature: 'NEXUS 2.1 Phase 2 Interfaces', status: 'MOSTLY IMPLEMENTED', note: 'Device Intelligence, Multi-Model & Knowledge Graph ready; Visual Automation contract prepared.' },
   { feature: 'Trust Policy Enforcement (L1 / L2 / L3)', status: 'IMPLEMENTED AND TESTED', note: 'evaluateTrustDecision() enforced directly in App.tsx command pipeline.' },
   { feature: 'Memory Contradiction & Duplicate Fix', status: 'IMPLEMENTED AND TESTED', note: 'Opposing negations/antonyms checked before merge; separate records preserved.' },
   { feature: 'Genuine Task Execution & Honest Statuses', status: 'IMPLEMENTED AND TESTED', note: 'Runs real registered tools; non-native/unmatched steps honestly marked SIMULATED.' },
