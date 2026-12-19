@@ -7,6 +7,7 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Trash2,
   XCircle,
@@ -42,6 +43,7 @@ import {
 import type { GeminiModelId, MemoryEntry } from '../core/types';
 import { recordTimelineEvent } from '../modules/timeline/timelineStore';
 import { TimelineView } from './TimelineView';
+import { DeviceIntelligenceView } from './DeviceIntelligenceView';
 
 interface ControlHubViewProps {
   selectedModel: GeminiModelId;
@@ -52,11 +54,12 @@ interface ControlHubViewProps {
   onLogEvent: (level: 'info' | 'warn' | 'error', source: string, msg: string) => void;
 }
 
-type HubTab = 'agents' | 'timeline' | 'evolution' | 'trust' | 'models';
+type HubTab = 'agents' | 'device' | 'timeline' | 'evolution' | 'trust' | 'models';
 
 const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[] = [
+  { feature: 'Device Intelligence Center (2.1 P3)', status: 'IMPLEMENTED (APK DEVICE CHECK PENDING)', note: 'Real Kotlin + Web provider, 5-state permissions, latency, alerts & Timeline sync. No fake metrics.' },
   { feature: 'Activity & Intelligence Timeline (2.1 P1)', status: 'IMPLEMENTED AND TESTED', note: 'Persistent redacted timeline wired to commands, AI, agents, tools, memory, reminders, errors & trust.' },
-  { feature: 'NEXUS 2.1 Phase 2 Interfaces', status: 'CONTRACTS PREPARED', note: 'Clean TypeScript contracts for Device Intelligence, Knowledge Graph, Visual Automation & Multi-Model.' },
+  { feature: 'NEXUS 2.1 Phase 2 Interfaces', status: 'CONTRACTS PREPARED', note: 'Knowledge Graph, Visual Automation & Multi-Model contracts ready; Device Intelligence implemented.' },
   { feature: 'Trust Policy Enforcement (L1 / L2 / L3)', status: 'IMPLEMENTED AND TESTED', note: 'evaluateTrustDecision() enforced directly in App.tsx command pipeline.' },
   { feature: 'Memory Contradiction & Duplicate Fix', status: 'IMPLEMENTED AND TESTED', note: 'Opposing negations/antonyms checked before merge; separate records preserved.' },
   { feature: 'Genuine Task Execution & Honest Statuses', status: 'IMPLEMENTED AND TESTED', note: 'Runs real registered tools; non-native/unmatched steps honestly marked SIMULATED.' },
@@ -306,7 +309,7 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
           </button>
           <div>
             <h2 className="font-display text-base font-bold">NEXUS 2.1 Control Center</h2>
-            <p className="text-[11px] text-[#8995A3]">Agents · Timeline · Evolution · Trust · Models</p>
+            <p className="text-[11px] text-[#8995A3]">Agents · Device · Timeline · Evolution · Trust · Models</p>
           </div>
         </div>
         <span className={`rounded-xl border px-2.5 py-1 font-mono text-[10px] font-bold ${serverOnline ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-300' : 'border-amber-400/35 bg-amber-500/10 text-amber-300'}`}>
@@ -315,9 +318,10 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-5 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1.5">
+      <div className="grid grid-cols-6 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1.5">
         {[
           { id: 'agents' as const, label: 'Agents', icon: Bot },
+          { id: 'device' as const, label: 'Device', icon: Smartphone },
           { id: 'timeline' as const, label: 'Timeline', icon: Activity },
           { id: 'evolution' as const, label: 'Evolution', icon: Sparkles },
           { id: 'trust' as const, label: 'Trust', icon: ShieldCheck },
@@ -330,7 +334,7 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[10px] font-semibold ${
+              className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[9px] font-semibold ${
                 active ? 'border border-[#19E6D4]/40 bg-[#19E6D4]/15 text-[#19E6D4]' : 'border border-transparent text-[#8995A3] hover:text-white'
               }`}
             >
@@ -340,6 +344,9 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
           );
         })}
       </div>
+
+      {/* DEVICE INTELLIGENCE CENTER */}
+      {tab === 'device' && <DeviceIntelligenceView />}
 
       {/* ACTIVITY & INTELLIGENCE TIMELINE */}
       {tab === 'timeline' && <TimelineView />}

@@ -33,6 +33,47 @@ export interface NativeDeviceInfo {
   liveMonitorEnabled?: boolean;
 }
 
+export type NativePermissionStatus =
+  | 'GRANTED'
+  | 'NOT_GRANTED'
+  | 'RESTRICTED'
+  | 'UNSUPPORTED'
+  | 'UNKNOWN';
+
+export interface NativePermissionEntry {
+  id: string;
+  label: string;
+  androidPermission: string;
+  status: NativePermissionStatus;
+  settingsScreen: SystemSettingsScreen;
+  detail?: string;
+}
+
+export interface NativeDeviceIntelligenceReport {
+  capturedAt?: number;
+  model?: string;
+  manufacturer?: string;
+  androidVersion?: string;
+  sdkInt?: number;
+  appVersionName?: string;
+  appVersionCode?: number;
+  deviceUptimeMs?: number;
+  appUptimeMs?: number;
+  batteryLevel?: number;
+  batteryCharging?: boolean;
+  batteryTemperatureC?: number;
+  batteryHealth?: 'GOOD' | 'OVERHEAT' | 'DEAD' | 'OVER_VOLTAGE' | 'COLD' | 'UNSPECIFIED_FAILURE' | 'UNKNOWN';
+  chargeSource?: 'AC' | 'USB' | 'WIRELESS' | 'BATTERY' | 'UNKNOWN';
+  totalStorageBytes?: number;
+  availableStorageBytes?: number;
+  wifiConnected?: boolean;
+  mobileConnected?: boolean;
+  ethernetConnected?: boolean;
+  internetConnected?: boolean;
+  metered?: boolean;
+  permissions?: NativePermissionEntry[];
+}
+
 export type SystemSettingsScreen =
   | 'wifi'
   | 'bluetooth'
@@ -50,6 +91,7 @@ export type SystemSettingsScreen =
   | 'notification-listener'
   | 'battery-optimization'
   | 'storage-manage'
+  | 'exact-alarm'
   | 'app-details'
   | 'settings';
 
@@ -169,6 +211,7 @@ interface NexusNativeInterface {
   ) => boolean;
   cancelNativeAlarm?: (id: string) => void;
   getDeviceInfo?: () => string;
+  getDeviceIntelligenceReport?: () => string;
 }
 
 const SERVER_URL_STORAGE_KEY = 'nexus_apk_server_url_v1';
@@ -791,6 +834,20 @@ export function getNativeDeviceInfo(): NativeDeviceInfo | null {
   try {
     return JSON.parse(bridge.getDeviceInfo()) as NativeDeviceInfo;
   } catch {
+    return null;
+  }
+}
+
+export function getNativeDeviceIntelligenceReport(): NativeDeviceIntelligenceReport | null {
+  const bridge = getBridge();
+  if (!bridge?.getDeviceIntelligenceReport) return null;
+  try {
+    const raw = bridge.getDeviceIntelligenceReport();
+    if (!raw || raw === '{}') return null;
+    const parsed = JSON.parse(raw) as NativeDeviceIntelligenceReport;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    reportBridgeError('getDeviceIntelligenceReport', err);
     return null;
   }
 }

@@ -258,10 +258,10 @@ export const NEXUS_21_MODULE_REGISTRY: NexusModuleDescriptor[] = [
   {
     id: 'device-intelligence',
     name: 'Device Intelligence Center',
-    phase: 'NEXUS 2.1 · Phase 2',
-    readiness: 'planned',
-    description: 'Interface prepared for unified battery, connectivity, foreground app, and native Android capability signals.',
-    dependsOn: ['src/core/nativeBridge.ts', 'src/core/diagnostics.ts'],
+    phase: 'NEXUS 2.1 · Phase 3',
+    readiness: 'partial',
+    description: 'Live provider implemented (deviceIntelligenceService.ts + Kotlin getDeviceIntelligenceReport); physical Android APK device check pending.',
+    dependsOn: ['src/core/nativeBridge.ts', 'src/core/diagnostics.ts', 'src/modules/timeline/timelineStore.ts'],
   },
   {
     id: 'knowledge-graph',

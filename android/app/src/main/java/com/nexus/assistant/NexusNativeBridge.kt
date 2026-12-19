@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.SearchManager
 import android.app.usage.UsageStatsManager
@@ -28,6 +29,8 @@ import android.hardware.camera2.TotalCaptureResult
 import android.media.AudioManager
 import android.media.ImageReader
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -36,6 +39,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.StatFs
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -70,6 +74,7 @@ class NexusNativeBridge(
     private val sensorManager: SensorManager? =
         context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bridgeStartedAtMs: Long = SystemClock.elapsedRealtime()
 
     @Volatile
     private var torchEnabledState = false
@@ -983,6 +988,14 @@ class NexusNativeBridge(
                     Settings.ACTION_MANAGE_WRITE_SETTINGS,
                     Uri.parse("package:${context.packageName}")
                 )
+                "exact-alarm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Intent(
+                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                } else {
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                }
                 "app-details" -> Intent(
                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:${context.packageName}")
@@ -1805,6 +1818,299 @@ class NexusNativeBridge(
                 put("airGesturesArmed", isAirGesturesArmedState)
                 put("sentryArmed", isSentryArmedState)
                 put("liveMonitorEnabled", NexusAccessibilityService.liveMonitorEnabled)
+            }.toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
+    /**
+     * Read-only native Device Intelligence report for NEXUS 2.1 Phase 3.
+     * Collects only non-personal device diagnostics, connectivity transport
+     * states, exact storage bytes, battery health/temperature (when exposed),
+     * app/device uptime, and honest 5-state permission checks.
+     * Never collects IMEI, serial, phone number, Wi-Fi SSID/MAC, or identifiers.
+     */
+    @JavascriptInterface
+    fun getDeviceIntelligenceReport(): String {
+        return try {
+            val pm = context.packageManager
+
+            // --- Battery (no fabricated defaults) ---
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            var batteryLevel: Int? = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                ?.takeIf { it in 0..100 }
+            if (batteryLevel == null && batteryIntent != null) {
+                val rawLevel = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (rawLevel >= 0 && scale > 0) {
+                    batteryLevel = ((rawLevel * 100) / scale).coerceIn(0, 100)
+                }
+            }
+            val statusInt = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val batteryCharging: Boolean? = if (bm != null || statusInt >= 0) {
+                (bm?.isCharging == true) ||
+                    statusInt == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    statusInt == BatteryManager.BATTERY_STATUS_FULL
+            } else {
+                null
+            }
+            val tempRaw = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+            val batteryTempC: Double? = if (tempRaw > 0 && tempRaw < 1500) tempRaw / 10.0 else null
+            val healthInt = batteryIntent?.getIntExtra(BatteryManager.EXTRA_HEALTH, BatteryManager.BATTERY_HEALTH_UNKNOWN)
+                ?: BatteryManager.BATTERY_HEALTH_UNKNOWN
+            val batteryHealth = when (healthInt) {
+                BatteryManager.BATTERY_HEALTH_GOOD -> "GOOD"
+                BatteryManager.BATTERY_HEALTH_OVERHEAT -> "OVERHEAT"
+                BatteryManager.BATTERY_HEALTH_DEAD -> "DEAD"
+                BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE -> "OVER_VOLTAGE"
+                BatteryManager.BATTERY_HEALTH_COLD -> "COLD"
+                BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE -> "UNSPECIFIED_FAILURE"
+                else -> "UNKNOWN"
+            }
+            val pluggedInt = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
+            val chargeSource = when (pluggedInt) {
+                BatteryManager.BATTERY_PLUGGED_AC -> "AC"
+                BatteryManager.BATTERY_PLUGGED_USB -> "USB"
+                BatteryManager.BATTERY_PLUGGED_WIRELESS -> "WIRELESS"
+                0 -> "BATTERY"
+                else -> "UNKNOWN"
+            }
+
+            // --- Storage (exact bytes from StatFs) ---
+            val dataDir = Environment.getDataDirectory()
+            val statFs = StatFs(dataDir.path)
+            val totalStorageBytes = statFs.totalBytes
+            val availableStorageBytes = statFs.availableBytes
+
+            // --- Connectivity (ConnectivityManager + NetworkCapabilities) ---
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val activeNet = cm?.activeNetwork
+            val caps = activeNet?.let { cm?.getNetworkCapabilities(it) }
+            val wifiConnected = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false
+            val mobileConnected = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ?: false
+            val ethernetConnected = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ?: false
+            val internetConnected = (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: false) &&
+                (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false)
+            val metered: Boolean? = if (cm != null && activeNet != null) cm?.isActiveNetworkMetered else null
+
+            // --- Device & App Version / Uptime ---
+            val manufacturer = Build.MANUFACTURER.orEmpty().trim()
+            val model = Build.MODEL.orEmpty().trim()
+            val fullModel = if (model.lowercase().startsWith(manufacturer.lowercase())) {
+                model
+            } else {
+                "$manufacturer $model".trim()
+            }
+            val pkgInfo = try {
+                pm.getPackageInfo(context.packageName, 0)
+            } catch (_: Exception) {
+                null
+            }
+            val appVersionName = pkgInfo?.versionName ?: "unknown"
+            val appVersionCode: Long = if (pkgInfo == null) {
+                -1L
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+            val deviceUptimeMs = SystemClock.elapsedRealtime()
+            val appUptimeMs = (deviceUptimeMs - bridgeStartedAtMs).coerceAtLeast(0L)
+
+            // --- Honest 5-State Permission & Capability Matrix ---
+            fun permObj(
+                id: String,
+                label: String,
+                androidPermission: String,
+                status: String,
+                settingsScreen: String,
+                detail: String
+            ): JSONObject = JSONObject().apply {
+                put("id", id)
+                put("label", label)
+                put("androidPermission", androidPermission)
+                put("status", status)
+                put("settingsScreen", settingsScreen)
+                put("detail", detail)
+            }
+
+            fun checkRuntimePerm(perm: String): String = try {
+                if (ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED) {
+                    "GRANTED"
+                } else {
+                    "NOT_GRANTED"
+                }
+            } catch (_: Exception) {
+                "UNKNOWN"
+            }
+
+            val hasCamera = pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+            val hasMic = pm.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)
+            val hasTelephony = pm.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val osNotifsEnabled = nm?.areNotificationsEnabled() ?: true
+            val notifStatus = when {
+                !osNotifsEnabled -> "RESTRICTED"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                    checkRuntimePerm(Manifest.permission.POST_NOTIFICATIONS)
+                else -> "GRANTED"
+            }
+
+            val storageStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (Environment.isExternalStorageManager()) "GRANTED" else "RESTRICTED"
+            } else {
+                checkRuntimePerm(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+
+            val exactAlarmStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                when {
+                    am == null -> "UNKNOWN"
+                    am.canScheduleExactAlarms() -> "GRANTED"
+                    else -> "NOT_GRANTED"
+                }
+            } else {
+                "GRANTED"
+            }
+
+            val perms = JSONArray().apply {
+                put(permObj(
+                    "accessibility",
+                    "Accessibility Service",
+                    "BIND_ACCESSIBILITY_SERVICE",
+                    if (isAccessibilityEnabled()) "GRANTED" else "NOT_GRANTED",
+                    "accessibility",
+                    if (isAccessibilityEnabled()) "Active and bound to NEXUS." else "Disabled in Android Accessibility settings."
+                ))
+                put(permObj(
+                    "notification_listener",
+                    "Notification Listener",
+                    "BIND_NOTIFICATION_LISTENER_SERVICE",
+                    if (isNotificationListenerEnabled()) "GRANTED" else "NOT_GRANTED",
+                    "notification-listener",
+                    if (isNotificationListenerEnabled()) "Enabled for inbox summaries." else "Disabled in Notification Access settings."
+                ))
+                put(permObj(
+                    "overlay",
+                    "Display Over Other Apps",
+                    "android.permission.SYSTEM_ALERT_WINDOW",
+                    if (Settings.canDrawOverlays(context)) "GRANTED" else "NOT_GRANTED",
+                    "overlay",
+                    if (Settings.canDrawOverlays(context)) "Floating overlay allowed." else "Overlay permission not enabled."
+                ))
+                put(permObj(
+                    "microphone",
+                    "Microphone",
+                    "android.permission.RECORD_AUDIO",
+                    if (!hasMic) "UNSUPPORTED" else checkRuntimePerm(Manifest.permission.RECORD_AUDIO),
+                    "app-details",
+                    if (!hasMic) "No microphone hardware feature reported." else "Used for push-to-talk voice input."
+                ))
+                put(permObj(
+                    "camera",
+                    "Camera & Torch",
+                    "android.permission.CAMERA",
+                    if (!hasCamera) "UNSUPPORTED" else checkRuntimePerm(Manifest.permission.CAMERA),
+                    "app-details",
+                    if (!hasCamera) "No camera hardware feature reported." else "Used for Vision tab and hardware torch."
+                ))
+                put(permObj(
+                    "notifications",
+                    "Notifications",
+                    "android.permission.POST_NOTIFICATIONS",
+                    notifStatus,
+                    "notifications",
+                    when (notifStatus) {
+                        "RESTRICTED" -> "Notifications are disabled at the OS app-settings level."
+                        "GRANTED" -> "Allowed to deliver reminder and diagnostic alerts."
+                        else -> "Runtime notification permission not yet granted."
+                    }
+                ))
+                put(permObj(
+                    "usage_stats",
+                    "Usage Access",
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    if (hasUsageStatsPermission()) "GRANTED" else "NOT_GRANTED",
+                    "usage-access",
+                    if (hasUsageStatsPermission()) "Screen time telemetry enabled." else "Special app access not enabled."
+                ))
+                put(permObj(
+                    "storage",
+                    "Storage Access",
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "android.permission.MANAGE_EXTERNAL_STORAGE" else "android.permission.READ_EXTERNAL_STORAGE",
+                    storageStatus,
+                    "storage-manage",
+                    if (storageStatus == "RESTRICTED") "Scoped storage only; All Files Access not granted." else "Required for managing Downloads/Documents files."
+                ))
+                put(permObj(
+                    "write_settings",
+                    "Modify System Settings",
+                    "android.permission.WRITE_SETTINGS",
+                    if (Settings.System.canWrite(context)) "GRANTED" else "NOT_GRANTED",
+                    "write-settings",
+                    "Used for direct brightness adjustment."
+                ))
+                put(permObj(
+                    "exact_alarm",
+                    "Exact Alarms",
+                    "android.permission.SCHEDULE_EXACT_ALARM",
+                    exactAlarmStatus,
+                    "exact-alarm",
+                    "Ensures scheduled reminders fire precisely on time."
+                ))
+                put(permObj(
+                    "phone_call",
+                    "Direct Phone Calls",
+                    "android.permission.CALL_PHONE",
+                    if (!hasTelephony) "UNSUPPORTED" else checkRuntimePerm(Manifest.permission.CALL_PHONE),
+                    "app-details",
+                    if (!hasTelephony) "No telephony hardware reported." else "Optional for direct voice calls."
+                ))
+                put(permObj(
+                    "read_sms",
+                    "SMS Inbox Access",
+                    "android.permission.READ_SMS",
+                    if (!hasTelephony) "UNSUPPORTED" else checkRuntimePerm(Manifest.permission.READ_SMS),
+                    "app-details",
+                    if (!hasTelephony) "No telephony hardware reported." else "Optional for SMS inbox reading."
+                ))
+                put(permObj(
+                    "read_contacts",
+                    "Contacts Access",
+                    "android.permission.READ_CONTACTS",
+                    checkRuntimePerm(Manifest.permission.READ_CONTACTS),
+                    "app-details",
+                    "Optional for contact name lookup."
+                ))
+            }
+
+            JSONObject().apply {
+                put("capturedAt", System.currentTimeMillis())
+                put("model", fullModel.ifEmpty { "Android Device" })
+                put("manufacturer", manufacturer)
+                put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
+                put("sdkInt", Build.VERSION.SDK_INT)
+                put("appVersionName", appVersionName)
+                if (appVersionCode >= 0) put("appVersionCode", appVersionCode)
+                put("deviceUptimeMs", deviceUptimeMs)
+                put("appUptimeMs", appUptimeMs)
+                if (batteryLevel != null) put("batteryLevel", batteryLevel)
+                if (batteryCharging != null) put("batteryCharging", batteryCharging)
+                if (batteryTempC != null) put("batteryTemperatureC", batteryTempC)
+                put("batteryHealth", batteryHealth)
+                put("chargeSource", chargeSource)
+                put("totalStorageBytes", totalStorageBytes)
+                put("availableStorageBytes", availableStorageBytes)
+                put("wifiConnected", wifiConnected)
+                put("mobileConnected", mobileConnected)
+                put("ethernetConnected", ethernetConnected)
+                put("internetConnected", internetConnected)
+                if (metered != null) put("metered", metered)
+                put("permissions", perms)
             }.toString()
         } catch (_: Exception) {
             "{}"
