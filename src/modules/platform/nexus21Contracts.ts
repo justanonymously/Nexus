@@ -18,7 +18,7 @@ import type { TimelineCategory, TimelineStatus } from '../timeline/timelineStore
 export type ModuleReadinessState = 'ready' | 'planned' | 'partial' | 'blocked';
 
 export interface NexusModuleDescriptor {
-  id: 'device-intelligence' | 'knowledge-graph' | 'visual-automation' | 'multi-model';
+  id: 'device-intelligence' | 'knowledge-graph' | 'visual-automation' | 'multi-model' | 'task-planner';
   name: string;
   phase: string;
   readiness: ModuleReadinessState;
@@ -251,7 +251,23 @@ export interface TimelineEventSink {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2 Registry (explicitly planned — no fake runtime execution)
+// 5. Intelligent Task Planner (Phase 4.1)
+// ---------------------------------------------------------------------------
+
+export interface TaskPlannerProvider {
+  readonly descriptor: NexusModuleDescriptor;
+  planGoal(request: string, options?: { model?: GeminiModelId; memoryHints?: string[] }): Promise<{
+    id: string;
+    summary: string;
+    priority: 'critical' | 'high' | 'normal' | 'low';
+    stepCount: number;
+    valid: boolean;
+    executionMode: 'plan-only';
+  }>;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2+ Registry
 // ---------------------------------------------------------------------------
 
 export const NEXUS_21_MODULE_REGISTRY: NexusModuleDescriptor[] = [
@@ -262,6 +278,14 @@ export const NEXUS_21_MODULE_REGISTRY: NexusModuleDescriptor[] = [
     readiness: 'partial',
     description: 'Live provider implemented (deviceIntelligenceService.ts + Kotlin getDeviceIntelligenceReport); physical Android APK device check pending.',
     dependsOn: ['src/core/nativeBridge.ts', 'src/core/diagnostics.ts', 'src/modules/timeline/timelineStore.ts'],
+  },
+  {
+    id: 'task-planner',
+    name: 'Intelligent Task Planner',
+    phase: 'NEXUS 2.1 · Phase 4.1',
+    readiness: 'ready',
+    description: 'Plan-only task analyzer, DAG dependency ordering, priority/deadline detection, tool-availability validation, and revised-plan suggestions.',
+    dependsOn: ['src/modules/planner/taskPlannerService.ts', 'src/modules/planner/planValidator.ts', 'src/modules/timeline/timelineStore.ts'],
   },
   {
     id: 'knowledge-graph',

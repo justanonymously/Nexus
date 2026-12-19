@@ -1140,6 +1140,120 @@ async function startServer() {
     }
   });
 
+  // NEXUS 2.1 Phase 4.1: Intelligent Task Planner (strictly plan-only JSON schema)
+  app.post('/api/ai/plan', async (req, res) => {
+    if (!hasValidServerKey()) {
+      res.status(503).json({ code: 'MISSING_KEY', message: 'GEMINI_API_KEY is not configured.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      request?: string;
+      model?: string;
+      isNativeAndroid?: boolean;
+      isOnline?: boolean;
+      memoryHints?: string[];
+    };
+    const userRequest = typeof body.request === 'string' ? body.request.trim() : '';
+    if (!userRequest) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'Task request is required.' });
+      return;
+    }
+    const requestedModel =
+      typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
+        ? body.model
+        : 'gemini-3.5-flash-lite';
+
+    const toolEnum = [
+      'memory.search',
+      'ai.chat',
+      'ai.vision',
+      'device.diagnostics',
+      'device.torch',
+      'device.volume',
+      'device.brightness',
+      'device.settings',
+      'app.launch',
+      'app.youtube',
+      'app.spotify',
+      'app.maps',
+      'app.roblox',
+      'screen.agent',
+      'schedule.reminder',
+      'evolution.proposal',
+      'verify.outcome',
+      'user.clarify',
+    ];
+
+    const intelligentPlanSchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        objective: { type: 'string' },
+        priority: { type: 'string', enum: ['critical', 'high', 'normal', 'low'] },
+        priorityReason: { type: 'string' },
+        deadlineText: { type: 'string' },
+        requiredActions: { type: 'array', items: { type: 'string' } },
+        constraints: { type: 'array', items: { type: 'string' } },
+        clarificationsNeeded: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              question: { type: 'string' },
+              reason: { type: 'string' },
+              field: { type: 'string', enum: ['target', 'time', 'app', 'scope', 'confirmation', 'detail'] },
+              required: { type: 'boolean' },
+            },
+            required: ['question', 'reason', 'field', 'required'],
+          },
+        },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              objective: { type: 'string' },
+              agent: {
+                type: 'string',
+                enum: [
+                  'orchestrator', 'research', 'memory', 'phone', 'planning',
+                  'vision', 'voice', 'coding', 'diagnostic', 'verification',
+                ],
+              },
+              requiredTool: { type: 'string', enum: toolEnum },
+              dependencies: { type: 'array', items: { type: 'string' } },
+              expectedResult: { type: 'string' },
+              note: { type: 'string' },
+            },
+            required: ['id', 'objective', 'agent', 'requiredTool', 'dependencies', 'expectedResult'],
+          },
+        },
+      },
+      required: ['summary', 'objective', 'priority', 'priorityReason', 'requiredActions', 'constraints', 'clarificationsNeeded', 'steps'],
+    };
+
+    try {
+      const ai = getGeminiClient();
+      const hints = Array.isArray(body.memoryHints) ? body.memoryHints.slice(0, 6).join('\n- ') : '';
+      const envNote = `Platform: ${body.isNativeAndroid ? 'Native Android APK (com.nexus.assistant)' : 'Web/PWA Browser (hardware tools require APK)'}`;
+      const interaction = await ai.interactions.create({
+        model: requestedModel,
+        input: `User Request: ${userRequest.slice(0, 1500)}\n${envNote}\n${hints ? `Memory Context Hints:\n- ${hints}` : ''}`,
+        system_instruction:
+          'You are the NEXUS 2.1 Intelligent Task Planner (PLAN-ONLY — never claim anything was executed). Analyze the user objective, classify priority, extract any deadline/constraints, avoid unnecessary steps, and produce an ordered DAG of 2 to 8 concrete steps with unique IDs (s1, s2, ...), requiredTool strictly from the enum, accurate dependencies (only reference earlier IDs; leave [] for steps that can run independently in parallel), and verifiable expectedResult. Only include clarificationsNeeded when genuinely missing critical info or resolving contradictions. Always end actionable multi-step plans with a verify.outcome step.',
+        response_format: { type: 'text', mime_type: 'application/json', schema: intelligentPlanSchema },
+        generation_config: { thinking_level: requestedModel === 'gemini-3.5-flash-lite' ? 'minimal' : 'low' },
+        store: false,
+      });
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as Record<string, unknown>;
+      res.json(parsed);
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
   // NEXUS 2.0: Self-Evolution Center Source-Level Proposal Analyzer (Repo-Aware)
   function getProjectFileTree(rootDir: string, maxFiles = 120): string[] {
     const ignoreDirs = new Set(['node_modules', 'dist', '.git', 'build', '.gradle', 'aistudio']);

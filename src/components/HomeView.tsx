@@ -33,6 +33,9 @@ import type {
 import type { ServerConnectionStatus } from '../hooks/useServerHealth';
 import type { AgentRunState } from '../modules/agent/screenAgentEngine';
 import type { ActivityStatsSnapshot } from '../core/activityStore';
+import type { TaskPlan } from '../modules/planner/taskPlannerTypes';
+import type { ExecutionRunSnapshot } from '../modules/planner/executionTypes';
+import { TaskPlanPanel } from './TaskPlanPanel';
 
 interface HomeViewProps {
   coreState: AssistantState;
@@ -59,6 +62,18 @@ interface HomeViewProps {
   tasksCount?: number;
   onNavigate: (section: NavSection, skillsTab?: string) => void;
   onQuickCommand: (command: string) => void;
+  activePlan?: TaskPlan | null;
+  isPlanningTask?: boolean;
+  onPlanTask?: (request: string) => void;
+  onApplyRevisedPlan?: (planId: string) => void;
+  onClearActivePlan?: (planId: string) => void;
+  activeExecutionRun?: ExecutionRunSnapshot | null;
+  onStartExecution?: (plan: TaskPlan) => void;
+  onPauseExecution?: (runId: string) => void;
+  onResumeExecution?: (runId: string) => void;
+  onCancelExecution?: (runId: string) => void;
+  onApproveStep?: (runId: string, stepId: string) => void;
+  onRejectStep?: (runId: string, stepId: string) => void;
 }
 
 const CARD_LABELS = ['Live Agent', 'Quick Skills', 'Activity', 'Permissions'];
@@ -88,6 +103,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
   tasksCount = 0,
   onNavigate,
   onQuickCommand,
+  activePlan = null,
+  isPlanningTask = false,
+  onPlanTask,
+  onApplyRevisedPlan,
+  onClearActivePlan,
+  activeExecutionRun = null,
+  onStartExecution,
+  onPauseExecution,
+  onResumeExecution,
+  onCancelExecution,
+  onApproveStep,
+  onRejectStep,
 }) => {
   const [commandText, setCommandText] = useState('');
   const [logExpanded, setLogExpanded] = useState(false);
@@ -524,6 +551,41 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <p className="rounded-xl border border-[#FF9F1C]/30 bg-[#FF9F1C]/10 px-2.5 py-1.5 text-[11px] text-[#FFD294]">
                   {agentState.diagnosisHint}
                 </p>
+              )}
+
+              {activePlan && (
+                <TaskPlanPanel
+                  plan={activePlan}
+                  compact
+                  executionRun={activeExecutionRun}
+                  onApplyRevised={onApplyRevisedPlan}
+                  onClear={onClearActivePlan}
+                  onStartExecution={onStartExecution}
+                  onPauseExecution={onPauseExecution}
+                  onResumeExecution={onResumeExecution}
+                  onCancelExecution={onCancelExecution}
+                  onApproveStep={onApproveStep}
+                  onRejectStep={onRejectStep}
+                />
+              )}
+
+              {onPlanTask && (
+                <button
+                  type="button"
+                  disabled={isPlanningTask}
+                  onClick={() => {
+                    const seed = commandText.trim() || agentState.goal.trim();
+                    if (seed) {
+                      onPlanTask(seed);
+                      setCommandText('');
+                    } else {
+                      onNavigate('home');
+                    }
+                  }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#19E6D4]/30 bg-[#19E6D4]/10 px-2.5 py-1.5 font-mono text-[10px] font-semibold text-[#19E6D4] transition-opacity disabled:opacity-50"
+                >
+                  {isPlanningTask ? 'Analyzing & Validating Plan…' : 'Plan Command (No Auto-Execute)'}
+                </button>
               )}
 
               <div className="flex flex-wrap items-center gap-2 pt-1">

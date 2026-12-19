@@ -44,6 +44,25 @@ import type { GeminiModelId, MemoryEntry } from '../core/types';
 import { recordTimelineEvent } from '../modules/timeline/timelineStore';
 import { TimelineView } from './TimelineView';
 import { DeviceIntelligenceView } from './DeviceIntelligenceView';
+import { TaskPlanPanel } from './TaskPlanPanel';
+import {
+  applyRevisedPlanToStore,
+  clearTaskPlans,
+  createIntelligentTaskPlan,
+  loadTaskPlans,
+} from '../modules/planner/taskPlannerService';
+import type { TaskPlan } from '../modules/planner/taskPlannerTypes';
+import {
+  cancelExecution,
+  getLatestRunForPlan,
+  loadExecutionRuns,
+  pauseExecution,
+  resolveStepApproval,
+  resumeExecution,
+  startPlanExecution,
+  subscribeExecutionRuns,
+} from '../modules/planner/agentExecutionService';
+import type { ExecutionRunSnapshot } from '../modules/planner/executionTypes';
 
 interface ControlHubViewProps {
   selectedModel: GeminiModelId;
@@ -52,11 +71,14 @@ interface ControlHubViewProps {
   memories?: MemoryEntry[];
   onClose: () => void;
   onLogEvent: (level: 'info' | 'warn' | 'error', source: string, msg: string) => void;
+  onPlanUpdated?: (plan: TaskPlan | null) => void;
 }
 
 type HubTab = 'agents' | 'device' | 'timeline' | 'evolution' | 'trust' | 'models';
 
 const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[] = [
+  { feature: 'Controlled Execution Engine (2.1 P4.2)', status: 'IMPLEMENTED AND TESTED', note: 'DAG parallel runner, 18-tool catalog, retries, timeouts, Pause/Resume/Cancel, approvals, recovery & Timeline.' },
+  { feature: 'Intelligent Task Planner (2.1 P4.1)', status: 'IMPLEMENTED AND TESTED', note: 'Plan-only analyzer, DAG wave ordering, priority/deadlines, validation, revised plans & Timeline sync.' },
   { feature: 'Device Intelligence Center (2.1 P3)', status: 'IMPLEMENTED (APK DEVICE CHECK PENDING)', note: 'Real Kotlin + Web provider, 5-state permissions, latency, alerts & Timeline sync. No fake metrics.' },
   { feature: 'Activity & Intelligence Timeline (2.1 P1)', status: 'IMPLEMENTED AND TESTED', note: 'Persistent redacted timeline wired to commands, AI, agents, tools, memory, reminders, errors & trust.' },
   { feature: 'NEXUS 2.1 Phase 2 Interfaces', status: 'CONTRACTS PREPARED', note: 'Knowledge Graph, Visual Automation & Multi-Model contracts ready; Device Intelligence implemented.' },
@@ -94,13 +116,20 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
   memories = [],
   onClose,
   onLogEvent,
+  onPlanUpdated,
 }) => {
   const [tab, setTab] = useState<HubTab>('agents');
   const [agents, setAgents] = useState<AgentDescriptor[]>(INITIAL_AGENTS);
   const [tasks, setTasks] = useState<NexusTaskRecord[]>(() => loadTasks());
+  const [taskPlans, setTaskPlans] = useState<TaskPlan[]>(() => loadTaskPlans());
+  const [executionRuns, setExecutionRuns] = useState<ExecutionRunSnapshot[]>(() => loadExecutionRuns());
   const [goalInput, setGoalInput] = useState('');
   const [isPlanning, setIsPlanning] = useState(false);
   const cancelledIdsRef = useRef<Set<string>>(new Set());
+
+  React.useEffect(() => {
+    return subscribeExecutionRuns((runs) => setExecutionRuns(runs));
+  }, []);
 
   const [evoPrompt, setEvoPrompt] = useState('');
   const [evoBusy, setEvoBusy] = useState(false);
@@ -110,6 +139,72 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
   const [trustRules, setTrustRules] = useState<TrustCapabilityRule[]>(() => loadTrustRules());
   const [routingRules, setRoutingRules] = useState<ModelRoutingRule[]>(() => loadRoutingRules());
   const [metrics] = useState(() => loadModelMetrics());
+
+  const handleGeneratePlanOnly = async () => {
+    const request = goalInput.trim();
+    if (!request || isPlanning) return;
+    setIsPlanning(true);
+    try {
+      const plan = await createIntelligentTaskPlan({
+        request,
+        model: selectedModel,
+        context: { serverOnline, memoryHints: memoryContext },
+      });
+      const updated = loadTaskPlans();
+      setTaskPlans(updated);
+      onPlanUpdated?.(plan);
+      setGoalInput('');
+      onLogEvent(
+        plan.validation.valid ? 'info' : 'warn',
+        'TaskPlanner',
+        `Plan generated (${plan.steps.length} steps, ${plan.validation.status}, plan-only).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to generate plan.';
+      onLogEvent('error', 'TaskPlanner', msg);
+    } finally {
+      setIsPlanning(false);
+    }
+  };
+
+  const handleApplyRevisedPlan = (planId: string) => {
+    const promoted = applyRevisedPlanToStore(planId);
+    if (!promoted) return;
+    const updated = loadTaskPlans();
+    setTaskPlans(updated);
+    onPlanUpdated?.(promoted);
+    onLogEvent('info', 'TaskPlanner', `Applied revised plan (${promoted.steps.length} steps, plan-only).`);
+  };
+
+  const handleClearPlans = () => {
+    clearTaskPlans();
+    setTaskPlans([]);
+    onPlanUpdated?.(null);
+  };
+
+  const handleStartPlanRun = async (plan: TaskPlan) => {
+    const prior = getLatestRunForPlan(plan.id);
+    try {
+      const result = await startPlanExecution(plan, {
+        model: selectedModel,
+        memories,
+        context: { serverOnline, memoryHints: memoryContext },
+        alreadyCompletedSignatures:
+          prior?.status === 'interrupted' ? prior.completedSignatures : undefined,
+      });
+      onLogEvent(
+        result.status === 'completed' ? 'info' : 'warn',
+        'ExecutionEngine',
+        `Plan run finished: ${result.status} (${result.completedCount}/${result.totalSteps} verified).`
+      );
+    } catch (err) {
+      onLogEvent(
+        'error',
+        'ExecutionEngine',
+        err instanceof Error ? err.message : 'Execution failed to start.'
+      );
+    }
+  };
 
   const handleRunOrchestratedGoal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -355,15 +450,24 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
       {tab === 'agents' && (
         <div className="flex flex-col gap-4">
           <form onSubmit={handleRunOrchestratedGoal} className="nexus-panel flex flex-col gap-2.5 p-4">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">Run Multi-Agent Objective</p>
-            <div className="flex gap-2">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">Intelligent Task Planner & Orchestrator</p>
+            <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 value={goalInput}
                 onChange={(e) => setGoalInput(e.target.value)}
-                placeholder='e.g. "Turn on flashlight and check system status"'
-                className="flex-1 rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white outline-none focus:border-[#19E6D4]/60"
+                placeholder='e.g. "Before 6pm, check battery, open YouTube lo-fi & remind me to take a break"'
+                className="min-w-[180px] flex-1 rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs text-white outline-none focus:border-[#19E6D4]/60"
               />
+              <button
+                type="button"
+                onClick={() => void handleGeneratePlanOnly()}
+                disabled={isPlanning || !goalInput.trim()}
+                className="flex items-center gap-1.5 rounded-xl border border-[#19E6D4]/50 bg-[#19E6D4]/15 px-3 py-2 text-xs font-bold text-[#19E6D4] disabled:opacity-50"
+              >
+                {isPlanning ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                Plan Only
+              </button>
               <button
                 type="submit"
                 disabled={isPlanning}
@@ -374,6 +478,40 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
               </button>
             </div>
           </form>
+
+          {taskPlans.length > 0 && (
+            <div className="nexus-panel flex flex-col gap-2.5 p-4">
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">
+                  Intelligent Plans ({taskPlans.length}) · Phase 4.1
+                </p>
+                <button
+                  type="button"
+                  onClick={handleClearPlans}
+                  className="text-[11px] text-rose-300 hover:underline"
+                >
+                  Clear Plans
+                </button>
+              </div>
+              {taskPlans.slice(0, 4).map((p) => {
+                const run = executionRuns.find((r) => r.planId === p.id) ?? null;
+                return (
+                  <TaskPlanPanel
+                    key={p.id}
+                    plan={p}
+                    executionRun={run}
+                    onApplyRevised={handleApplyRevisedPlan}
+                    onStartExecution={(plan) => void handleStartPlanRun(plan)}
+                    onPauseExecution={(runId) => pauseExecution(runId)}
+                    onResumeExecution={(runId) => resumeExecution(runId)}
+                    onCancelExecution={(runId) => cancelExecution(runId)}
+                    onApproveStep={(runId, stepId) => resolveStepApproval(runId, stepId, true)}
+                    onRejectStep={(runId, stepId) => resolveStepApproval(runId, stepId, false)}
+                  />
+                );
+              })}
+            </div>
+          )}
 
           <div className="nexus-panel flex flex-col gap-2 p-4">
             <div className="flex items-center justify-between">

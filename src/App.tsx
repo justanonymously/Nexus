@@ -129,6 +129,24 @@ import {
 } from './modules/safety/safetyGuardrails';
 import { isWithinQuietHours, resolveModelForTask } from './modules/ai/modelManager';
 import { recordTimelineEvent } from './modules/timeline/timelineStore';
+import {
+  applyRevisedPlanToStore,
+  createIntelligentTaskPlan,
+  getActiveTaskPlan,
+  setActiveTaskPlanId,
+} from './modules/planner/taskPlannerService';
+import type { TaskPlan } from './modules/planner/taskPlannerTypes';
+import {
+  cancelExecution,
+  getLatestRunForPlan,
+  pauseExecution,
+  recoverInterruptedRuns,
+  resolveStepApproval,
+  resumeExecution,
+  startPlanExecution,
+  subscribeExecutionRuns,
+} from './modules/planner/agentExecutionService';
+import type { ExecutionRunSnapshot } from './modules/planner/executionTypes';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useServerHealth } from './hooks/useServerHealth';
 import {
@@ -253,6 +271,23 @@ export default function App() {
     status: 'idle',
     logs: [],
   });
+  const [activeTaskPlan, setActiveTaskPlan] = useState<TaskPlan | null>(() => getActiveTaskPlan());
+  const [isPlanningTask, setIsPlanningTask] = useState(false);
+  const [activeExecutionRun, setActiveExecutionRun] = useState<ExecutionRunSnapshot | null>(() => {
+    const recovered = recoverInterruptedRuns();
+    const activePlan = getActiveTaskPlan();
+    return activePlan ? recovered.find((r) => r.planId === activePlan.id) ?? null : null;
+  });
+
+  useEffect(() => {
+    return subscribeExecutionRuns((runs) => {
+      setActiveExecutionRun((prev) => {
+        const planId = activeTaskPlan?.id ?? prev?.planId;
+        if (!planId) return runs[0] ?? null;
+        return runs.find((r) => r.planId === planId) ?? prev;
+      });
+    });
+  }, [activeTaskPlan?.id]);
 
   // Real Activity Stats
   const [activityStats, setActivityStats] = useState<ActivityStatsSnapshot>(() =>
@@ -1368,6 +1403,93 @@ export default function App() {
     appendLog('info', 'Macro', `Saved "${agentState.goal.slice(0, 32)}" with ${steps.length} steps.`);
   }, [agentState.goal, agentState.logs, appendLog]);
 
+  const handlePlanTask = useCallback(
+    async (request: string) => {
+      const cleaned = request.trim();
+      if (!cleaned || isPlanningTask) return;
+      setIsPlanningTask(true);
+      setCoreState('thinking');
+      try {
+        const plan = await createIntelligentTaskPlan({
+          request: cleaned,
+          model: settings.selectedModel,
+          context: {
+            serverOnline: serverHealth.status === 'online',
+            memoryHints: memoryContext,
+          },
+        });
+        setActiveTaskPlan(plan);
+        setCoreState('idle');
+        appendLog(
+          plan.validation.valid ? 'info' : 'warn',
+          'TaskPlanner',
+          `Generated ${plan.steps.length}-step plan (${plan.priority}, ${plan.validation.status}, plan-only).`
+        );
+      } catch (err) {
+        setCoreState('error');
+        appendLog(
+          'error',
+          'TaskPlanner',
+          err instanceof Error ? err.message : 'Could not generate task plan.'
+        );
+      } finally {
+        setIsPlanningTask(false);
+      }
+    },
+    [appendLog, isPlanningTask, memoryContext, serverHealth.status, settings.selectedModel]
+  );
+
+  const handleApplyRevisedPlan = useCallback(
+    (planId: string) => {
+      const promoted = applyRevisedPlanToStore(planId);
+      if (promoted) {
+        setActiveTaskPlan(promoted);
+        appendLog('info', 'TaskPlanner', `Applied revised plan (${promoted.steps.length} steps, plan-only).`);
+      }
+    },
+    [appendLog]
+  );
+
+  const handleClearActivePlan = useCallback((planId: string) => {
+    setActiveTaskPlan((prev) => (prev?.id === planId ? null : prev));
+    setActiveExecutionRun((prev) => (prev?.planId === planId ? null : prev));
+    setActiveTaskPlanId(null);
+  }, []);
+
+  const handleStartPlanExecution = useCallback(
+    async (plan: TaskPlan) => {
+      const prior = getLatestRunForPlan(plan.id);
+      setCoreState('executing');
+      try {
+        const result = await startPlanExecution(plan, {
+          model: settings.selectedModel,
+          memories,
+          context: {
+            serverOnline: serverHealth.status === 'online',
+            memoryHints: memoryContext,
+          },
+          alreadyCompletedSignatures:
+            prior?.status === 'interrupted' ? prior.completedSignatures : undefined,
+        });
+        setActiveExecutionRun(result);
+        setCoreState(result.status === 'completed' ? 'success' : result.status === 'cancelled' ? 'idle' : 'error');
+        appendLog(
+          result.status === 'completed' ? 'info' : 'warn',
+          'ExecutionEngine',
+          `Execution finished: ${result.status} (${result.completedCount}/${result.totalSteps} verified).`
+        );
+      } catch (err) {
+        setCoreState('error');
+        appendLog(
+          'error',
+          'ExecutionEngine',
+          err instanceof Error ? err.message : 'Execution failed to start.'
+        );
+      }
+    },
+    [appendLog, memories, memoryContext, serverHealth.status, settings.selectedModel]
+  );
+
   const handleTestPermission = async (permissionId: string) => {
     try {
       if (permissionId === 'overlay' && isNativeAndroidApk()) {
@@ -1756,6 +1878,7 @@ export default function App() {
                 memories={memories}
                 onClose={() => setSecondaryView(null)}
                 onLogEvent={appendLog}
+                onPlanUpdated={(plan) => setActiveTaskPlan(plan)}
               />
             )}
 
@@ -1800,6 +1923,18 @@ export default function App() {
                 memoryCount={memories.length}
                 onNavigate={(section, tab) => handleNavigate(section, tab)}
                 onQuickCommand={handleQuickCommand}
+                activePlan={activeTaskPlan}
+                isPlanningTask={isPlanningTask}
+                onPlanTask={(req) => void handlePlanTask(req)}
+                onApplyRevisedPlan={handleApplyRevisedPlan}
+                onClearActivePlan={handleClearActivePlan}
+                activeExecutionRun={activeExecutionRun}
+                onStartExecution={(plan) => void handleStartPlanExecution(plan)}
+                onPauseExecution={(runId) => pauseExecution(runId)}
+                onResumeExecution={(runId) => resumeExecution(runId)}
+                onCancelExecution={(runId) => cancelExecution(runId)}
+                onApproveStep={(runId, stepId) => resolveStepApproval(runId, stepId, true)}
+                onRejectStep={(runId, stepId) => resolveStepApproval(runId, stepId, false)}
               />
             )}
 
