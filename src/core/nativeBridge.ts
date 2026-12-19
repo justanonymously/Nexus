@@ -216,7 +216,7 @@ interface NexusNativeInterface {
 
 const SERVER_URL_STORAGE_KEY = 'nexus_apk_server_url_v1';
 export const DEFAULT_HOSTED_SERVER_URL =
-  'https://ais-pre-kf5zw6fsyep4ftb44jym2z-275275019430.asia-southeast1.run.app';
+  'https://nexus-personal-assistant.ai.studio';
 
 export interface BridgeErrorEvent {
   action: string;

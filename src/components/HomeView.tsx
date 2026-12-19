@@ -35,7 +35,13 @@ import type { AgentRunState } from '../modules/agent/screenAgentEngine';
 import type { ActivityStatsSnapshot } from '../core/activityStore';
 import type { TaskPlan } from '../modules/planner/taskPlannerTypes';
 import type { ExecutionRunSnapshot } from '../modules/planner/executionTypes';
+import type {
+  ConversationMessage,
+  ConversationSession,
+  ConversationStorageBackend,
+} from '../modules/conversation/conversationTypes';
 import { TaskPlanPanel } from './TaskPlanPanel';
+import { ConversationTranscript } from './ConversationTranscript';
 
 interface HomeViewProps {
   coreState: AssistantState;
@@ -74,6 +80,17 @@ interface HomeViewProps {
   onCancelExecution?: (runId: string) => void;
   onApproveStep?: (runId: string, stepId: string) => void;
   onRejectStep?: (runId: string, stepId: string) => void;
+  conversationSession?: ConversationSession | null;
+  conversationSessions?: ConversationSession[];
+  conversationMessages?: ConversationMessage[];
+  conversationBackend?: ConversationStorageBackend;
+  isConversationStreaming?: boolean;
+  onNewConversation?: () => void;
+  onSwitchConversation?: (conversationId: string) => void;
+  onDeleteConversation?: (conversationId: string) => void;
+  onClearAllConversations?: () => void;
+  onCancelStream?: () => void;
+  onRetryConversationMessage?: (message: ConversationMessage) => void;
 }
 
 const CARD_LABELS = ['Live Agent', 'Quick Skills', 'Activity', 'Permissions'];
@@ -115,6 +132,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onCancelExecution,
   onApproveStep,
   onRejectStep,
+  conversationSession = null,
+  conversationSessions = [],
+  conversationMessages = [],
+  conversationBackend = 'IndexedDB',
+  isConversationStreaming = false,
+  onNewConversation,
+  onSwitchConversation,
+  onDeleteConversation,
+  onClearAllConversations,
+  onCancelStream,
+  onRetryConversationMessage,
 }) => {
   const [commandText, setCommandText] = useState('');
   const [logExpanded, setLogExpanded] = useState(false);
@@ -471,6 +499,29 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </div>
         );
       })}
+
+      {/* PERSISTENT LIVE CONVERSATION TRANSCRIPT (Phase 4.2.1) */}
+      {onNewConversation &&
+        onSwitchConversation &&
+        onDeleteConversation &&
+        onClearAllConversations &&
+        onCancelStream &&
+        onRetryConversationMessage && (
+          <ConversationTranscript
+            session={conversationSession}
+            sessions={conversationSessions}
+            messages={conversationMessages}
+            backend={conversationBackend}
+            isStreaming={isConversationStreaming}
+            assistantName={settings.assistantName || 'NEXUS'}
+            onNewConversation={onNewConversation}
+            onSwitchConversation={onSwitchConversation}
+            onDeleteConversation={onDeleteConversation}
+            onClearAllConversations={onClearAllConversations}
+            onCancelStream={onCancelStream}
+            onRetryMessage={onRetryConversationMessage}
+          />
+        )}
 
       {/* SWIPEABLE HUD CARDS */}
       <div className="space-y-2.5">

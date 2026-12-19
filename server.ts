@@ -4,6 +4,15 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { GeminiProvider } from './src/modules/ai/providers/geminiProvider';
+import { createDefaultProviderManager } from './src/modules/ai/providers/providerManager';
+import {
+  ProviderError,
+  type ProviderCapability,
+  type ProviderId,
+} from './src/modules/ai/providers/providerTypes';
+import { ModelRouter, sanitizeUserRoutingPreferences } from './src/modules/ai/router/modelRouter';
+import type { RoutingCategory } from './src/modules/ai/router/routingTypes';
 
 dotenv.config();
 
@@ -13,37 +22,23 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
+// Phase 4.3 & 4.4: Unified multi-model infrastructure + automatic intelligent router
+const providerManager = createDefaultProviderManager();
+const geminiProvider = providerManager.getProvider('gemini') as GeminiProvider;
+const modelRouter = new ModelRouter(providerManager);
+
 const ALLOWED_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
 
 function hasValidServerKey(): boolean {
-  const key = process.env.GEMINI_API_KEY?.trim() ?? '';
-  return key.length > 0 && key !== 'MY_GEMINI_API_KEY';
+  return geminiProvider.isConfigured();
 }
 
-let cachedAiClient: GoogleGenAI | null = null;
-let cachedAudioClient: GoogleGenAI | null = null;
-let cachedApiKey = '';
-
 function getGeminiClient(): GoogleGenAI {
-  const currentKey = process.env.GEMINI_API_KEY?.trim() ?? '';
-  if (!cachedAiClient || cachedApiKey !== currentKey) {
-    cachedAiClient = new GoogleGenAI({
-      apiKey: currentKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-    cachedAudioClient = new GoogleGenAI({
-      apiKey: currentKey,
-      apiVersion: 'v1beta',
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-    cachedApiKey = currentKey;
-  }
-  return cachedAiClient;
+  return geminiProvider.getClient();
 }
 
 function getAudioClient(): GoogleGenAI {
-  getGeminiClient();
-  return cachedAudioClient!;
+  return geminiProvider.getAudioClient();
 }
 
 function classifyGeminiError(err: unknown): {
@@ -51,36 +46,11 @@ function classifyGeminiError(err: unknown): {
   code: string;
   message: string;
 } {
-  const raw = err instanceof Error ? err.message : String(err);
-  const upper = raw.toUpperCase();
-
-  if (upper.includes('API_KEY_INVALID') || upper.includes('PERMISSION_DENIED') || upper.includes('403')) {
-    return {
-      status: 403,
-      code: 'INVALID_KEY',
-      message:
-        'Gemini API key was rejected or invalid. Check GEMINI_API_KEY in AI Studio Settings > Secrets.',
-    };
-  }
-  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429') || upper.includes('QUOTA')) {
-    return {
-      status: 429,
-      code: 'QUOTA_EXCEEDED',
-      message:
-        'Gemini API rate limit or quota exceeded. Wait briefly or review your quota in AI Studio.',
-    };
-  }
-  if (upper.includes('NOT_FOUND') || upper.includes('404')) {
-    return {
-      status: 404,
-      code: 'MODEL_NOT_FOUND',
-      message: 'Selected Gemini model is unavailable. Try switching to Gemini 3.5 Flash Lite in Settings.',
-    };
-  }
+  const normalized = geminiProvider.normalizeError(err);
   return {
-    status: 502,
-    code: 'UPSTREAM_ERROR',
-    message: `Gemini service error: ${raw}`,
+    status: normalized.status,
+    code: normalized.code,
+    message: normalized.message,
   };
 }
 
@@ -126,6 +96,7 @@ async function startServer() {
       origin === 'https://appassets.androidplatform.net' ||
       origin === 'http://localhost' ||
       origin === 'capacitor://localhost' ||
+      origin === 'https://nexus-personal-assistant.ai.studio' ||
       origin?.startsWith('https://ais-')
     ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -158,13 +129,205 @@ async function startServer() {
     });
   });
 
-  // Stage 2: Server-proxied streaming Gemini Interactions API endpoint
+  // Phase 4.3: Safe multi-model provider introspection (never exposes credentials)
+  app.get('/api/ai/providers', async (_req, res) => {
+    try {
+      const providers = await providerManager.getPublicProviderSnapshot({ liveHealth: false });
+      res.json({ providers, routingMode: 'explicit-only' });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
+  // Phase 4.3: Centralized model registry lookup
+  app.get('/api/ai/models', (req, res) => {
+    const provider =
+      typeof req.query.provider === 'string' && req.query.provider.trim()
+        ? (req.query.provider.trim() as ProviderId)
+        : undefined;
+    const capability =
+      typeof req.query.capability === 'string' && req.query.capability.trim()
+        ? (req.query.capability.trim() as ProviderCapability)
+        : undefined;
+    const onlyAvailable = req.query.available === 'true';
+
+    const models = providerManager.listModels({ provider, capability, onlyAvailable });
+    res.json({ models, count: models.length });
+  });
+
+  // Phase 4.3: Bounded provider health checks (config-only unless live: true)
+  app.post('/api/ai/providers/health', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      providerId?: string;
+      live?: boolean;
+      forceRefresh?: boolean;
+    };
+    const providerId =
+      typeof body.providerId === 'string' && body.providerId.trim()
+        ? (body.providerId.trim().slice(0, 64) as ProviderId)
+        : undefined;
+    const live = body.live === true;
+    const forceRefresh = body.forceRefresh === true;
+
+    try {
+      const reports = await providerManager.checkHealth({
+        providerId,
+        live,
+        forceRefresh,
+      });
+      res.json({ reports, liveChecked: live });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        res.status(err.status).json({ code: err.code, message: err.message });
+        return;
+      }
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
+  // Phase 4.3: Explicit-only minimal provider completion test (no automatic routing)
+  app.post('/api/ai/providers/test', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      providerId?: string;
+      modelId?: string;
+      prompt?: string;
+    };
+    const providerId =
+      typeof body.providerId === 'string' && body.providerId.trim()
+        ? (body.providerId.trim().slice(0, 64) as ProviderId)
+        : undefined;
+    if (!providerId) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'providerId is required.' });
+      return;
+    }
+
+    const prompt =
+      typeof body.prompt === 'string' && body.prompt.trim()
+        ? body.prompt.trim().slice(0, 200)
+        : 'Reply with only: OK';
+
+    try {
+      const adapter = providerManager.getProvider(providerId);
+      const registeredModels = providerManager.listModels({ provider: providerId });
+      const targetModelId =
+        typeof body.modelId === 'string' && body.modelId.trim()
+          ? body.modelId.trim().slice(0, 128)
+          : registeredModels.find((m) => m.capabilities.includes('chat'))?.modelId ?? '';
+
+      if (!targetModelId) {
+        res.status(400).json({
+          code: 'MODEL_NOT_FOUND',
+          message: `No chat-capable model is configured for provider "${providerId}".`,
+        });
+        return;
+      }
+
+      const result = await providerManager.chat({
+        providerId,
+        modelId: targetModelId,
+        message: prompt,
+        timeoutMs: 15_000,
+      });
+      res.json({
+        ok: true,
+        provider: result.provider,
+        displayName: adapter.displayName,
+        model: result.modelId,
+        interactionId: result.interactionId,
+        latencyMs: result.latencyMs,
+        reply: result.text.slice(0, 500),
+      });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        res.status(err.status).json({ ok: false, code: err.code, message: err.message, provider: err.provider });
+        return;
+      }
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ ok: false, code: classified.code, message: classified.message, provider: providerId });
+    }
+  });
+
+  // Phase 4.4: Automatic routing status, telemetry, circuit breakers & preferences
+  app.get('/api/ai/routing/status', async (_req, res) => {
+    try {
+      const providers = await providerManager.getPublicProviderSnapshot({ liveHealth: false });
+      res.json({
+        routingMode: 'automatic-with-override',
+        preferences: modelRouter.getDefaultPreferences(),
+        telemetry: modelRouter.getTelemetrySnapshot(),
+        providers,
+        models: providerManager.listModels(),
+      });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
+  app.post('/api/ai/routing/preview', (req, res) => {
+    const body = (req.body ?? {}) as {
+      message?: string;
+      history?: { role: string; text: string }[];
+      preferredModelId?: string;
+      stream?: boolean;
+      categoryHint?: RoutingCategory;
+      preferences?: unknown;
+    };
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    if (!message) {
+      res.status(400).json({ code: 'INVALID_REQUEST', message: 'message is required for routing preview.' });
+      return;
+    }
+    try {
+      const decision = modelRouter.decide({
+        message: message.slice(0, 4000),
+        history: Array.isArray(body.history) ? body.history.slice(-8) : [],
+        preferredModelId:
+          typeof body.preferredModelId === 'string' ? body.preferredModelId.trim().slice(0, 128) : undefined,
+        stream: body.stream !== false,
+        classificationHints: body.categoryHint ? { categoryHint: body.categoryHint } : undefined,
+        preferences: body.preferences ? sanitizeUserRoutingPreferences(body.preferences) : undefined,
+      });
+      res.json({ decision });
+    } catch (err) {
+      if (err instanceof ProviderError) {
+        res.status(err.status).json({ code: err.code, message: err.message, provider: err.provider });
+        return;
+      }
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ code: classified.code, message: classified.message });
+    }
+  });
+
+  app.post('/api/ai/routing/preferences', (req, res) => {
+    const prefs = sanitizeUserRoutingPreferences(req.body, modelRouter.getDefaultPreferences());
+    // Validate manual model override belongs to registered catalog if provided
+    if (prefs.manualModelOverride && !providerManager.registry.has(prefs.manualModelOverride)) {
+      res.status(400).json({
+        code: 'MODEL_NOT_FOUND',
+        message: `Manual model override "${prefs.manualModelOverride}" is not registered.`,
+      });
+      return;
+    }
+    const saved = modelRouter.setDefaultPreferences(prefs);
+    res.json({ preferences: saved });
+  });
+
+  app.post('/api/ai/routing/reset', (_req, res) => {
+    modelRouter.resetDiagnostics();
+    res.json({ ok: true, telemetry: modelRouter.getTelemetrySnapshot() });
+  });
+
+  // Stage 2 + Phase 4.4: Automatically routed streaming chat endpoint (SSE default)
   app.post('/api/ai/chat', async (req, res) => {
-    if (!hasValidServerKey()) {
+    const anyProviderConfigured = providerManager.listProviders().some((p) => p.isConfigured());
+    if (!anyProviderConfigured) {
       res.status(503).json({
         code: 'MISSING_KEY',
         message:
-          'GEMINI_API_KEY is not configured on the server. Add it in AI Studio Settings > Secrets.',
+          'No AI provider API key is configured on the server. Add GEMINI_API_KEY in AI Studio Settings > Secrets.',
       });
       return;
     }
@@ -179,10 +342,11 @@ async function startServer() {
       return;
     }
 
-    const requestedModel =
+    const explicitModel =
       typeof body.model === 'string' && ALLOWED_MODELS.has(body.model)
         ? body.model
-        : 'gemini-3.5-flash-lite';
+        : undefined;
+    const requestedModel = explicitModel ?? 'gemini-3.5-flash-lite';
 
     const historyTurns = Array.isArray(body.recentHistory)
       ? body.recentHistory
@@ -195,20 +359,6 @@ async function startServer() {
           )
           .slice(-8)
       : [];
-
-    const inputSteps =
-      historyTurns.length > 0
-        ? [
-            ...historyTurns.map((t) => ({
-              type: t.role === 'user' ? ('user_input' as const) : ('model_output' as const),
-              content: [{ type: 'text' as const, text: t.text }],
-            })),
-            {
-              type: 'user_input' as const,
-              content: [{ type: 'text' as const, text: message }],
-            },
-          ]
-        : message;
 
     const memoryNotes = Array.isArray(body.memoryContext)
       ? body.memoryContext
@@ -277,53 +427,64 @@ async function startServer() {
       }
     });
 
-    const hydrogenThinking =
+    const hydrogenThinking: 'low' | 'medium' | 'high' =
       body.thinkingLevel === 'medium' || body.thinkingLevel === 'high'
         ? body.thinkingLevel
         : 'low';
 
-    const generationConfig =
-      requestedModel === 'gemini-3.5-flash-lite'
-        ? { thinking_level: 'minimal' as const }
-        : { thinking_level: hydrogenThinking };
+    const normalizedHistory = historyTurns.map((t) => ({
+      role: t.role === 'user' ? ('user' as const) : ('assistant' as const),
+      text: t.text,
+    }));
+
+    const rawBody = req.body as {
+      clientRequestId?: string;
+      routingPreferences?: unknown;
+      categoryHint?: RoutingCategory;
+      allowDuplicate?: boolean;
+    };
+
+    const routedInput = {
+      message,
+      systemInstruction,
+      history: normalizedHistory,
+      preferredModelId: explicitModel,
+      thinkingLevel: requestedModel === 'gemini-3.5-flash-lite' ? ('minimal' as const) : hydrogenThinking,
+      signal: abortController.signal,
+      clientRequestId:
+        typeof rawBody.clientRequestId === 'string'
+          ? rawBody.clientRequestId.trim().slice(0, 128)
+          : undefined,
+      preferences: rawBody.routingPreferences
+        ? sanitizeUserRoutingPreferences(rawBody.routingPreferences, modelRouter.getDefaultPreferences())
+        : undefined,
+      classificationHints: rawBody.categoryHint ? { categoryHint: rawBody.categoryHint } : undefined,
+      allowDuplicate: rawBody.allowDuplicate === true,
+    };
 
     if (wantsJsonOnly) {
       try {
-        const ai = getGeminiClient();
-        const stream = await ai.interactions.create(
-          {
-            model: requestedModel,
-            input: inputSteps as Parameters<typeof ai.interactions.create>[0]['input'],
-            system_instruction: systemInstruction,
-            generation_config: generationConfig,
-            store: false,
-            stream: true,
-          },
-          { signal: abortController.signal }
-        );
-
-        let interactionId = '';
-        let text = '';
-        for await (const event of stream) {
-          if (abortController.signal.aborted) break;
-          if (
-            event.event_type === 'interaction.created' ||
-            event.event_type === 'interaction.completed'
-          ) {
-            interactionId = event.interaction?.id ?? interactionId;
-          } else if (
-            event.event_type === 'step.delta' &&
-            event.delta?.type === 'text' &&
-            event.delta.text
-          ) {
-            text += event.delta.text;
-          }
-        }
+        const result = await modelRouter.executeChat(routedInput);
         if (!res.writableEnded) {
-          res.json({ text, reply: text, interactionId, model: requestedModel });
+          res.json({
+            text: result.text,
+            reply: result.text,
+            interactionId: result.interactionId,
+            model: result.modelId,
+            provider: result.provider,
+            routing: result.routing,
+          });
         }
       } catch (err) {
         if (!abortController.signal.aborted && !res.writableEnded) {
+          if (err instanceof ProviderError) {
+            res.status(err.status).json({
+              code: err.code,
+              message: err.message,
+              provider: err.provider,
+            });
+            return;
+          }
           const classified = classifyGeminiError(err);
           res.status(classified.status).json({
             code: classified.code,
@@ -346,46 +507,40 @@ async function startServer() {
     };
 
     try {
-      const ai = getGeminiClient();
-      const stream = await ai.interactions.create(
-        {
-          model: requestedModel,
-          input: inputSteps as Parameters<typeof ai.interactions.create>[0]['input'],
-          system_instruction: systemInstruction,
-          generation_config: generationConfig,
-          store: false,
-          stream: true,
-        },
-        { signal: abortController.signal }
-      );
-
-      let interactionId = '';
-      for await (const event of stream) {
-        if (abortController.signal.aborted) break;
-
-        if (
-          event.event_type === 'interaction.created' ||
-          event.event_type === 'interaction.completed'
-        ) {
-          interactionId = event.interaction?.id ?? interactionId;
-          if (interactionId) {
-            writeEvent('meta', { interactionId, model: requestedModel });
-          }
-        } else if (
-          event.event_type === 'step.delta' &&
-          event.delta?.type === 'text' &&
-          event.delta.text
-        ) {
-          writeEvent('delta', { text: event.delta.text });
+      const result = await modelRouter.executeStreamChat(routedInput, (event) => {
+        if (abortController.signal.aborted) return;
+        if (event.type === 'meta' && event.interactionId) {
+          writeEvent('meta', {
+            interactionId: event.interactionId,
+            model: event.modelId ?? requestedModel,
+            provider: event.provider ?? 'gemini',
+          });
+        } else if (event.type === 'delta' && event.text) {
+          writeEvent('delta', { text: event.text });
+        } else if (event.type === 'done') {
+          writeEvent('done', {
+            interactionId: event.interactionId ?? '',
+            model: event.modelId ?? requestedModel,
+            provider: event.provider ?? 'gemini',
+          });
         }
-      }
-
+      });
+      // Emit safe routing summary after completion so clients can update transcript metadata
       if (!abortController.signal.aborted) {
-        writeEvent('done', { interactionId, model: requestedModel });
+        writeEvent('routing', result.routing);
       }
       res.end();
     } catch (err) {
       if (abortController.signal.aborted) {
+        res.end();
+        return;
+      }
+      if (err instanceof ProviderError) {
+        writeEvent('error', {
+          code: err.code,
+          message: err.message,
+          provider: err.provider,
+        });
         res.end();
         return;
       }
@@ -1358,9 +1513,11 @@ async function startServer() {
   });
 
   if (!isProduction) {
+    // Ensure Vite middleware mode never opens an orphaned HMR WebSocket on port 24678
+    process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

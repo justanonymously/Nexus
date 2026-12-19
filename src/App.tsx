@@ -95,6 +95,7 @@ import type {
   SystemStatusResponse,
 } from './core/types';
 import { streamGeminiChat } from './modules/ai/aiService';
+import { loadUserRoutingPreferences } from './modules/ai/router/routingPreferencesStore';
 import {
   buildProfileContextString,
   executeMonitorDecision,
@@ -147,6 +148,27 @@ import {
   subscribeExecutionRuns,
 } from './modules/planner/agentExecutionService';
 import type { ExecutionRunSnapshot } from './modules/planner/executionTypes';
+import {
+  appendConversationMessage,
+  buildModelHistory,
+  clearAllConversations,
+  createConversationSession,
+  deleteConversationSession,
+  getOrCreateActiveConversation,
+  listConversationSessions,
+  switchActiveConversation,
+  updateConversationMessage,
+  updateSessionMeta,
+} from './modules/conversation/conversationStore';
+import {
+  detectAssistantPendingQuestion,
+  resolveContextualReply,
+} from './modules/conversation/contextResolver';
+import type {
+  ConversationMessage,
+  ConversationSession,
+  ConversationStorageBackend,
+} from './modules/conversation/conversationTypes';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useServerHealth } from './hooks/useServerHealth';
 import {
@@ -366,12 +388,111 @@ export default function App() {
   const [airGestureToast, setAirGestureToast] = useState<string | null>(null);
   const [sentryBreach, setSentryBreach] = useState<SentryBreachEventData | null>(null);
   const [commandHistory, setCommandHistory] = useState<{ role: string; text: string }[]>([]);
+  // Phase 4.2.1: Persistent conversation session & transcript (IndexedDB)
+  const [convSession, setConvSession] = useState<ConversationSession | null>(null);
+  const [convSessions, setConvSessions] = useState<ConversationSession[]>([]);
+  const [convMessages, setConvMessages] = useState<ConversationMessage[]>([]);
+  const [convBackend, setConvBackend] = useState<ConversationStorageBackend>('IndexedDB');
+  const [isConvStreaming, setIsConvStreaming] = useState(false);
+  const convAbortRef = useRef<AbortController | null>(null);
+  const convInFlightRef = useRef(false);
+  const convSessionRef = useRef<ConversationSession | null>(null);
+  const convMessagesRef = useRef<ConversationMessage[]>([]);
+
+  useEffect(() => {
+    convSessionRef.current = convSession;
+  }, [convSession]);
+  useEffect(() => {
+    convMessagesRef.current = convMessages;
+  }, [convMessages]);
 
   const appendLog = useCallback(
     (level: DiagnosticLogEntry['level'], source: string, message: string) => {
       setLogs((prev) => [createLogEntry(level, source, message), ...prev].slice(0, 80));
     },
     []
+  );
+
+  const refreshConversationSessions = useCallback(async () => {
+    const all = await listConversationSessions();
+    setConvSessions(all);
+  }, []);
+
+  const restoreActiveConversation = useCallback(async () => {
+    try {
+      const restored = await getOrCreateActiveConversation();
+      setConvSession(restored.session);
+      setConvMessages(restored.messages);
+      setConvBackend(restored.backend);
+      convSessionRef.current = restored.session;
+      convMessagesRef.current = restored.messages;
+      setCommandHistory(
+        restored.messages
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .slice(-20)
+          .map((m) => ({ role: m.role === 'user' ? 'user' : 'nexus', text: m.text }))
+      );
+      await refreshConversationSessions();
+      if (restored.recoveredCount > 0) {
+        appendLog(
+          'warn',
+          'Conversation',
+          `Recovered ${restored.recoveredCount} interrupted message(s) after restart.`
+        );
+      }
+    } catch {
+      // Ignore unexpected storage error
+    }
+  }, [appendLog, refreshConversationSessions]);
+
+  useEffect(() => {
+    void restoreActiveConversation();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !convInFlightRef.current) {
+        void restoreActiveConversation();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('pageshow', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pageshow', onVisible);
+    };
+  }, [restoreActiveConversation]);
+
+  const recordTranscriptEvent = useCallback(
+    async (
+      entry: Omit<ConversationMessage, 'id' | 'conversationId' | 'timestamp' | 'redacted'> & {
+        id?: string;
+      }
+    ): Promise<ConversationMessage | null> => {
+      let active = convSessionRef.current;
+      if (!active) {
+        const init = await getOrCreateActiveConversation();
+        active = init.session;
+        setConvSession(active);
+        convSessionRef.current = active;
+      }
+      const { message, duplicate } = await appendConversationMessage({
+        ...entry,
+        conversationId: active.id,
+      });
+      if (!duplicate) {
+        setConvMessages((prev) => {
+          if (prev.some((m) => m.id === message.id)) return prev;
+          return [...prev, message];
+        });
+        if (message.role === 'user' || message.role === 'assistant') {
+          setCommandHistory((prev) => [
+            ...prev.slice(-19),
+            { role: message.role === 'user' ? 'user' : 'nexus', text: message.text },
+          ]);
+        }
+        await refreshConversationSessions();
+      }
+      return duplicate ? null : message;
+    },
+    [refreshConversationSessions]
   );
 
   const refreshProbes = useCallback(async () => {
@@ -1009,9 +1130,13 @@ export default function App() {
   );
 
   const executeQuickCommandCore = useCallback(
-    async (raw: string) => {
+    async (
+      raw: string,
+      opts?: { source?: 'text' | 'voice'; clientRequestId?: string; skipUserLog?: boolean }
+    ) => {
       const cmd = raw.trim();
       if (!cmd) return;
+      const inputSource = opts?.source ?? 'text';
 
       const lower = cmd.toLowerCase();
       const cmdStart = Date.now();
@@ -1019,12 +1144,105 @@ export default function App() {
       recordTimelineEvent({
         category: 'command',
         status: 'success',
-        title: 'User command received',
+        title: inputSource === 'voice' ? 'Voice transcript received' : 'User command received',
         summary: cmd,
-        source: 'CommandBar',
-        metadata: { charCount: cmd.length },
+        source: inputSource === 'voice' ? 'Voice' : 'CommandBar',
+        metadata: { charCount: cmd.length, source: inputSource },
       });
-      setCommandHistory((prev) => [...prev.slice(-19), { role: 'user', text: cmd }]);
+
+      // Ensure persistent conversation session exists
+      let activeSession = convSessionRef.current;
+      if (!activeSession) {
+        const init = await getOrCreateActiveConversation();
+        activeSession = init.session;
+        setConvSession(activeSession);
+        convSessionRef.current = activeSession;
+        setConvMessages(init.messages);
+        convMessagesRef.current = init.messages;
+      }
+
+      // Check for duplicate submission while streaming or within double-click window
+      if (!opts?.skipUserLog) {
+        const loggedUser = await recordTranscriptEvent({
+          role: 'user',
+          kind: inputSource === 'voice' ? 'voice' : 'chat',
+          text: cmd,
+          status: 'complete',
+          source: inputSource,
+          clientRequestId: opts?.clientRequestId,
+        });
+        if (!loggedUser && opts?.clientRequestId) {
+          return; // Deduplicated exact submission
+        }
+      }
+
+      // Resolve short replies ("yes", "ok", "no", "proceed", "continue", "cancel") in context!
+      const pendingExecApproval =
+        activeExecutionRun?.pendingApprovalStepId &&
+        activeExecutionRun.status === 'awaiting_approval'
+          ? {
+              runId: activeExecutionRun.runId,
+              stepId: activeExecutionRun.pendingApprovalStepId,
+              objective:
+                activeExecutionRun.stepStates[activeExecutionRun.pendingApprovalStepId]?.objective ??
+                'Pending step',
+            }
+          : null;
+
+      const resolution = resolveContextualReply({
+        rawInput: cmd,
+        messages: convMessagesRef.current,
+        pendingState: activeSession.pendingState,
+        pendingExecutionApproval: pendingExecApproval,
+        pendingSafetyAction: pendingSafetyAction
+          ? { id: pendingSafetyAction.id, title: pendingSafetyAction.title }
+          : null,
+      });
+
+      if (resolution.handled) {
+        if (resolution.action === 'approve_execution_step' && resolution.runId && resolution.stepId) {
+          resolveStepApproval(resolution.runId, resolution.stepId, true);
+        } else if (resolution.action === 'reject_execution_step' && resolution.runId && resolution.stepId) {
+          resolveStepApproval(resolution.runId, resolution.stepId, false);
+        } else if (resolution.action === 'cancel_execution' && resolution.runId) {
+          cancelExecution(resolution.runId);
+        } else if (resolution.action === 'confirm_safety' && pendingSafetyAction) {
+          const act = pendingSafetyAction;
+          setPendingSafetyAction(null);
+          void act.onConfirm();
+        } else if (resolution.action === 'cancel_safety' && pendingSafetyAction) {
+          const act = pendingSafetyAction;
+          setPendingSafetyAction(null);
+          act.onCancel?.();
+        }
+        await recordTranscriptEvent({
+          role: 'system',
+          kind: 'approval',
+          text: resolution.summary,
+          status: 'complete',
+          source: 'system',
+        });
+        await updateSessionMeta(activeSession.id, { pendingState: null });
+        setConvSession((prev) => (prev && prev.id === activeSession!.id ? { ...prev, pendingState: null } : prev));
+        setLastAssistantReply(resolution.summary);
+        speakConfirmation(resolution.summary);
+        return;
+      }
+
+      // Helper to log local tool outcome into persistent transcript
+      const finishLocalTool = async (summary: string, ok: boolean, toolName: string) => {
+        setCoreState(ok ? 'success' : 'error');
+        recordActivityEvent(ok ? 'success' : 'failure');
+        await recordTranscriptEvent({
+          role: 'system',
+          kind: 'tool',
+          text: `[${toolName}] ${summary}`,
+          status: ok ? 'complete' : 'error',
+          source: 'tool',
+        });
+        setLastAssistantReply(summary);
+        speakConfirmation(summary);
+      };
 
       // Offline-first local skills (always work without backend server)
       if (lower.includes('flashlight') || lower.includes('torch')) {
@@ -1034,8 +1252,6 @@ export default function App() {
             ? 'torch_on'
             : 'torch_toggle';
         const res = executeHardwareSkill(action);
-        setCoreState(res.success ? 'success' : 'error');
-        recordActivityEvent(res.success ? 'success' : 'failure');
         recordTimelineEvent({
           category: 'tool',
           status: res.success ? 'success' : 'failure',
@@ -1045,50 +1261,41 @@ export default function App() {
           durationMs: Date.now() - cmdStart,
         });
         appendLog('info', 'LocalSkill', res.message);
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, action);
         return;
       }
 
       if (lower.includes('volume up') || lower.includes('louder')) {
         const res = executeHardwareSkill('volume_up');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        setCoreState('success');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'volume_up');
         return;
       }
       if (lower.includes('volume down') || lower.includes('quieter')) {
         const res = executeHardwareSkill('volume_down');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        setCoreState('success');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'volume_down');
         return;
       }
       if (lower.includes('mute')) {
         const res = executeHardwareSkill('mute');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        setCoreState('success');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'mute');
         return;
       }
       if (lower.includes('wifi') || lower.includes('wi-fi')) {
         const res = executeHardwareSkill('wifi');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'wifi');
         return;
       }
       if (lower.includes('bluetooth')) {
         const res = executeHardwareSkill('bluetooth');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'bluetooth');
         return;
       }
 
       if (lower.includes('roblox')) {
         const query = cmd.replace(/^.*?(?:roblox(?:\s+and\s+play|\s+play)?)\s*/i, '').trim();
         const res = await executeRobloxSkill(query || 'Blox Fruits');
-        setCoreState(res.success ? 'success' : 'error');
         appendLog(res.success ? 'info' : 'warn', 'Roblox', res.message);
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'app.roblox');
         return;
       }
 
@@ -1097,27 +1304,22 @@ export default function App() {
           .replace(/\b(?:play|search|open|on youtube|youtube|for)\b/gi, '')
           .trim();
         const res = await executeYouTubeSkill({ action: 'play', query: query || cmd });
-        setCoreState(res.success ? 'success' : 'error');
         appendLog(res.success ? 'info' : 'warn', 'YouTube', res.message);
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'app.youtube');
         return;
       }
 
       if (lower.includes('spotify')) {
         const q = cmd.replace(/\b(?:play|search|open|on spotify|spotify)\b/gi, '').trim();
         const res = executeSpotifySkill(q || cmd);
-        setCoreState(res.success ? 'success' : 'error');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'app.spotify');
         return;
       }
 
       const mapsMatch = lower.match(/(?:navigate|directions|route)\s+(?:to\s+)?(.+)/i);
       if (mapsMatch) {
         const res = executeMapsSkill(mapsMatch[1].trim());
-        setCoreState(res.success ? 'success' : 'error');
-        recordActivityEvent(res.success ? 'success' : 'failure');
-        speakConfirmation(res.message);
+        await finishLocalTool(res.message, res.success, 'app.maps');
         return;
       }
 
@@ -1131,8 +1333,6 @@ export default function App() {
         const appName = openMatch[1].trim();
         const ok = launchNativeAppByName(appName);
         const msg = ok ? `Launched ${appName}.` : `Could not launch "${appName}".`;
-        setCoreState(ok ? 'success' : 'error');
-        recordActivityEvent(ok ? 'success' : 'failure');
         recordTimelineEvent({
           category: 'device',
           status: ok ? 'success' : 'failure',
@@ -1142,80 +1342,197 @@ export default function App() {
           durationMs: Date.now() - cmdStart,
         });
         appendLog(ok ? 'info' : 'warn', 'AppLaunch', msg);
-        speakConfirmation(msg);
+        await finishLocalTool(msg, Boolean(ok), 'app.launch');
         return;
       }
 
-      // Online AI chat fallback
+      // Online AI chat fallback (ALWAYS passes multi-turn history + progressive SSE streaming!)
       if (serverHealth.status === 'offline') {
         const msg =
           'Backend server is offline. Local commands like "flashlight on", "play <song> on YouTube", "open Roblox", and "volume up" still work.';
         setCoreState('offline');
         setLastAssistantReply(msg);
+        await recordTranscriptEvent({
+          role: 'assistant',
+          kind: 'error',
+          text: msg,
+          status: 'error',
+          source: 'system',
+          errorCode: 'OFFLINE',
+          errorMessage: 'Backend server offline',
+          retryPrompt: cmd,
+        });
         appendLog('warn', 'OfflineFallback', msg);
         return;
       }
 
+      // Prevent overlapping duplicate streams on the same session
+      if (convInFlightRef.current) {
+        convAbortRef.current?.abort();
+      }
+
       setCoreState('thinking');
+      setIsConvStreaming(true);
+      convInFlightRef.current = true;
       const controller = new AbortController();
+      convAbortRef.current = controller;
+
       const routed = resolveModelForTask('chat', settings.selectedModel);
-      let usedModel = routed.model;
+      let usedModel: string = routed.model;
+      let usedProvider = 'gemini';
       let usedFallback = false;
-      try {
-        let result;
-        try {
-          result = await streamGeminiChat({
-            message: cmd,
-            model: routed.model,
-            thinkingLevel: settings.thinkingLevel,
-            memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
-            personaContext: buildProfileContextString(nexusProfile),
-            assistantName: settings.assistantName,
-            personalityTone: settings.personalityTone,
-            responseVerbosity: settings.responseVerbosity,
-            customInstructions: settings.customInstructions,
-            signal: controller.signal,
-            onDelta: () => {},
+      let routingCategory = 'general-conversation';
+      let routingMode = 'auto';
+
+      // Build multi-turn history from persisted transcript BEFORE adding placeholder reply
+      const historyForModel = buildModelHistory(convMessagesRef.current, 10);
+      const messageForModel = resolution.contextualMessage || cmd;
+      const routingPrefs = loadUserRoutingPreferences();
+
+      // Create ONE assistant placeholder message that receives progressive SSE deltas
+      const assistantPlaceholder = await recordTranscriptEvent({
+        role: 'assistant',
+        kind: 'chat',
+        text: '',
+        status: 'streaming',
+        source: 'ai',
+        model: routed.model,
+        retryPrompt: cmd,
+      });
+      const replyMsgId = assistantPlaceholder?.id ?? `ai-${Date.now()}`;
+      let accumulatedText = '';
+      let lastPersistMs = 0;
+
+      const applyDelta = (chunk: string) => {
+        accumulatedText += chunk;
+        const cleaned = accumulatedText;
+        setConvMessages((prev) =>
+          prev.map((m) =>
+            m.id === replyMsgId ? { ...m, text: cleaned, status: 'streaming' } : m
+          )
+        );
+        // Periodically checkpoint partial response to IndexedDB (never lose partial replies!)
+        const now = Date.now();
+        if (now - lastPersistMs > 450) {
+          lastPersistMs = now;
+          void updateConversationMessage(activeSession!.id, replyMsgId, {
+            text: cleaned,
+            status: 'streaming',
           });
-        } catch (primaryErr) {
-          usedModel = routed.fallback;
-          usedFallback = true;
-          appendLog('warn', 'ModelRouter', `Primary ${routed.model} failed — retrying fallback ${routed.fallback}.`);
-          result = await streamGeminiChat({
-            message: cmd,
-            model: routed.fallback,
-            thinkingLevel: settings.thinkingLevel,
-            memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
-            personaContext: buildProfileContextString(nexusProfile),
-            assistantName: settings.assistantName,
-            personalityTone: settings.personalityTone,
-            responseVerbosity: settings.responseVerbosity,
-            customInstructions: settings.customInstructions,
-            signal: controller.signal,
-            onDelta: () => {},
-          });
-          void primaryErr;
         }
-        const reply = result.fullText.trim() || 'Done.';
+      };
+
+      try {
+        // Backend ModelRouter handles classification, capability matching, retries,
+        // circuit breaking, and pre-delta provider fallback across Gemini + Groq.
+        const result = await streamGeminiChat({
+          message: messageForModel,
+          model: routed.model,
+          thinkingLevel: settings.thinkingLevel,
+          previousInteractionId: activeSession.interactionId,
+          recentHistory: historyForModel,
+          memoryContext: settings.shareMemoryWithAI ? memoryContext : [],
+          personaContext: buildProfileContextString(nexusProfile),
+          assistantName: settings.assistantName,
+          personalityTone: settings.personalityTone,
+          responseVerbosity: settings.responseVerbosity,
+          customInstructions: settings.customInstructions,
+          clientRequestId: opts?.clientRequestId,
+          routingPreferences: routingPrefs,
+          signal: controller.signal,
+          onDelta: applyDelta,
+          onMeta: (meta) => {
+            if (meta.model) usedModel = meta.model;
+            if (meta.provider) usedProvider = meta.provider;
+          },
+          onRouting: (r) => {
+            usedModel = r.modelId || usedModel;
+            usedProvider = r.provider || usedProvider;
+            usedFallback = Boolean(r.fallbackUsed);
+            routingCategory = r.category || routingCategory;
+            routingMode = r.mode || routingMode;
+          },
+        });
+
+        if (result.model) usedModel = result.model;
+        if (result.provider) usedProvider = result.provider;
+        if (result.routing) {
+          usedFallback = Boolean(result.routing.fallbackUsed);
+          routingCategory = result.routing.category;
+          routingMode = result.routing.mode;
+        }
+
+        const reply = result.fullText.trim() || accumulatedText.trim() || 'Done.';
+        const pendingNext = detectAssistantPendingQuestion(reply);
+
+        // Update EXISTING assistant message (never create a duplicate!)
+        await updateConversationMessage(activeSession.id, replyMsgId, {
+          text: reply,
+          status: 'complete',
+          model: usedModel,
+          errorCode: undefined,
+          errorMessage: undefined,
+          metadata: {
+            provider: usedProvider,
+            category: routingCategory,
+            routingMode,
+            fallbackUsed: usedFallback,
+          },
+        });
+        setConvMessages((prev) =>
+          prev.map((m) =>
+            m.id === replyMsgId
+              ? {
+                  ...m,
+                  text: reply,
+                  status: 'complete',
+                  model: usedModel,
+                  errorCode: undefined,
+                  errorMessage: undefined,
+                  metadata: {
+                    provider: usedProvider,
+                    category: routingCategory,
+                    routingMode,
+                    fallbackUsed: usedFallback,
+                  },
+                }
+              : m
+          )
+        );
+        const updatedSession = await updateSessionMeta(activeSession.id, {
+          interactionId: result.interactionId || activeSession.interactionId,
+          pendingState: pendingNext,
+        });
+        if (updatedSession) setConvSession(updatedSession);
+        await refreshConversationSessions();
+
         setCoreState('success');
         recordActivityEvent('success');
         recordTimelineEvent({
           category: 'ai-response',
           status: 'success',
-          title: usedFallback ? `AI response (fallback: ${usedModel})` : `AI response (${usedModel})`,
+          title: usedFallback
+            ? `AI response (${usedProvider}:${usedModel}, fallback)`
+            : `AI response (${usedProvider}:${usedModel})`,
           summary: reply.slice(0, 240),
           source: 'ModelRouter',
           durationMs: Date.now() - cmdStart,
           metadata: {
+            provider: usedProvider,
             model: usedModel,
+            category: routingCategory,
+            routingMode,
             usedFallback,
+            historyTurns: historyForModel.length,
             memoryContextCount: settings.shareMemoryWithAI ? memoryContext.length : 0,
+            conversationId: activeSession.id,
           },
         });
         setLastAssistantReply(reply);
         setCommandHistory((prev) => [...prev.slice(-19), { role: 'nexus', text: reply }]);
         appendLog('info', 'AI', reply.slice(0, 140));
         speakConfirmation(reply);
+
         if (settings.autoLearnMemories) {
           void extractMemoriesFromTurn({
             userMessage: cmd,
@@ -1232,7 +1549,52 @@ export default function App() {
           });
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          const partial = accumulatedText.trim();
+          await updateConversationMessage(activeSession.id, replyMsgId, {
+            text: partial || 'Request cancelled.',
+            status: partial ? 'interrupted' : 'cancelled',
+            errorCode: 'ABORTED',
+            errorMessage: partial ? 'Stream cancelled; partial text preserved.' : 'Cancelled by user.',
+          });
+          setConvMessages((prev) =>
+            prev.map((m) =>
+              m.id === replyMsgId
+                ? {
+                    ...m,
+                    text: partial || 'Request cancelled.',
+                    status: partial ? 'interrupted' : 'cancelled',
+                    errorCode: 'ABORTED',
+                    errorMessage: partial ? 'Stream cancelled; partial text preserved.' : 'Cancelled by user.',
+                  }
+                : m
+            )
+          );
+          setCoreState('idle');
+          return;
+        }
+
         const msg = err instanceof Error ? err.message : 'Network error reaching backend.';
+        const partial = accumulatedText.trim();
+        await updateConversationMessage(activeSession.id, replyMsgId, {
+          text: partial || msg,
+          status: partial ? 'interrupted' : 'error',
+          errorCode: 'AI_STREAM_ERROR',
+          errorMessage: msg,
+        });
+        setConvMessages((prev) =>
+          prev.map((m) =>
+            m.id === replyMsgId
+              ? {
+                  ...m,
+                  text: partial || msg,
+                  status: partial ? 'interrupted' : 'error',
+                  errorCode: 'AI_STREAM_ERROR',
+                  errorMessage: msg,
+                }
+              : m
+          )
+        );
         setCoreState('error');
         recordActivityEvent('failure');
         recordTimelineEvent({
@@ -1243,17 +1605,26 @@ export default function App() {
           source: 'ModelRouter',
           durationMs: Date.now() - cmdStart,
           errorMessage: msg,
-          metadata: { model: usedModel, usedFallback },
+          metadata: { model: usedModel, usedFallback, conversationId: activeSession.id },
         });
         setLastAssistantReply(msg);
         appendLog('error', 'AI', msg);
+      } finally {
+        convInFlightRef.current = false;
+        convAbortRef.current = null;
+        setIsConvStreaming(false);
+        await refreshConversationSessions();
       }
     },
     [
+      activeExecutionRun,
       appendLog,
       handleRunAutonomousGoal,
       memoryContext,
       nexusProfile,
+      pendingSafetyAction,
+      recordTranscriptEvent,
+      refreshConversationSessions,
       serverHealth.status,
       settings.assistantName,
       settings.autoLearnMemories,
@@ -1268,7 +1639,8 @@ export default function App() {
   );
 
   const handleQuickCommand = useCallback(
-    (command: string) => {
+    (command: string, opts?: { source?: 'text' | 'voice' }) => {
+      const clientRequestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const sensitive = detectSensitiveAction(command);
       if (sensitive.sensitive && sensitive.type) {
         const trustDecision = evaluateTrustDecision({
@@ -1278,6 +1650,13 @@ export default function App() {
         if (trustDecision.decision === 'deny') {
           setCoreState('error');
           setLastAssistantReply(trustDecision.reason);
+          void recordTranscriptEvent({
+            role: 'system',
+            kind: 'approval',
+            text: `Blocked (${sensitive.label ?? 'Sensitive Action'}): ${trustDecision.reason}`,
+            status: 'error',
+            source: 'system',
+          });
           appendLog('warn', 'TrustPolicy', trustDecision.reason);
           recordAuditLog({
             actionType: sensitive.type,
@@ -1298,10 +1677,17 @@ export default function App() {
             status: 'auto-allowed',
             executedBy: 'user',
           });
-          void executeQuickCommandCore(command);
+          void executeQuickCommandCore(command, { source: opts?.source, clientRequestId });
           return;
         }
 
+        void recordTranscriptEvent({
+          role: 'system',
+          kind: 'approval',
+          text: `Approval requested for ${sensitive.label ?? 'Sensitive Action'}: "${command}". Reply "yes" to confirm or "no" to cancel.`,
+          status: 'complete',
+          source: 'system',
+        });
         setPendingSafetyAction({
           id: `safe-${Date.now()}`,
           type: sensitive.type,
@@ -1309,14 +1695,94 @@ export default function App() {
           description: trustDecision.reason,
           target: command,
           onConfirm: () => {
-            void executeQuickCommandCore(command);
+            void executeQuickCommandCore(command, { source: opts?.source, clientRequestId });
+          },
+          onCancel: () => {
+            void recordTranscriptEvent({
+              role: 'system',
+              kind: 'approval',
+              text: `Cancelled ${sensitive.label ?? 'Sensitive Action'}: "${command}".`,
+              status: 'cancelled',
+              source: 'system',
+            });
           },
         });
         return;
       }
-      void executeQuickCommandCore(command);
+      void executeQuickCommandCore(command, { source: opts?.source, clientRequestId });
     },
-    [appendLog, executeQuickCommandCore]
+    [appendLog, executeQuickCommandCore, recordTranscriptEvent]
+  );
+
+  const handleNewConversation = useCallback(async () => {
+    convAbortRef.current?.abort();
+    setIsConvStreaming(false);
+    const fresh = await createConversationSession('New Conversation');
+    setConvSession(fresh);
+    setConvMessages([]);
+    convSessionRef.current = fresh;
+    convMessagesRef.current = [];
+    setCommandHistory([]);
+    setLastAssistantReply(null);
+    await refreshConversationSessions();
+    appendLog('info', 'Conversation', 'Started a new persistent conversation (plans & memory preserved).');
+  }, [appendLog, refreshConversationSessions]);
+
+  const handleSwitchConversation = useCallback(async (conversationId: string) => {
+    convAbortRef.current?.abort();
+    setIsConvStreaming(false);
+    const switched = await switchActiveConversation(conversationId);
+    if (!switched) return;
+    setConvSession(switched.session);
+    setConvMessages(switched.messages);
+    convSessionRef.current = switched.session;
+    convMessagesRef.current = switched.messages;
+    setCommandHistory(
+      switched.messages
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .slice(-20)
+        .map((m) => ({ role: m.role === 'user' ? 'user' : 'nexus', text: m.text }))
+    );
+    await refreshConversationSessions();
+  }, [refreshConversationSessions]);
+
+  const handleDeleteConversation = useCallback(async (conversationId: string) => {
+    await deleteConversationSession(conversationId);
+    if (convSessionRef.current?.id === conversationId) {
+      await restoreActiveConversation();
+    } else {
+      await refreshConversationSessions();
+    }
+  }, [refreshConversationSessions, restoreActiveConversation]);
+
+  const handleClearAllConversations = useCallback(async () => {
+    convAbortRef.current?.abort();
+    setIsConvStreaming(false);
+    await clearAllConversations();
+    const fresh = await createConversationSession('NEXUS Conversation');
+    setConvSession(fresh);
+    setConvMessages([]);
+    convSessionRef.current = fresh;
+    convMessagesRef.current = [];
+    setCommandHistory([]);
+    setLastAssistantReply(null);
+    await refreshConversationSessions();
+    appendLog('info', 'Conversation', 'Cleared all saved conversations (plans & memory preserved).');
+  }, [appendLog, refreshConversationSessions]);
+
+  const handleCancelConversationStream = useCallback(() => {
+    convAbortRef.current?.abort();
+  }, []);
+
+  const handleRetryConversationMessage = useCallback(
+    (message: ConversationMessage) => {
+      if (!message.retryPrompt) return;
+      void executeQuickCommandCore(message.retryPrompt, {
+        source: 'text',
+        skipUserLog: true,
+      });
+    },
+    [executeQuickCommandCore]
   );
 
   const handleToggleMic = useCallback(() => {
@@ -1354,11 +1820,11 @@ export default function App() {
             return;
           }
           const stripped = clean.toLowerCase().replace(phrase, '').trim();
-          if (stripped) handleQuickCommand(stripped);
+          if (stripped) handleQuickCommand(stripped, { source: 'voice' });
           else setCoreState('idle');
           return;
         }
-        handleQuickCommand(clean);
+        handleQuickCommand(clean, { source: 'voice' });
       },
       onError: (err) => {
         setIsListening(false);
@@ -1668,7 +2134,7 @@ export default function App() {
           )}
 
           {/* Last spoken/assistant reply toast */}
-          {lastAssistantReply && activeNav === 'home' && !secondaryView && (
+          {lastAssistantReply && activeNav === 'home' && !secondaryView && convMessages.length === 0 && (
             <div className="flex items-start justify-between gap-3 rounded-2xl border border-[#19E6D4]/25 bg-[#121A22]/90 px-4 py-3 text-xs text-slate-200">
               <p className="leading-relaxed">{lastAssistantReply}</p>
               <button
@@ -1935,6 +2401,17 @@ export default function App() {
                 onCancelExecution={(runId) => cancelExecution(runId)}
                 onApproveStep={(runId, stepId) => resolveStepApproval(runId, stepId, true)}
                 onRejectStep={(runId, stepId) => resolveStepApproval(runId, stepId, false)}
+                conversationSession={convSession}
+                conversationSessions={convSessions}
+                conversationMessages={convMessages}
+                conversationBackend={convBackend}
+                isConversationStreaming={isConvStreaming}
+                onNewConversation={() => void handleNewConversation()}
+                onSwitchConversation={(id) => void handleSwitchConversation(id)}
+                onDeleteConversation={(id) => void handleDeleteConversation(id)}
+                onClearAllConversations={() => void handleClearAllConversations()}
+                onCancelStream={handleCancelConversationStream}
+                onRetryConversationMessage={handleRetryConversationMessage}
               />
             )}
 

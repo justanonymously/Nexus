@@ -1,6 +1,7 @@
 import { apiUrl } from '../../core/nativeBridge';
 import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types';
 import { recordModelCall } from './modelManager';
+import type { RoutedChatMeta, UserRoutingPreferences } from './router/routingTypes';
 
 export interface AiTurnContext {
   role: 'user' | 'nexus';
@@ -19,9 +20,13 @@ export interface StreamChatParams {
   personalityTone?: string;
   responseVerbosity?: string;
   customInstructions?: string;
+  clientRequestId?: string;
+  routingPreferences?: Partial<UserRoutingPreferences>;
+  allowDuplicate?: boolean;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
-  onMeta?: (meta: { interactionId: string; model: string }) => void;
+  onMeta?: (meta: { interactionId: string; model: string; provider?: string }) => void;
+  onRouting?: (routing: RoutedChatMeta) => void;
 }
 
 export class AiServiceError extends Error {
@@ -131,11 +136,14 @@ export async function consumeSseStream(
 export async function streamGeminiChat(params: StreamChatParams): Promise<{
   interactionId: string;
   fullText: string;
+  provider?: string;
+  model?: string;
+  routing?: RoutedChatMeta;
 }> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     throw new AiServiceError(
       'OFFLINE',
-      'No internet connection. Reconnect to send prompts to Gemini.'
+      'No internet connection. Reconnect to send prompts to NEXUS AI.'
     );
   }
 
@@ -161,6 +169,9 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
         personalityTone: params.personalityTone,
         responseVerbosity: params.responseVerbosity,
         customInstructions: params.customInstructions,
+        clientRequestId: params.clientRequestId,
+        routingPreferences: params.routingPreferences,
+        allowDuplicate: params.allowDuplicate,
         stream: true,
       }),
     });
@@ -209,12 +220,14 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
         reply?: string;
         interactionId?: string;
         model?: string;
+        provider?: string;
+        routing?: RoutedChatMeta;
         code?: string;
         message?: string;
       };
       if (payload.code && !payload.text && !payload.reply) {
         recordModelCall(params.model, Date.now() - startedAt, true);
-        throw new AiServiceError(payload.code, payload.message ?? 'Gemini request failed.');
+        throw new AiServiceError(payload.code, payload.message ?? 'AI request failed.');
       }
       const text = typeof payload.text === 'string'
         ? payload.text
@@ -226,13 +239,26 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
           ? payload.interactionId
           : (params.previousInteractionId ?? '');
       if (interactionId) {
-        params.onMeta?.({ interactionId, model: String(payload.model ?? params.model) });
+        params.onMeta?.({
+          interactionId,
+          model: String(payload.model ?? params.model),
+          provider: payload.provider,
+        });
+      }
+      if (payload.routing) {
+        params.onRouting?.(payload.routing);
       }
       if (text) {
         params.onDelta(text);
       }
       recordModelCall(params.model, Date.now() - startedAt, false);
-      return { interactionId, fullText: text };
+      return {
+        interactionId,
+        fullText: text,
+        provider: payload.provider,
+        model: payload.model,
+        routing: payload.routing,
+      };
     } catch (err) {
       if (err instanceof AiServiceError) throw err;
       recordModelCall(params.model, Date.now() - startedAt, true);
@@ -258,6 +284,9 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
 
   let interactionId = params.previousInteractionId ?? '';
   let fullText = '';
+  let resolvedProvider: string | undefined;
+  let resolvedModel: string | undefined;
+  let routingMeta: RoutedChatMeta | undefined;
   let streamError: AiServiceError | null = null;
   let sawDone = false;
 
@@ -265,22 +294,32 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
     onEvent: (eventType, parsed) => {
       if (eventType === 'meta' && typeof parsed.interactionId === 'string') {
         interactionId = parsed.interactionId;
+        resolvedProvider = typeof parsed.provider === 'string' ? parsed.provider : resolvedProvider;
+        resolvedModel = typeof parsed.model === 'string' ? parsed.model : resolvedModel;
         params.onMeta?.({
           interactionId,
           model: String(parsed.model ?? params.model),
+          provider: resolvedProvider,
         });
       } else if (eventType === 'delta' && typeof parsed.text === 'string') {
         fullText += parsed.text;
         params.onDelta(parsed.text);
       } else if (eventType === 'done') {
         sawDone = true;
+        resolvedProvider = typeof parsed.provider === 'string' ? parsed.provider : resolvedProvider;
+        resolvedModel = typeof parsed.model === 'string' ? parsed.model : resolvedModel;
         if (typeof parsed.interactionId === 'string' && parsed.interactionId) {
           interactionId = parsed.interactionId;
         }
+      } else if (eventType === 'routing') {
+        routingMeta = parsed as unknown as RoutedChatMeta;
+        resolvedProvider = routingMeta.provider ?? resolvedProvider;
+        resolvedModel = routingMeta.modelId ?? resolvedModel;
+        params.onRouting?.(routingMeta);
       } else if (eventType === 'error') {
         streamError = new AiServiceError(
           String(parsed.code ?? 'UPSTREAM_ERROR'),
-          String(parsed.message ?? 'Gemini request failed.')
+          String(parsed.message ?? 'AI request failed.')
         );
       }
     },
@@ -308,5 +347,11 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
   }
 
   recordModelCall(params.model, Date.now() - startedAt, false);
-  return { interactionId, fullText };
+  return {
+    interactionId,
+    fullText,
+    provider: resolvedProvider,
+    model: resolvedModel,
+    routing: routingMeta,
+  };
 }

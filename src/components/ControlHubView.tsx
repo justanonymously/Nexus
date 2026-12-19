@@ -44,6 +44,7 @@ import type { GeminiModelId, MemoryEntry } from '../core/types';
 import { recordTimelineEvent } from '../modules/timeline/timelineStore';
 import { TimelineView } from './TimelineView';
 import { DeviceIntelligenceView } from './DeviceIntelligenceView';
+import { ModelRouterPanel } from './ModelRouterPanel';
 import { TaskPlanPanel } from './TaskPlanPanel';
 import {
   applyRevisedPlanToStore,
@@ -77,6 +78,9 @@ interface ControlHubViewProps {
 type HubTab = 'agents' | 'device' | 'timeline' | 'evolution' | 'trust' | 'models';
 
 const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[] = [
+  { feature: 'Automatic Model Router (P4.4)', status: 'IMPLEMENTED AND TESTED', note: '9-category classifier, capability matching, fallback, retries, circuit breaker, dedup, telemetry & overrides.' },
+  { feature: 'Multi-Model Infrastructure (P4.3)', status: 'IMPLEMENTED AND TESTED', note: 'ModelRegistry, ProviderManager, GeminiProvider, OpenAI-compatible adapter (Groq verified) & health probes.' },
+  { feature: 'Persistent Conversation & Transcript (2.1 P4.2.1)', status: 'IMPLEMENTED AND TESTED', note: 'IndexedDB (+localStorage fallback), redaction, dedup, short-reply resolver, live SSE streaming & recovery.' },
   { feature: 'Controlled Execution Engine (2.1 P4.2)', status: 'IMPLEMENTED AND TESTED', note: 'DAG parallel runner, 18-tool catalog, retries, timeouts, Pause/Resume/Cancel, approvals, recovery & Timeline.' },
   { feature: 'Intelligent Task Planner (2.1 P4.1)', status: 'IMPLEMENTED AND TESTED', note: 'Plan-only analyzer, DAG wave ordering, priority/deadlines, validation, revised plans & Timeline sync.' },
   { feature: 'Device Intelligence Center (2.1 P3)', status: 'IMPLEMENTED (APK DEVICE CHECK PENDING)', note: 'Real Kotlin + Web provider, 5-state permissions, latency, alerts & Timeline sync. No fake metrics.' },
@@ -719,6 +723,8 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
       {/* MODELS, TELEMETRY & AUDIT MATRIX */}
       {tab === 'models' && (
         <div className="flex flex-col gap-4">
+          <ModelRouterPanel serverOnline={serverOnline} onLogEvent={onLogEvent} />
+
           <div className="nexus-panel flex flex-col gap-2.5 p-4">
             <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">Task-Based Model Routing (Active)</p>
             {routingRules.map((r) => (

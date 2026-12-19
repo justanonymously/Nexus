@@ -306,10 +306,21 @@ export const NEXUS_21_MODULE_REGISTRY: NexusModuleDescriptor[] = [
   {
     id: 'multi-model',
     name: 'Multi-Model Intelligence',
-    phase: 'NEXUS 2.1 · Phase 2',
-    readiness: 'partial',
-    description: 'Per-task Gemini routing and fallback active in modelManager.ts; unified multi-provider profile/comparison contract prepared.',
-    dependsOn: ['src/modules/ai/modelManager.ts'],
+    phase: 'NEXUS 2.1 · Phase 4.4',
+    readiness: 'ready',
+    description: 'Automatic deterministic 9-category ModelRouter with capability matching, fallback, circuit breakers, rate-limit cooldown, duplicate protection, telemetry, and manual override.',
+    dependsOn: [
+      'src/modules/ai/modelManager.ts',
+      'src/modules/ai/providers/modelRegistry.ts',
+      'src/modules/ai/providers/providerManager.ts',
+      'src/modules/ai/providers/geminiProvider.ts',
+      'src/modules/ai/providers/openAICompatibleProvider.ts',
+      'src/modules/ai/providers/providerHealthService.ts',
+      'src/modules/ai/router/modelRouter.ts',
+      'src/modules/ai/router/requestClassifier.ts',
+      'src/modules/ai/router/circuitBreaker.ts',
+      'src/modules/ai/router/routingTelemetry.ts',
+    ],
   },
 ];
 
