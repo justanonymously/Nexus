@@ -263,12 +263,76 @@ async function startServer() {
       .filter(Boolean)
       .join('\n\n');
 
+    const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
+    const wantsJsonOnly =
+      (body as { stream?: boolean }).stream === false ||
+      (acceptHeader.includes('application/json') &&
+        !acceptHeader.includes('text/event-stream') &&
+        !acceptHeader.includes('*/*'));
+
     const abortController = new AbortController();
     res.on('close', () => {
       if (!res.writableFinished) {
         abortController.abort();
       }
     });
+
+    const hydrogenThinking =
+      body.thinkingLevel === 'medium' || body.thinkingLevel === 'high'
+        ? body.thinkingLevel
+        : 'low';
+
+    const generationConfig =
+      requestedModel === 'gemini-3.5-flash-lite'
+        ? { thinking_level: 'minimal' as const }
+        : { thinking_level: hydrogenThinking };
+
+    if (wantsJsonOnly) {
+      try {
+        const ai = getGeminiClient();
+        const stream = await ai.interactions.create(
+          {
+            model: requestedModel,
+            input: inputSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+            system_instruction: systemInstruction,
+            generation_config: generationConfig,
+            store: false,
+            stream: true,
+          },
+          { signal: abortController.signal }
+        );
+
+        let interactionId = '';
+        let text = '';
+        for await (const event of stream) {
+          if (abortController.signal.aborted) break;
+          if (
+            event.event_type === 'interaction.created' ||
+            event.event_type === 'interaction.completed'
+          ) {
+            interactionId = event.interaction?.id ?? interactionId;
+          } else if (
+            event.event_type === 'step.delta' &&
+            event.delta?.type === 'text' &&
+            event.delta.text
+          ) {
+            text += event.delta.text;
+          }
+        }
+        if (!res.writableEnded) {
+          res.json({ text, reply: text, interactionId, model: requestedModel });
+        }
+      } catch (err) {
+        if (!abortController.signal.aborted && !res.writableEnded) {
+          const classified = classifyGeminiError(err);
+          res.status(classified.status).json({
+            code: classified.code,
+            message: classified.message,
+          });
+        }
+      }
+      return;
+    }
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -280,16 +344,6 @@ async function startServer() {
       if (res.writableEnded) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
-
-    const hydrogenThinking =
-      body.thinkingLevel === 'medium' || body.thinkingLevel === 'high'
-        ? body.thinkingLevel
-        : 'low';
-
-    const generationConfig =
-      requestedModel === 'gemini-3.5-flash-lite'
-        ? { thinking_level: 'minimal' as const }
-        : { thinking_level: hydrogenThinking };
 
     try {
       const ai = getGeminiClient();

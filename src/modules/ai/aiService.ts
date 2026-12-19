@@ -1,12 +1,11 @@
 import { apiUrl } from '../../core/nativeBridge';
 import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types';
+import { recordModelCall } from './modelManager';
 
 export interface AiTurnContext {
   role: 'user' | 'nexus';
   text: string;
 }
-
-import { recordModelCall } from './modelManager';
 
 export interface StreamChatParams {
   message: string;
@@ -34,6 +33,101 @@ export class AiServiceError extends Error {
   }
 }
 
+export interface ParsedSseFrame {
+  eventType: string;
+  rawData: string;
+}
+
+/**
+ * Parse a single raw SSE frame block (lines separated by LF or CRLF).
+ * Follows the EventSource specification: ignores comment lines starting with ':'
+ * and strips at most one leading space after 'data:'.
+ */
+export function parseSseFrame(frame: string): ParsedSseFrame | null {
+  if (!frame) return null;
+  const lines = frame.split(/\r?\n/);
+  let eventType = 'message';
+  const dataLines: string[] = [];
+
+  for (const line of lines) {
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      const value = line.slice(6);
+      eventType = (value.startsWith(' ') ? value.slice(1) : value).trim() || 'message';
+    } else if (line.startsWith('data:')) {
+      const value = line.slice(5);
+      dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+    }
+  }
+
+  if (dataLines.length === 0) return null;
+  return { eventType, rawData: dataLines.join('\n') };
+}
+
+/**
+ * Incrementally parse an SSE byte stream into structured events.
+ * Handles both LF (\n\n) and CRLF (\r\n\r\n) frame separators and flushes
+ * any trailing buffered frame when the stream reaches EOF.
+ */
+export async function consumeSseStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  handlers: {
+    onEvent: (eventType: string, payload: Record<string, unknown>) => void;
+    onMalformedFrame?: (rawData: string, err: unknown) => void;
+  }
+): Promise<{ eventCount: number; malformedCount: number }> {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventCount = 0;
+  let malformedCount = 0;
+
+  const processFrame = (rawFrame: string) => {
+    const parsedFrame = parseSseFrame(rawFrame);
+    if (!parsedFrame) return;
+
+    let payload: Record<string, unknown>;
+    try {
+      const json = JSON.parse(parsedFrame.rawData) as unknown;
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        malformedCount++;
+        handlers.onMalformedFrame?.(parsedFrame.rawData, new Error('SSE JSON payload must be an object.'));
+        return;
+      }
+      payload = json as Record<string, unknown>;
+    } catch (err) {
+      malformedCount++;
+      handlers.onMalformedFrame?.(parsedFrame.rawData, err);
+      return;
+    }
+
+    eventCount++;
+    handlers.onEvent(parsedFrame.eventType, payload);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() ?? '';
+
+    for (const frame of frames) {
+      processFrame(frame);
+    }
+  }
+
+  // Flush remaining decoded bytes and any final frame lacking a trailing blank line
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const frame of buffer.split(/\r?\n\r?\n/)) {
+      processFrame(frame);
+    }
+  }
+
+  return { eventCount, malformedCount };
+}
+
 export async function streamGeminiChat(params: StreamChatParams): Promise<{
   interactionId: string;
   fullText: string;
@@ -50,7 +144,10 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
   try {
     response = await fetch(apiUrl('/api/ai/chat'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json;q=0.9',
+      },
       signal: params.signal,
       body: JSON.stringify({
         message: params.message,
@@ -64,6 +161,7 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
         personalityTone: params.personalityTone,
         responseVerbosity: params.responseVerbosity,
         customInstructions: params.customInstructions,
+        stream: true,
       }),
     });
   } catch (err) {
@@ -77,63 +175,94 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
     );
   }
 
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+
   if (!response.ok) {
     let errCode = `HTTP_${response.status}`;
     let errMessage = `AI request failed with status ${response.status}.`;
     try {
+      if (contentType.includes('application/json')) {
+        const payload = (await response.json()) as {
+          code?: string;
+          message?: string;
+        };
+        if (payload.code) errCode = payload.code;
+        if (payload.message) errMessage = payload.message;
+      } else {
+        const text = (await response.text()).trim();
+        if (text) {
+          errMessage = text.slice(0, 220);
+        }
+      }
+    } catch {
+      // Keep default HTTP status message
+    }
+    recordModelCall(params.model, Date.now() - startedAt, true);
+    throw new AiServiceError(errCode, errMessage);
+  }
+
+  // Handle explicit JSON responses safely if the endpoint or proxy returned JSON
+  if (contentType.includes('application/json')) {
+    try {
       const payload = (await response.json()) as {
+        text?: string;
+        reply?: string;
+        interactionId?: string;
+        model?: string;
         code?: string;
         message?: string;
       };
-      if (payload.code) errCode = payload.code;
-      if (payload.message) errMessage = payload.message;
-    } catch {
-      // Keep default HTTP message
+      if (payload.code && !payload.text && !payload.reply) {
+        recordModelCall(params.model, Date.now() - startedAt, true);
+        throw new AiServiceError(payload.code, payload.message ?? 'Gemini request failed.');
+      }
+      const text = typeof payload.text === 'string'
+        ? payload.text
+        : typeof payload.reply === 'string'
+          ? payload.reply
+          : '';
+      const interactionId =
+        typeof payload.interactionId === 'string' && payload.interactionId
+          ? payload.interactionId
+          : (params.previousInteractionId ?? '');
+      if (interactionId) {
+        params.onMeta?.({ interactionId, model: String(payload.model ?? params.model) });
+      }
+      if (text) {
+        params.onDelta(text);
+      }
+      recordModelCall(params.model, Date.now() - startedAt, false);
+      return { interactionId, fullText: text };
+    } catch (err) {
+      if (err instanceof AiServiceError) throw err;
+      recordModelCall(params.model, Date.now() - startedAt, true);
+      throw new AiServiceError('MALFORMED_JSON', 'Backend returned malformed JSON response.');
     }
-    throw new AiServiceError(errCode, errMessage);
+  }
+
+  // Reject clearly non-SSE bodies (e.g., HTML proxy/404 fallback pages)
+  if (contentType && !contentType.includes('text/event-stream') && !contentType.includes('text/plain')) {
+    const snippet = await response.text().catch(() => '');
+    recordModelCall(params.model, Date.now() - startedAt, true);
+    throw new AiServiceError(
+      'INVALID_CONTENT_TYPE',
+      `Expected SSE stream from /api/ai/chat but received "${contentType}"${snippet ? `: ${snippet.slice(0, 120)}` : '.'}`
+    );
   }
 
   const reader = response.body?.getReader();
   if (!reader) {
+    recordModelCall(params.model, Date.now() - startedAt, true);
     throw new AiServiceError('STREAM_UNSUPPORTED', 'Streaming response unavailable.');
   }
 
-  const decoder = new TextDecoder();
-  let buffer = '';
   let interactionId = params.previousInteractionId ?? '';
   let fullText = '';
+  let streamError: AiServiceError | null = null;
+  let sawDone = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split('\n\n');
-    buffer = frames.pop() ?? '';
-
-    for (const frame of frames) {
-      const lines = frame.split('\n');
-      let eventType = 'message';
-      const dataLines: string[] = [];
-
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
-          eventType = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trim());
-        }
-      }
-
-      if (dataLines.length === 0) continue;
-      const rawData = dataLines.join('\n');
-
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(rawData) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
+  const { eventCount, malformedCount } = await consumeSseStream(reader, {
+    onEvent: (eventType, parsed) => {
       if (eventType === 'meta' && typeof parsed.interactionId === 'string') {
         interactionId = parsed.interactionId;
         params.onMeta?.({
@@ -143,17 +272,39 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
       } else if (eventType === 'delta' && typeof parsed.text === 'string') {
         fullText += parsed.text;
         params.onDelta(parsed.text);
-      } else if (eventType === 'done' && typeof parsed.interactionId === 'string') {
-        if (parsed.interactionId) {
+      } else if (eventType === 'done') {
+        sawDone = true;
+        if (typeof parsed.interactionId === 'string' && parsed.interactionId) {
           interactionId = parsed.interactionId;
         }
       } else if (eventType === 'error') {
-        throw new AiServiceError(
+        streamError = new AiServiceError(
           String(parsed.code ?? 'UPSTREAM_ERROR'),
           String(parsed.message ?? 'Gemini request failed.')
         );
       }
-    }
+    },
+  });
+
+  if (streamError) {
+    recordModelCall(params.model, Date.now() - startedAt, true);
+    throw streamError;
+  }
+
+  if (malformedCount > 0 && eventCount === 0) {
+    recordModelCall(params.model, Date.now() - startedAt, true);
+    throw new AiServiceError(
+      'MALFORMED_SSE',
+      'Received malformed streaming data from /api/ai/chat.'
+    );
+  }
+
+  if (!sawDone && !fullText && eventCount === 0) {
+    recordModelCall(params.model, Date.now() - startedAt, true);
+    throw new AiServiceError(
+      'EMPTY_STREAM',
+      'Streaming connection closed before returning any events.'
+    );
   }
 
   recordModelCall(params.model, Date.now() - startedAt, false);
