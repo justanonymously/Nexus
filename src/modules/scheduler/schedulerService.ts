@@ -106,6 +106,9 @@ function startTicker(): void {
   tickerInterval = setInterval(() => {
     tickScheduler();
   }, 1000);
+  if (tickerInterval && typeof tickerInterval.unref === 'function') {
+    tickerInterval.unref();
+  }
 }
 
 function tickScheduler(): void {

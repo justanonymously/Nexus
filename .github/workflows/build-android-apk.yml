@@ -33,7 +33,11 @@ jobs:
           set -euo pipefail
           for f in tests/*.test.ts; do
             echo "=== Running $f ==="
+            START_TIME=$(date +%s)
             npx tsx "$f"
+            END_TIME=$(date +%s)
+            DURATION=$((END_TIME - START_TIME))
+            echo "=== Passed $f in ${DURATION}s ==="
           done
 
       - name: Build web bundle
