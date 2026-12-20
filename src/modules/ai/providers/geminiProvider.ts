@@ -12,7 +12,7 @@
  */
 
 import { GoogleGenAI } from '@google/genai';
-import { DEFAULT_GEMINI_MODELS } from './modelRegistry';
+import { DEFAULT_GEMINI_MODELS } from './modelRegistry.ts';
 import {
   createTimeoutController,
   normalizeCommonError,
@@ -26,7 +26,7 @@ import {
   type ProviderConfigValidation,
   type ProviderHealthReport,
   type ProviderStreamEvent,
-} from './providerTypes';
+} from './providerTypes.ts';
 
 export interface GeminiProviderOptions {
   /** Defaults to reading process.env.GEMINI_API_KEY dynamically. */
@@ -47,6 +47,7 @@ export class GeminiProvider implements AiProviderAdapter {
     'chat',
     'streaming',
     'vision',
+    'document',
     'json',
     'reasoning',
     'audio-tts',
@@ -229,9 +230,43 @@ export class GeminiProvider implements AiProviderAdapter {
     const historyTurns = Array.isArray(request.history)
       ? request.history.filter((t) => t.text && t.text.trim().length > 0).slice(-8)
       : [];
+    const attachments = Array.isArray(request.attachments) ? request.attachments : [];
+
+    if (historyTurns.length === 0 && attachments.length === 0) {
+      return request.message;
+    }
+
+    const currentParts: Array<Record<string, unknown>> = [];
+    for (const att of attachments) {
+      if (att.kind === 'image' && att.base64) {
+        if (att.label) {
+          currentParts.push({ type: 'text', text: `[Attachment: ${att.label}]` });
+        }
+        currentParts.push({
+          type: 'image',
+          mime_type: att.mimeType,
+          data: att.base64,
+        });
+      } else if (att.kind === 'document' && att.base64) {
+        if (att.fileName) {
+          currentParts.push({ type: 'text', text: `[PDF Document: ${att.fileName}]` });
+        }
+        currentParts.push({
+          type: 'document',
+          mime_type: att.mimeType || 'application/pdf',
+          data: att.base64,
+        });
+      } else if (att.kind === 'text' && att.textContent) {
+        currentParts.push({
+          type: 'text',
+          text: att.textContent,
+        });
+      }
+    }
+    currentParts.push({ type: 'text', text: request.message });
 
     if (historyTurns.length === 0) {
-      return request.message;
+      return currentParts;
     }
 
     return [
@@ -241,7 +276,7 @@ export class GeminiProvider implements AiProviderAdapter {
       })),
       {
         type: 'user_input' as const,
-        content: [{ type: 'text' as const, text: request.message }],
+        content: currentParts,
       },
     ];
   }
@@ -255,7 +290,8 @@ export class GeminiProvider implements AiProviderAdapter {
     return { thinking_level: level };
   }
 
-  private assertModelSupportsChat(modelId: string): void {
+  private assertModelSupportsRequest(request: ProviderChatRequest): void {
+    const modelId = request.modelId;
     const meta = DEFAULT_GEMINI_MODELS.find((m) => m.modelId === modelId);
     if (!meta) {
       throw new ProviderError({
@@ -277,10 +313,36 @@ export class GeminiProvider implements AiProviderAdapter {
         redacted: false,
       });
     }
+    if (
+      request.attachments?.some((a) => a.kind === 'image') &&
+      !meta.capabilities.includes('vision')
+    ) {
+      throw new ProviderError({
+        code: 'UNSUPPORTED_CAPABILITY',
+        status: 400,
+        message: `Model "${modelId}" does not have verified vision capability.`,
+        provider: this.id,
+        retryable: false,
+        redacted: false,
+      });
+    }
+    if (
+      request.attachments?.some((a) => a.kind === 'document') &&
+      !meta.capabilities.includes('document')
+    ) {
+      throw new ProviderError({
+        code: 'UNSUPPORTED_CAPABILITY',
+        status: 400,
+        message: `Model "${modelId}" does not have verified PDF document capability.`,
+        provider: this.id,
+        retryable: false,
+        redacted: false,
+      });
+    }
   }
 
   async chat(request: ProviderChatRequest): Promise<ProviderChatResult> {
-    this.assertModelSupportsChat(request.modelId);
+    this.assertModelSupportsRequest(request);
     const startedAt = Date.now();
     const timeout = createTimeoutController(
       request.timeoutMs ?? this.defaultTimeoutMs,
@@ -290,6 +352,36 @@ export class GeminiProvider implements AiProviderAdapter {
     try {
       const ai = this.getClient();
       const inputSteps = this.buildInput(request);
+      const useJsonSchema = Boolean(request.responseSchema);
+
+      if (useJsonSchema) {
+        const interaction = await ai.interactions.create(
+          {
+            model: request.modelId,
+            input: inputSteps as Parameters<typeof ai.interactions.create>[0]['input'],
+            ...(request.systemInstruction ? { system_instruction: request.systemInstruction } : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: request.responseSchema,
+            },
+            generation_config: this.buildGenerationConfig(request.modelId, request.thinkingLevel),
+            store: false,
+          },
+          { signal: timeout.signal }
+        );
+        if (timeout.didTimeout()) {
+          throw new Error('Request timed out');
+        }
+        return {
+          text: interaction.output_text?.trim() ?? '',
+          interactionId: interaction.id ?? '',
+          modelId: request.modelId,
+          provider: this.id,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+
       const stream = await ai.interactions.create(
         {
           model: request.modelId,
@@ -342,7 +434,7 @@ export class GeminiProvider implements AiProviderAdapter {
     request: ProviderChatRequest,
     onEvent: (event: ProviderStreamEvent) => void
   ): Promise<ProviderChatResult> {
-    this.assertModelSupportsChat(request.modelId);
+    this.assertModelSupportsRequest(request);
     const startedAt = Date.now();
     const timeout = createTimeoutController(
       request.timeoutMs ?? this.defaultTimeoutMs,

@@ -5,8 +5,8 @@
  * Never stores raw prompt contents or credentials.
  */
 
-import type { ProviderErrorCode, ProviderId } from '../providers/providerTypes';
-import type { CircuitBreakerSnapshot, CircuitBreakerState } from './routingTypes';
+import type { ProviderErrorCode, ProviderId } from '../providers/providerTypes.ts';
+import type { CircuitBreakerSnapshot, CircuitBreakerState } from './routingTypes.ts';
 
 export interface CircuitBreakerOptions {
   /** Number of consecutive failures required to open the circuit (default 3). */

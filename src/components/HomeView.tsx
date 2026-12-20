@@ -9,16 +9,11 @@ import {
   FolderOpen,
   Gamepad2,
   MapPin,
-  Mic,
-  MicOff,
   Phone,
   PlaySquare,
-  Radio,
   RefreshCw,
-  Send,
   ShieldCheck,
   Square,
-  Volume2,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -42,6 +37,9 @@ import type {
 } from '../modules/conversation/conversationTypes';
 import { TaskPlanPanel } from './TaskPlanPanel';
 import { ConversationTranscript } from './ConversationTranscript';
+import { VoiceConsolePanel } from './VoiceConsolePanel';
+import type { VoicePlaybackSnapshot } from '../modules/voice/voiceService';
+import type { VoiceSessionSnapshot } from '../modules/voice/voiceSessionManager';
 
 interface HomeViewProps {
   coreState: AssistantState;
@@ -91,6 +89,14 @@ interface HomeViewProps {
   onClearAllConversations?: () => void;
   onCancelStream?: () => void;
   onRetryConversationMessage?: (message: ConversationMessage) => void;
+  voicePlayback?: VoicePlaybackSnapshot;
+  voiceSession?: VoiceSessionSnapshot;
+  onPauseSpeech?: () => void;
+  onResumeSpeech?: () => void;
+  onStopSpeech?: () => void;
+  onAcceptVoiceConsent?: () => void;
+  onClearVoiceHistory?: () => void;
+  onUpdateSettings?: (patch: Partial<NexusSettings>) => void;
 }
 
 const CARD_LABELS = ['Live Agent', 'Quick Skills', 'Activity', 'Permissions'];
@@ -143,6 +149,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onClearAllConversations,
   onCancelStream,
   onRetryConversationMessage,
+  voicePlayback,
+  voiceSession,
+  onPauseSpeech,
+  onResumeSpeech,
+  onStopSpeech,
+  onAcceptVoiceConsent,
+  onClearVoiceHistory,
+  onUpdateSettings,
 }) => {
   const [commandText, setCommandText] = useState('');
   const [logExpanded, setLogExpanded] = useState(false);
@@ -411,92 +425,64 @@ export const HomeView: React.FC<HomeViewProps> = ({
           );
         }
         return (
-          /* voice widget */
-          <div key={widget.id} className={`nexus-panel flex flex-col gap-3 rounded-[24px] ${sizePad}`}>
-        <div className="flex items-center justify-between gap-3">
-          {/* Status Indicator */}
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl border ${
-                isListening
-                  ? 'border-[#19E6D4]/50 bg-[#19E6D4]/20 text-[#19E6D4] animate-pulse'
-                  : isSpeaking
-                    ? 'border-[#FF9F1C]/50 bg-[#FF9F1C]/20 text-[#FF9F1C] animate-pulse'
-                    : 'border-white/10 bg-white/5 text-[#8995A3]'
-              }`}
-            >
-              {isSpeaking ? <Volume2 className="h-4 w-4" /> : <Radio className="h-4 w-4" />}
-            </span>
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-white">
-                {isListening
-                  ? 'Listening...'
-                  : isSpeaking
-                    ? 'Speaking response...'
-                    : continuousVoiceMode
-                      ? 'Continuous mode armed'
-                      : 'Tap mic to speak'}
-              </p>
-              <p className="truncate font-mono text-[10px] text-[#8995A3]">
-                {interimTranscript
-                  ? `"${interimTranscript}"`
-                  : settings.wakeWordEnabled
-                    ? `Wake phrase: "${settings.wakeWordPhrase}"`
-                    : 'Push-to-talk ready'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            {/* Continuous Mode Toggle */}
-            <button
-              type="button"
-              onClick={onToggleContinuousVoice}
-              title="Toggle continuous voice mode"
-              className={`rounded-2xl border px-3 py-2 text-[11px] font-semibold transition-all ${
-                continuousVoiceMode
-                  ? 'border-[#19E6D4]/50 bg-[#19E6D4]/15 text-[#19E6D4]'
-                  : 'border-white/10 bg-white/5 text-[#8995A3] hover:text-white'
-              }`}
-            >
-              Auto
-            </button>
-
-            {/* Prominent Mic Button */}
-            <button
-              type="button"
-              onClick={onToggleMic}
-              aria-label={isListening ? 'Stop listening' : 'Start voice command'}
-              className={`flex h-12 w-12 items-center justify-center rounded-full border transition-all active:scale-95 ${
-                isListening
-                  ? 'border-[#19E6D4] bg-[#19E6D4] text-[#0B0F14] shadow-[0_0_24px_rgba(25,230,212,0.55)]'
-                  : 'border-[#19E6D4]/50 bg-[#19E6D4]/15 text-[#19E6D4] hover:bg-[#19E6D4]/25'
-              }`}
-            >
-              {isListening ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
-            </button>
-          </div>
-        </div>
-
-        {/* Direct Text Command Input */}
-        <form onSubmit={handleSubmitCommand} className="flex items-center gap-2">
-          <input
-            type="text"
-            value={commandText}
-            onChange={(e) => setCommandText(e.target.value)}
-            placeholder='Try "play lo-fi on YouTube" or "turn on flashlight"'
-            className="h-11 flex-1 rounded-2xl border border-white/10 bg-[#0B0F14]/80 px-3.5 text-xs text-white placeholder-[#8995A3]/70 focus:border-[#19E6D4]/50 focus:outline-none"
+          /* voice widget (Phase 4.9 Advanced Voice Intelligence Console) */
+          <VoiceConsolePanel
+            key={widget.id}
+            isListening={isListening}
+            isSpeaking={isSpeaking}
+            voiceLevel={voiceLevel}
+            interimTranscript={interimTranscript}
+            playback={
+              voicePlayback ?? {
+                status: isSpeaking ? 'speaking' : 'idle',
+                playbackId: null,
+                activeText: '',
+                charIndex: 0,
+                language: settings.speechLanguage,
+                volume: settings.ttsVolume ?? 1,
+                rate: settings.ttsRate,
+              }
+            }
+            voiceSession={
+              voiceSession ?? {
+                consentGranted: Boolean(settings.voiceConsentAccepted),
+                listening: isListening,
+                activeSessionId: null,
+                autoRearmArmed: continuousVoiceMode,
+                foregroundSessionActive: Boolean(settings.foregroundVoiceSessionEnabled),
+                lastError: null,
+                detectedLanguage: 'english',
+                partialTranscript: interimTranscript,
+                history: [],
+                capabilities: {
+                  isApk: false,
+                  asrBackend: telemetry.speechRecognitionSupported ? 'web-speech' : 'unavailable',
+                  ttsBackend: telemetry.speechSynthesisSupported ? 'web-speech-synthesis' : 'unavailable',
+                  speechRecognitionAvailable: telemetry.speechRecognitionSupported,
+                  speechSynthesisAvailable: telemetry.speechSynthesisSupported,
+                  microphonePermission: 'prompt',
+                  foregroundVoiceSupported: false,
+                  foregroundVoiceRunning: false,
+                  activeSessionId: null,
+                  supportedLanguages: ['auto', 'en-US', 'en-IN', 'hi-IN'],
+                },
+              }
+            }
+            settings={settings}
+            sizePad={sizePad}
+            commandText={commandText}
+            onChangeCommandText={setCommandText}
+            onSubmitCommand={handleSubmitCommand}
+            onToggleMic={onToggleMic}
+            onToggleAutoMode={onToggleContinuousVoice}
+            onPauseSpeech={onPauseSpeech ?? (() => {})}
+            onResumeSpeech={onResumeSpeech ?? (() => {})}
+            onStopSpeech={onStopSpeech ?? (() => {})}
+            onAcceptConsent={onAcceptVoiceConsent ?? (() => {})}
+            onOpenMicPermission={() => onOpenPermissionSetting('microphone')}
+            onClearVoiceHistory={onClearVoiceHistory ?? (() => {})}
+            onUpdateSettings={onUpdateSettings ?? (() => {})}
           />
-          <button
-            type="submit"
-            disabled={!commandText.trim()}
-            aria-label="Send command"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#19E6D4] text-[#0B0F14] transition-opacity disabled:opacity-40"
-          >
-            <Send className="h-4 w-4" />
-          </button>
-        </form>
-      </div>
         );
       })}
 

@@ -12,6 +12,7 @@ import {
   openNativeUrl,
   performNativeGlobalAction,
 } from '../../core/nativeBridge';
+import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth';
 import type {
   AgentStepDecision,
   DecoupledTask,
@@ -137,12 +138,13 @@ export async function decoupleBrainDump(
 ): Promise<{ briefing: string; tasks: DecoupledTask[] }> {
   const res = await fetch(apiUrl('/api/ai/decouple'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ text, model }),
   });
 
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { message?: string };
+    const err = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+    if (res.status === 401) handleBackendUnauthorized(err.code, err.message);
     throw new Error(err.message || `Brain Dump parser failed (HTTP ${res.status}).`);
   }
 
@@ -162,12 +164,13 @@ export async function requestAgentNextStep(params: {
 }): Promise<AgentStepDecision> {
   const res = await fetch(apiUrl('/api/ai/agent-step'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(params),
   });
 
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { message?: string };
+    const err = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+    if (res.status === 401) handleBackendUnauthorized(err.code, err.message);
     throw new Error(err.message || `Screen Agent planner failed (HTTP ${res.status}).`);
   }
 
@@ -181,12 +184,13 @@ export async function requestMonitorStep(params: {
 }): Promise<LiveMonitorDecision> {
   const res = await fetch(apiUrl('/api/ai/monitor-step'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(params),
   });
 
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { message?: string };
+    const err = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+    if (res.status === 401) handleBackendUnauthorized(err.code, err.message);
     throw new Error(err.message || `Live monitor failed (HTTP ${res.status}).`);
   }
 
@@ -306,12 +310,13 @@ export async function evolveNexusProfile(params: {
 }): Promise<{ operatorProfile: string; agentProtocols: string; summary: string }> {
   const res = await fetch(apiUrl('/api/ai/evolve'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(params),
   });
 
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { message?: string };
+    const err = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+    if (res.status === 401) handleBackendUnauthorized(err.code, err.message);
     throw new Error(err.message || `Self-evolution failed (HTTP ${res.status}).`);
   }
 

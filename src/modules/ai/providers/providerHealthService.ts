@@ -11,7 +11,7 @@ import {
   type AiProviderAdapter,
   type ProviderHealthReport,
   type ProviderId,
-} from './providerTypes';
+} from './providerTypes.ts';
 
 export interface ProviderHealthServiceOptions {
   /** Cache TTL for live probe results in milliseconds (default 60s). */

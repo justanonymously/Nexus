@@ -45,6 +45,7 @@ import { recordTimelineEvent } from '../modules/timeline/timelineStore';
 import { TimelineView } from './TimelineView';
 import { DeviceIntelligenceView } from './DeviceIntelligenceView';
 import { ModelRouterPanel } from './ModelRouterPanel';
+import { AutonomousHubPanel } from './AutonomousHubPanel';
 import { TaskPlanPanel } from './TaskPlanPanel';
 import {
   applyRevisedPlanToStore,
@@ -78,6 +79,11 @@ interface ControlHubViewProps {
 type HubTab = 'agents' | 'device' | 'timeline' | 'evolution' | 'trust' | 'models';
 
 const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[] = [
+  { feature: 'Visual & Multimodal Intelligence (P5.0)', status: 'IMPLEMENTED (DEVICE CHECK PENDING)', note: '5 analysis modes (Scene, OCR English/Hindi, Screenshot, Multi-Image Comparison, Q&A), native Photo Picker/Document Picker with scoped URIs, camera stream & torch control, untrusted prompt injection defense & credential redaction, Visual Memory Vault integration without duplicate DB.' },
+  { feature: 'Advanced Voice Intelligence (P4.9)', status: 'IMPLEMENTED (DEVICE CHECK PENDING)', note: 'Native Android SpeechRecognizer + Web Speech fallback, English/Hinglish/Hindi support, interruptible TTS controls, AudioFocus & Voice Console UI.' },
+  { feature: 'Deep Native Android Integration (P4.8)', status: 'IMPLEMENTED (DEVICE CHECK PENDING)', note: 'Typed native bridge v2, capability discovery, redacted Accessibility & NotificationListener, WorkManager checkpoints, lifecycle/system events & APK checklist.' },
+  { feature: 'Autonomous Multi-Agent Architecture (P4.7)', status: 'IMPLEMENTED AND TESTED', note: '7 coordinated roles, persistent concurrent task queue, DAG workflows, verified Skill Memory, Adaptive Optimizer & checkpoint recovery.' },
+  { feature: 'Unified Intelligence & Reasoning Core (P4.6)', status: 'IMPLEMENTED AND TESTED', note: '10-stage adaptive orchestrator, 6 modular roles (Planner, Researcher, Executor, Verifier, Recovery, Summarizer), verification & safety gates.' },
   { feature: 'Memory Intelligence Engine (P4.5)', status: 'IMPLEMENTED AND TESTED', note: '8-layer v2 schema, migration, privacy filter, semantic/graph retrieval, conflict resolution, Knowledge Graph & backups.' },
   { feature: 'Automatic Model Router (P4.4)', status: 'IMPLEMENTED AND TESTED', note: '9-category classifier, capability matching, fallback, retries, circuit breaker, dedup, telemetry & overrides.' },
   { feature: 'Multi-Model Infrastructure (P4.3)', status: 'IMPLEMENTED AND TESTED', note: 'ModelRegistry, ProviderManager, GeminiProvider, OpenAI-compatible adapter (Groq verified) & health probes.' },
@@ -94,7 +100,7 @@ const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[]
   { feature: 'Model Routing & Quiet Hours', status: 'IMPLEMENTED AND TESTED', note: 'Routing rules with fallback wired to API calls; quiet hours suppress proactive alerts only.' },
   { feature: 'Repo-Aware Evolution Center', status: 'IMPLEMENTED AND TESTED', note: 'Scans real workspace file tree; separates verified existingFiles vs proposedNewFiles.' },
   { feature: 'Android Accessibility / Overlay / Notifications', status: 'IMPLEMENTED BUT NOT DEVICE-TESTED', note: 'Kotlin services present; requires signed APK compile via GitHub Actions & device grants.' },
-  { feature: 'Native WebView Speech Recognition', status: 'BLOCKED BY ANDROID', note: 'Android WebView lacks Web Speech API; use text input or Chrome.' },
+  { feature: 'Native WebView Speech Recognition', status: 'IMPLEMENTED VIA KOTLIN BRIDGE (DEVICE CHECK PENDING)', note: 'Uses native Android SpeechRecognizer + AudioFocus via NexusNative bridge with Web Speech & text-input fallback.' },
 ];
 
 function badgeClassForStatus(status: TaskStatus): string {
@@ -454,6 +460,12 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
       {/* AGENTS & TASK MANAGER */}
       {tab === 'agents' && (
         <div className="flex flex-col gap-4">
+          <AutonomousHubPanel
+            selectedModel={selectedModel}
+            serverOnline={serverOnline}
+            memories={memories}
+            onLogEvent={onLogEvent}
+          />
           <form onSubmit={handleRunOrchestratedGoal} className="nexus-panel flex flex-col gap-2.5 p-4">
             <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">Intelligent Task Planner & Orchestrator</p>
             <div className="flex flex-wrap gap-2">

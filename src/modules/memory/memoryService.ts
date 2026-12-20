@@ -1,4 +1,5 @@
 import { apiUrl } from '../../core/nativeBridge';
+import { getApiAuthHeaders } from '../../core/apiAuth';
 import type {
   GeminiModelId,
   MemoryCategory,
@@ -738,7 +739,7 @@ export async function extractMemoriesFromTurn(params: {
     const routed = resolveModelForTask('memory-extract', params.model);
     const res = await fetch(apiUrl('/api/ai/memory-extract'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         userMessage: msgPrivacy.text,
         assistantReply: filterSensitiveMemoryContent(params.assistantReply).text,

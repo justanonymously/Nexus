@@ -26,7 +26,15 @@ jobs:
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
       - name: Type-check web app
-        run: npm run lint
+        run: npx tsc --noEmit
+
+      - name: Run all unit test suites
+        run: |
+          set -euo pipefail
+          for f in tests/*.test.ts; do
+            echo "=== Running $f ==="
+            npx tsx "$f"
+          done
 
       - name: Build web bundle
         env:
@@ -93,13 +101,17 @@ jobs:
             echo "NEXUS_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/nexus-release.jks" >> "$GITHUB_ENV"
             echo "Release keystore configured."
           else
-            echo "NEXUS_KEYSTORE_BASE64 not set; release build will fall back to debug signing."
+            echo "NEXUS_KEYSTORE_BASE64 not set; release build will fall back to debug signing (TEST BUILD only)."
           fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
+
+      - name: Build Android Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Build Android Release APK
         working-directory: android
@@ -109,7 +121,14 @@ jobs:
           NEXUS_KEY_PASSWORD: ${{ secrets.NEXUS_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Upload APK artifact
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXUS-Android-Debug-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: NEXUS-Android-Release-APK

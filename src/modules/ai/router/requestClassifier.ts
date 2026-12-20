@@ -6,17 +6,18 @@
  * modifies permissions, and never sends private text to external classifiers.
  */
 
-import type { ProviderCapability } from '../providers/providerTypes';
+import type { ProviderCapability } from '../providers/providerTypes.ts';
 import type {
   LatencyTarget,
   RoutingCategory,
   RoutingClassification,
-} from './routingTypes';
+} from './routingTypes.ts';
 
 export interface ClassifierInput {
   message: string;
   historyTextLength?: number;
   hasImage?: boolean;
+  hasDocument?: boolean;
   isVoiceTranscription?: boolean;
   requiresJson?: boolean;
   requiresStreaming?: boolean;
@@ -84,16 +85,31 @@ export function classifyRoutingRequest(input: ClassifierInput): RoutingClassific
 
   // 1. Image understanding (hard requirement: vision)
   if (input.hasImage || IMAGE_RE.test(text)) {
+    const reqCaps: ProviderCapability[] = ['vision'];
+    if (input.hasDocument) reqCaps.push('document');
     return {
       category: 'image-understanding',
-      complexity: words > 30 ? 3 : 2,
-      requiredCapabilities: baseCaps(['vision']),
+      complexity: words > 30 || input.hasDocument ? 3 : 2,
+      requiredCapabilities: baseCaps(reqCaps),
       contextEstimateTokens,
       latencyTarget: 'balanced',
       classifierMode: 'deterministic',
       reason: input.hasImage
-        ? 'Request includes an image attachment requiring vision capability.'
+        ? 'Request includes image attachment(s) requiring verified vision capability.'
         : 'Request references visual/image inspection or OCR.',
+    };
+  }
+
+  // 1b. Binary document / PDF analysis (hard requirement: document when PDF attached)
+  if (input.hasDocument) {
+    return {
+      category: 'document-analysis',
+      complexity: 3,
+      requiredCapabilities: baseCaps(['document']),
+      contextEstimateTokens,
+      latencyTarget: 'balanced',
+      classifierMode: 'deterministic',
+      reason: 'Request includes document/PDF attachment requiring verified document capability.',
     };
   }
 
@@ -228,6 +244,7 @@ function buildHintedClassification(
   switch (category) {
     case 'image-understanding':
       extras.push('vision');
+      if (input.hasDocument) extras.push('document');
       complexity = 3;
       break;
     case 'voice-transcription':
@@ -249,6 +266,8 @@ function buildHintedClassification(
       latencyTarget = 'balanced';
       break;
     case 'document-analysis':
+      if (input.hasDocument) extras.push('document');
+      if (input.hasImage) extras.push('vision');
       complexity = 3;
       break;
     case 'research':

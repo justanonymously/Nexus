@@ -6,7 +6,7 @@
  * private prompt contents or credentials.
  */
 
-import type { ProviderErrorCode, ProviderId } from '../providers/providerTypes';
+import type { ProviderErrorCode, ProviderId } from '../providers/providerTypes.ts';
 import type {
   CategoryTelemetryRecord,
   CircuitBreakerSnapshot,
@@ -15,7 +15,7 @@ import type {
   RouterTelemetrySnapshot,
   RoutingCategory,
   RoutingDecision,
-} from './routingTypes';
+} from './routingTypes.ts';
 
 const MAX_RECENT_DECISIONS = 30;
 

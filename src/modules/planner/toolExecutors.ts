@@ -6,10 +6,8 @@
  * marks a step SUCCESS without verifying its actual output.
  */
 
-import {
-  isNativeAndroidApk,
-  launchNativeAppByName,
-} from '../../core/nativeBridge';
+import { isNativeAndroidApk } from '../../core/nativeBridge';
+import { dispatchNativeCommand } from '../native/nativeCommandLayer';
 import { streamGeminiChat } from '../ai/aiService';
 import { generateEvolutionProposal } from '../agents/orchestrator';
 import { searchMemoriesContextual } from '../memory/memoryService';
@@ -167,67 +165,95 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
 
   'device.torch': async (ctx) => {
     const lower = ctx.step.objective.toLowerCase();
-    const action = /\boff\b/.test(lower)
-      ? 'torch_off'
-      : /\bon\b/.test(lower)
-        ? 'torch_on'
-        : 'torch_toggle';
-    const res = executeHardwareSkill(action);
+    const enabled = /\boff\b/.test(lower) ? false : /\bon\b/.test(lower) ? true : undefined;
+    const res = await dispatchNativeCommand<{ torchOn?: boolean }>({
+      command: 'device.set_torch',
+      params: enabled === undefined ? {} : { enabled },
+      signal: ctx.signal,
+    });
     return {
-      ok: res.success,
-      verified: res.success,
+      ok: res.ok && res.verified,
+      verified: res.verified,
       retryable: false,
-      outputSummary: res.message,
-      errorCode: res.success ? undefined : 'TORCH_FAILED',
-      errorMessage: res.success ? undefined : res.message,
+      outputSummary: res.ok
+        ? `Flashlight verified ${res.data?.torchOn ? 'ON' : 'OFF'}.`
+        : res.errorMessage ?? 'Flashlight control unavailable.',
+      errorCode: res.ok ? undefined : res.errorCode ?? 'TORCH_FAILED',
+      errorMessage: res.ok ? undefined : res.errorMessage,
     };
   },
 
   'device.volume': async (ctx) => {
     const lower = ctx.step.objective.toLowerCase();
-    const action = /\bunmute\b/.test(lower)
-      ? 'unmute'
-      : /\bmute\b|\bsilence\b/.test(lower)
-        ? 'mute'
-        : /\bdown\b|\blower\b/.test(lower)
-          ? 'volume_down'
-          : 'volume_up';
-    const res = executeHardwareSkill(action);
+    if (/\bunmute\b|\bmute\b|\bsilence\b/.test(lower)) {
+      const muted = !/\bunmute\b/.test(lower);
+      const res = await dispatchNativeCommand({
+        command: 'device.set_mute',
+        params: { muted },
+        signal: ctx.signal,
+      });
+      return {
+        ok: res.ok && res.verified,
+        verified: res.verified,
+        retryable: false,
+        outputSummary: res.ok ? (muted ? 'Device muted.' : 'Device unmuted.') : res.errorMessage ?? 'Volume mute failed.',
+        errorCode: res.ok ? undefined : res.errorCode ?? 'VOLUME_FAILED',
+        errorMessage: res.ok ? undefined : res.errorMessage,
+      };
+    }
+    const delta = /\bdown\b|\blower\b/.test(lower) ? -1 : 1;
+    const res = await dispatchNativeCommand<{ percent?: number }>({
+      command: 'device.set_volume',
+      params: { stream: 'media', delta },
+      signal: ctx.signal,
+    });
     return {
-      ok: res.success,
-      verified: res.success,
+      ok: res.ok && res.verified,
+      verified: res.verified,
       retryable: false,
-      outputSummary: res.message,
-      errorCode: res.success ? undefined : 'VOLUME_FAILED',
-      errorMessage: res.success ? undefined : res.message,
+      outputSummary: res.ok
+        ? `Media volume verified at ${res.data?.percent ?? '?'}%.`
+        : res.errorMessage ?? 'Volume adjustment failed.',
+      errorCode: res.ok ? undefined : res.errorCode ?? 'VOLUME_FAILED',
+      errorMessage: res.ok ? undefined : res.errorMessage,
     };
   },
 
   'device.brightness': async (ctx) => {
     const match = ctx.step.objective.match(/(\d{1,3})\s*%/);
-    const pct = match ? Math.min(100, Math.max(0, Number(match[1]))) : 50;
-    const res = executeHardwareSkill('brightness', pct);
+    const pct = match ? Math.min(100, Math.max(1, Number(match[1]))) : 50;
+    const res = await dispatchNativeCommand<{ actualPercent?: number }>({
+      command: 'device.set_brightness',
+      params: { percent: pct },
+      signal: ctx.signal,
+    });
     return {
-      ok: res.success,
-      verified: res.success,
+      ok: res.ok && res.verified,
+      verified: res.verified,
       retryable: false,
-      outputSummary: res.message,
-      errorCode: res.success ? undefined : 'BRIGHTNESS_FAILED',
-      errorMessage: res.success ? undefined : res.message,
+      outputSummary: res.ok
+        ? `Brightness verified at ${res.data?.actualPercent ?? pct}%.`
+        : res.errorMessage ?? 'Brightness adjustment failed.',
+      errorCode: res.ok ? undefined : res.errorCode ?? 'BRIGHTNESS_FAILED',
+      errorMessage: res.ok ? undefined : res.errorMessage,
     };
   },
 
   'device.settings': async (ctx) => {
     const lower = ctx.step.objective.toLowerCase();
-    const target = /\bbluetooth\b/.test(lower) ? 'bluetooth' : 'wifi';
-    const res = executeHardwareSkill(target);
+    const screen = /\bbluetooth\b/.test(lower) ? 'bluetooth' : 'wifi';
+    const res = await dispatchNativeCommand({
+      command: 'device.open_settings',
+      params: { screen },
+      signal: ctx.signal,
+    });
     return {
-      ok: res.success,
-      verified: res.success,
+      ok: res.ok && res.verified,
+      verified: res.verified,
       retryable: false,
-      outputSummary: res.message,
-      errorCode: res.success ? undefined : 'SETTINGS_FAILED',
-      errorMessage: res.success ? undefined : res.message,
+      outputSummary: res.ok ? `Opened Android ${screen} settings.` : res.errorMessage ?? 'Settings open failed.',
+      errorCode: res.ok ? undefined : res.errorCode ?? 'SETTINGS_FAILED',
+      errorMessage: res.ok ? undefined : res.errorMessage,
     };
   },
 
@@ -246,18 +272,23 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
       ctx.step.objective,
       /\b(open|launch|start|the|app|application|on|device|via|intent)\b/gi
     );
-    const launchedPkg = launchNativeAppByName(appName);
-    const ok = Boolean(launchedPkg);
+    const res = await dispatchNativeCommand<{ launchedName?: string }>({
+      command: 'apps.launch_name',
+      params: { query: appName },
+      signal: ctx.signal,
+    });
+    const launchedName = res.data?.launchedName ?? '';
+    const ok = res.ok && res.verified && Boolean(launchedName);
     return {
       ok,
       verified: ok,
       retryable: false,
       outputSummary: ok
-        ? `Launched native app "${appName}" (${launchedPkg}).`
-        : `Could not launch "${appName}".`,
-      data: ok ? { packageName: launchedPkg } : undefined,
-      errorCode: ok ? undefined : 'APP_LAUNCH_FAILED',
-      errorMessage: ok ? undefined : `Android did not launch "${appName}".`,
+        ? `Launched native app "${appName}" (${launchedName}).`
+        : res.errorMessage ?? `Could not launch "${appName}".`,
+      data: ok ? { packageName: launchedName } : undefined,
+      errorCode: ok ? undefined : res.errorCode ?? 'APP_LAUNCH_FAILED',
+      errorMessage: ok ? undefined : res.errorMessage ?? `Android did not launch "${appName}".`,
     };
   },
 

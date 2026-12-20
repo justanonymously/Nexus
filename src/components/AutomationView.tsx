@@ -344,7 +344,11 @@ export const AutomationView: React.FC<AutomationViewProps> = ({
         second: '2-digit',
         hour12: false,
       }),
-      status: result.outcomes.every((o) => o.ok) ? 'completed' : 'partial',
+      status: result.implemented
+        ? result.outcomes.every((o) => o.ok)
+          ? 'completed'
+          : 'partial'
+        : 'cancelled',
       summary: result.summaryText,
     };
     onRecordRun(routine.id, logEntry);

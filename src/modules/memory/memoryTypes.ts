@@ -99,6 +99,7 @@ export interface MemoryCandidate {
   projectId?: string;
   conversationId?: string;
   relationships?: MemoryRelationship[];
+  visualMetadata?: import('../../core/types').VisualMemoryMetadata;
 }
 
 export interface MemoryIngestionReport {

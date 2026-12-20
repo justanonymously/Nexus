@@ -54,13 +54,22 @@ import type {
 } from '../core/types';
 import {
   clearAuditLogs,
+  hasStoredAppLockPin,
   loadAppLockSettings,
   loadAuditLogs,
   saveAppLockSettings,
+  setAppLockPin,
   subscribeAuditLogs,
   type ActionAuditLogEntry,
   type AppLockSettings,
 } from '../modules/safety/safetyGuardrails';
+import {
+  getBackendAuthSnapshot,
+  logoutBackendSession,
+  openBackendAuthPrompt,
+  subscribeBackendAuth,
+  type BackendAuthSnapshot,
+} from '../core/apiAuth';
 import {
   getAvailableVoices,
   speakText,
@@ -78,6 +87,7 @@ interface SettingsViewProps {
   serverHealthError?: string | null;
   onUpdateSettings: (partial: Partial<NexusSettings>) => void;
   onResetSettings: () => void;
+  onClearAllConversations?: () => Promise<void> | void;
   onNavigateToConsole: () => void;
   onOpenStudio?: () => void;
   onOpenControlHub?: () => void;
@@ -117,6 +127,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   serverHealthError,
   onUpdateSettings,
   onResetSettings,
+  onClearAllConversations,
   onNavigateToConsole,
   onOpenStudio,
   onOpenControlHub,
@@ -132,6 +143,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [serverTestNote, setServerTestNote] = useState<string | null>(null);
   const [voiceTestNote, setVoiceTestNote] = useState<string | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => getAvailableVoices());
+  const [backendAuth, setBackendAuth] = useState<BackendAuthSnapshot>(() => getBackendAuthSnapshot());
+  const [privacyNote, setPrivacyNote] = useState<string | null>(null);
 
   // Custom gallery background photos
   const [backgrounds, setBackgrounds] = useState<SavedBackgroundPhoto[]>([]);
@@ -143,6 +156,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [appLock, setAppLock] = useState<AppLockSettings>(() => loadAppLockSettings());
   const [pinInput, setPinInput] = useState('');
   const [lockMessage, setLockMessage] = useState<string | null>(null);
+  const [savingPin, setSavingPin] = useState(false);
 
   // Diagnostics & Audit Logs
   const [bridgeErrors, setBridgeErrors] = useState<BridgeErrorEvent[]>(() => getRecentBridgeErrors());
@@ -155,6 +169,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const unsubVoices = subscribeVoicesChanged(() => setVoices(getAvailableVoices()));
     const unsubErrors = subscribeBridgeErrors(() => setBridgeErrors(getRecentBridgeErrors()));
     const unsubAudit = subscribeAuditLogs(setAuditLogs);
+    const unsubAuth = subscribeBackendAuth(setBackendAuth);
+    const unsubLock = (() => {
+      const handler = () => setAppLock(loadAppLockSettings());
+      window.addEventListener('nexus-applock-updated', handler);
+      return () => window.removeEventListener('nexus-applock-updated', handler);
+    })();
     const unsubBg = subscribeBackgroundsUpdated(() => {
       void loadSavedBackgrounds().then(setBackgrounds);
     });
@@ -162,6 +182,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       unsubVoices();
       unsubErrors();
       unsubAudit();
+      unsubAuth();
+      unsubLock();
       unsubBg();
     };
   }, []);
@@ -210,14 +232,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSaveBackendUrl = () => {
-    setApiBaseUrl(backendUrl);
+    const result = setApiBaseUrl(backendUrl);
+    if (!result.ok) {
+      setUrlSaved(false);
+      setServerTestNote(result.error ?? 'Invalid backend URL.');
+      return;
+    }
+    setBackendUrl(result.normalized);
     setUrlSaved(true);
-    setServerTestNote(backendUrl.trim() ? 'Saved backend URL.' : 'Using built-in same-origin server.');
+    setServerTestNote(result.normalized ? 'Saved validated backend URL.' : 'Using built-in same-origin server.');
     onRefreshServer?.();
   };
 
   const handleTestBackend = async () => {
-    setApiBaseUrl(backendUrl);
+    const result = setApiBaseUrl(backendUrl);
+    if (!result.ok) {
+      setUrlSaved(false);
+      setServerTestNote(result.error ?? 'Invalid backend URL.');
+      return;
+    }
+    setBackendUrl(result.normalized);
     setUrlSaved(true);
     setTestingServer(true);
     const { data, error } = await fetchServerStatus();
@@ -232,27 +266,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleUpdatePin = () => {
+  const handleUpdatePin = async () => {
     if (pinInput.length < 4) {
-      setLockMessage('PIN must be at least 4 digits.');
+      setLockMessage('PIN must be 4 to 8 digits.');
       return;
     }
-    const next: AppLockSettings = { ...appLock, enabled: true, pin: pinInput };
-    saveAppLockSettings(next);
-    setAppLock(next);
-    setPinInput('');
-    setLockMessage('App Lock PIN updated and enabled.');
+    setSavingPin(true);
+    try {
+      const next = await setAppLockPin(pinInput, {
+        enabled: true,
+        requireOnResume: appLock.requireOnResume,
+      });
+      setAppLock(next);
+      setPinInput('');
+      setLockMessage('App Lock PIN hashed (PBKDF2-SHA256) and enabled.');
+    } catch (err) {
+      setLockMessage(err instanceof Error ? err.message : 'Unable to save App Lock PIN.');
+    } finally {
+      setSavingPin(false);
+    }
   };
 
-  const handleToggleLock = (enabled: boolean) => {
-    if (enabled && !appLock.pin && pinInput.length < 4) {
-      setLockMessage('Set a 4+ digit PIN first before enabling App Lock.');
+  const handleToggleLock = async (enabled: boolean) => {
+    if (enabled && !hasStoredAppLockPin(appLock) && pinInput.length < 4) {
+      setLockMessage('Set a 4–8 digit PIN first before enabling App Lock.');
+      return;
+    }
+    if (enabled && pinInput.length >= 4) {
+      await handleUpdatePin();
       return;
     }
     const next: AppLockSettings = {
       ...appLock,
       enabled,
-      pin: enabled && pinInput.length >= 4 ? pinInput : appLock.pin,
+      biometricEnabled: false,
     };
     saveAppLockSettings(next);
     setAppLock(next);
@@ -679,8 +726,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <p className="rounded-2xl border border-white/[0.06] bg-[#0B0F14] p-3 text-[11px] leading-relaxed text-[#8995A3]">
-          API keys stay strictly server-side ({serverStatus?.geminiKeyConfigured ? 'GEMINI_API_KEY configured' : 'awaiting GEMINI_API_KEY on backend'}). Zero keys are embedded inside the APK or client bundle.
+          API keys stay strictly server-side ({serverStatus?.geminiKeyConfigured ? 'GEMINI_API_KEY configured' : 'awaiting GEMINI_API_KEY on backend'}). AI chat, multimodal analysis, and Gemini TTS send requests to the authenticated backend; device skills run on-device.
         </p>
+
+        {/* Backend API Session Protection */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#0B0F14] px-3.5 py-3">
+          <div>
+            <p className="text-xs font-semibold text-white">
+              Backend API Session:{' '}
+              <span className={backendAuth.authenticated ? 'text-emerald-300' : 'text-[#FF9F1C]'}>
+                {backendAuth.authenticated
+                  ? 'Authenticated (memory-only token)'
+                  : backendAuth.needsClaim
+                    ? 'Awaiting First-Run Owner Passphrase'
+                    : 'Locked'}
+              </span>
+            </p>
+            <p className="text-[11px] text-[#8995A3]">
+              Protects all /api/ai/* and /api/voice/tts endpoints without storing credentials in localStorage.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            {backendAuth.authenticated ? (
+              <button
+                type="button"
+                onClick={() => void logoutBackendSession()}
+                className="rounded-xl border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-rose-400/40 hover:text-rose-300"
+              >
+                Lock Session
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openBackendAuthPrompt()}
+                className="rounded-xl bg-[#19E6D4] px-3.5 py-1.5 text-xs font-bold text-[#0B0F14]"
+              >
+                {backendAuth.needsClaim ? 'Claim Passphrase' : 'Unlock Backend'}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* 3. VOICE */}
@@ -739,6 +824,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         </label>
 
+        <div className="space-y-2 border-t border-white/10 pt-3">
+          <p className="text-xs font-medium text-white">Voice Language (English · Hinglish · Hindi)</p>
+          <div className="grid grid-cols-4 gap-1.5 rounded-2xl border border-white/10 bg-[#0B0F14] p-1">
+            {(
+              [
+                { id: 'auto', label: 'Auto' },
+                { id: 'en-US', label: 'English' },
+                { id: 'en-IN', label: 'Hinglish' },
+                { id: 'hi-IN', label: 'Hindi' },
+              ] as const
+            ).map((lang) => (
+              <button
+                key={lang.id}
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({
+                    voiceLanguageMode: lang.id,
+                    speechLanguage: lang.id === 'auto' ? 'en-IN' : lang.id,
+                  })
+                }
+                className={`rounded-xl py-2 text-xs font-medium ${
+                  (settings.voiceLanguageMode ?? 'auto') === lang.id
+                    ? 'bg-[#19E6D4]/20 text-[#19E6D4]'
+                    : 'text-[#8995A3]'
+                }`}
+              >
+                {lang.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 border-t border-white/10 pt-3 sm:grid-cols-2">
+          <label className="space-y-1">
+            <span className="flex justify-between font-mono text-[11px] text-[#8995A3]">
+              <span>Voice Volume</span>
+              <span>{Math.round((settings.ttsVolume ?? 1) * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={settings.ttsVolume ?? 1}
+              onChange={(e) => onUpdateSettings({ ttsVolume: Number(e.target.value) })}
+              className="w-full accent-[#19E6D4]"
+            />
+          </label>
+
+          <label className="space-y-1">
+            <span className="flex justify-between font-mono text-[11px] text-[#8995A3]">
+              <span>Silence Timeout</span>
+              <span>{settings.voiceSilenceMs ?? 1500} ms</span>
+            </span>
+            <input
+              type="range"
+              min="700"
+              max="4000"
+              step="100"
+              value={settings.voiceSilenceMs ?? 1500}
+              onChange={(e) => onUpdateSettings({ voiceSilenceMs: Number(e.target.value) })}
+              className="w-full accent-[#19E6D4]"
+            />
+          </label>
+        </div>
+
+        <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3">
+          <div>
+            <p className="text-xs font-medium text-white">Foreground Voice Notification (APK)</p>
+            <p className="text-[11px] text-[#8995A3]">Display ongoing microphone notification when hands-free session runs</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.foregroundVoiceSessionEnabled)}
+            onChange={(e) => onUpdateSettings({ foregroundVoiceSessionEnabled: e.target.checked })}
+            className="h-5 w-5 accent-[#19E6D4]"
+          />
+        </label>
+
         <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-white/10 bg-[#0B0F14] p-1">
           {(
             [
@@ -770,11 +934,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 language: settings.speechLanguage,
                 rate: settings.ttsRate,
                 pitch: settings.ttsPitch,
+                volume: settings.ttsVolume ?? 1.0,
                 ttsEngine: settings.ttsEngine,
                 geminiVoice: settings.geminiVoice,
                 voiceProfile: settings.voiceProfile,
                 selectedVoiceURI: settings.selectedVoiceURI,
                 preferMale: settings.voiceProfile !== 'custom',
+                allowDuplicate: true,
                 onEnd: () => setVoiceTestNote('Calibration complete.'),
                 onError: (msg) => setVoiceTestNote(msg),
               });
@@ -845,22 +1011,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
-      {/* 5. SECURITY (PIN / BIOMETRIC APP LOCK) */}
+      {/* 5. SECURITY & PRIVACY CONTROLS */}
       <div className="nexus-panel space-y-4 rounded-[24px] p-5">
         <div className="flex items-center gap-2.5">
           <Lock className="h-4 w-4 text-[#FF9F1C]" />
-          <h3 className="font-display text-sm font-bold text-white">Security & App Lock</h3>
+          <h3 className="font-display text-sm font-bold text-white">Security, App Lock & Privacy</h3>
         </div>
 
         <label className="flex cursor-pointer items-center justify-between">
           <div>
             <p className="text-xs font-medium text-white">Require PIN Lock on Open</p>
-            <p className="text-[11px] text-[#8995A3]">Protects your private assistant session</p>
+            <p className="text-[11px] text-[#8995A3]">
+              Salted PBKDF2-SHA256 PIN verification with progressive brute-force cooldown
+            </p>
           </div>
           <input
             type="checkbox"
             checked={appLock.enabled}
-            onChange={(e) => handleToggleLock(e.target.checked)}
+            onChange={(e) => void handleToggleLock(e.target.checked)}
             className="h-5 w-5 accent-[#FF9F1C]"
           />
         </label>
@@ -877,31 +1045,123 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
           <button
             type="button"
-            onClick={handleUpdatePin}
-            className="rounded-2xl bg-[#FF9F1C] px-4 py-2 text-xs font-bold text-[#0B0F14]"
+            disabled={savingPin}
+            onClick={() => void handleUpdatePin()}
+            className="rounded-2xl bg-[#FF9F1C] px-4 py-2 text-xs font-bold text-[#0B0F14] disabled:opacity-50"
           >
-            Save PIN
+            {savingPin ? 'Hashing...' : 'Save PIN'}
           </button>
         </div>
 
         <label className="flex cursor-pointer items-center justify-between border-t border-white/10 pt-3">
           <div>
-            <p className="text-xs font-medium text-white">Biometric Unlock Preference</p>
-            <p className="text-[11px] text-[#8995A3]">Uses device fingerprint prompt when supported in APK</p>
+            <p className="text-xs font-medium text-white">Require PIN on App Resume</p>
+            <p className="text-[11px] text-[#8995A3]">
+              Re-locks NEXUS automatically when returning from background or switching tabs
+            </p>
           </div>
           <input
             type="checkbox"
-            checked={Boolean(appLock.biometricEnabled)}
+            checked={Boolean(appLock.requireOnResume)}
+            disabled={!appLock.enabled}
             onChange={(e) => {
-              const next = { ...appLock, biometricEnabled: e.target.checked };
+              const next = { ...appLock, requireOnResume: e.target.checked, biometricEnabled: false };
               saveAppLockSettings(next);
               setAppLock(next);
+              setLockMessage(
+                e.target.checked ? 'Resume lock enabled.' : 'Resume lock disabled.'
+              );
             }}
-            className="h-5 w-5 accent-[#FF9F1C]"
+            className="h-5 w-5 accent-[#FF9F1C] disabled:opacity-40"
           />
         </label>
 
+        <div className="flex items-center justify-between border-t border-white/10 pt-3 opacity-75">
+          <div>
+            <p className="text-xs font-medium text-white">Hardware Biometric Unlock</p>
+            <p className="text-[11px] text-[#8995A3]">
+              Unavailable in current build (native Android BiometricPrompt dependency not yet included)
+            </p>
+          </div>
+          <span className="rounded-full border border-white/15 bg-white/5 px-2.5 py-1 font-mono text-[10px] text-[#8995A3]">
+            Unavailable
+          </span>
+        </div>
+
         {lockMessage && <p className="font-mono text-[11px] text-[#FF9F1C]">{lockMessage}</p>}
+
+        {/* Local-by-default Cloud & Data Privacy Controls */}
+        <div className="space-y-3 border-t border-white/10 pt-4">
+          <p className="font-mono text-[10px] uppercase tracking-wider text-[#19E6D4]">
+            Local-By-Default Data & Cloud Privacy
+          </p>
+
+          <label className="flex cursor-pointer items-center justify-between">
+            <div>
+              <p className="text-xs font-medium text-white">Share Local Memory Context with Cloud AI</p>
+              <p className="text-[11px] text-[#8995A3]">
+                Default off. When enabled, non-secret relevant memories help inform Gemini responses.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.shareMemoryWithAI}
+              onChange={(e) => onUpdateSettings({ shareMemoryWithAI: e.target.checked })}
+              className="h-5 w-5 accent-[#19E6D4]"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between">
+            <div>
+              <p className="text-xs font-medium text-white">Cloud Auto-Learn Memories from Chat</p>
+              <p className="text-[11px] text-[#8995A3]">
+                Default off. Sends chat summaries to /api/ai/memory-extract when enabled.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoLearnMemories}
+              onChange={(e) => onUpdateSettings({ autoLearnMemories: e.target.checked })}
+              className="h-5 w-5 accent-[#19E6D4]"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between">
+            <div>
+              <p className="text-xs font-medium text-white">Auto-Approve Vision & Document Uploads</p>
+              <p className="text-[11px] text-[#8995A3]">
+                Default off. Prompts before sending images/documents to Gemini Multimodal.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.allowVisionUploads}
+              onChange={(e) => onUpdateSettings({ allowVisionUploads: e.target.checked })}
+              className="h-5 w-5 accent-[#19E6D4]"
+            />
+          </label>
+
+          {onClearAllConversations && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <p className="text-[11px] text-[#8995A3]">
+                Delete all locally stored conversation history on this device.
+              </p>
+              <button
+                type="button"
+                onClick={async () => {
+                  await onClearAllConversations();
+                  setPrivacyNote('All saved local conversations deleted.');
+                }}
+                className="flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear Conversations
+              </button>
+            </div>
+          )}
+
+          {privacyNote && <p className="font-mono text-[11px] text-[#19E6D4]">{privacyNote}</p>}
+        </div>
       </div>
 
       {/* 6. DIAGNOSTICS & ACTION AUDIT LOG */}

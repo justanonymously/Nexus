@@ -9,6 +9,7 @@
  *   4. Preceding assistant turn in the active conversation transcript
  */
 
+import { classifyMultilingualShortReply } from '../voice/voiceLanguage';
 import type {
   ConversationMessage,
   PendingInteractionState,
@@ -26,12 +27,12 @@ const CANCEL_RE =
 
 export function classifyShortReply(input: string): ShortReplyIntent {
   const cleaned = input.trim();
-  if (!cleaned || cleaned.split(/\s+/).length > 4) return 'none';
+  if (!cleaned || cleaned.split(/\s+/).length > 5) return 'none';
   if (CANCEL_RE.test(cleaned)) return 'cancel';
   if (CONTINUE_RE.test(cleaned)) return 'continue';
   if (AFFIRM_RE.test(cleaned)) return 'affirm';
   if (DENY_RE.test(cleaned)) return 'deny';
-  return 'none';
+  return classifyMultilingualShortReply(cleaned);
 }
 
 /**

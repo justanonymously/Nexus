@@ -7,7 +7,7 @@ import type {
   ScreenDump,
   StorageFileEntry,
   SystemDiagnostics,
-} from './types';
+} from './types.ts';
 
 export interface InstalledAndroidApp {
   name: string;
@@ -212,6 +212,50 @@ interface NexusNativeInterface {
   cancelNativeAlarm?: (id: string) => void;
   getDeviceInfo?: () => string;
   getDeviceIntelligenceReport?: () => string;
+  getBrightnessPercent?: () => number;
+  getBridgeMetadata?: () => string;
+  getConnectivityStatus?: () => string;
+  getNativeCapabilities?: () => string;
+  getAccessibilityStatus?: () => string;
+  getForegroundAppContext?: () => string;
+  getNotificationSummary?: () => string;
+  getNotificationsFiltered?: (packageFilter: string, limit: number) => string;
+  dismissNotificationByKey?: (key: string) => boolean;
+  triggerNotificationAction?: (key: string, actionIndex: number) => boolean;
+  scheduleWorkManagerTask?: (
+    taskId: string,
+    taskType: string,
+    title: string,
+    note: string,
+    delaySeconds: number,
+    requiresNetwork: boolean,
+    requiresBatteryNotLow: boolean
+  ) => string;
+  cancelWorkManagerTask?: (taskId: string) => boolean;
+  getWorkManagerTasks?: () => string;
+  isBatteryOptimizationIgnored?: () => boolean;
+  executeTypedCommand?: (commandJson: string) => string;
+  executeTypedCommandAsync?: (commandJson: string) => string;
+  cancelTypedCommand?: (requestId: string) => string;
+  consumePendingCommandResults?: () => string;
+  notifyJsBridgeReady?: () => string;
+  speakNativeWithOptions?: (
+    text: string,
+    rate: number,
+    pitch: number,
+    volume: number,
+    language: string,
+    flush: boolean
+  ) => boolean;
+  getVoiceCapabilities?: () => string;
+  startVoiceListening?: (configJson: string) => string;
+  stopVoiceListening?: () => boolean;
+  cancelVoiceListening?: () => boolean;
+  stopForegroundVoiceSession?: () => boolean;
+  getVisionCapabilities?: () => string;
+  pickImageFromPhotoPicker?: () => boolean;
+  pickDocumentFromStorage?: () => boolean;
+  getProtectedScreenContext?: () => string;
 }
 
 const SERVER_URL_STORAGE_KEY = 'nexus_apk_server_url_v1';
@@ -314,15 +358,108 @@ export function isNativeAndroidApk(): boolean {
   }
   return (
     typeof window !== 'undefined' &&
-    window.location.hostname === 'appassets.androidplatform.net'
+    window.location?.hostname === 'appassets.androidplatform.net'
   );
+}
+
+export const isNativeAndroid = isNativeAndroidApk;
+
+const LOCAL_DEV_SERVER_HOSTS = new Set([
+  'localhost',
+  '127.0.0.1',
+  '[::1]',
+  '::1',
+  '10.0.2.2',
+]);
+
+export interface ServerUrlValidationResult {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+}
+
+export function validateServerBaseUrl(rawUrl: string): ServerUrlValidationResult {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return { valid: true, normalized: '' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Enter a valid URL (for example, https://your-nexus-server.example).',
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Server URL must not contain embedded username or password credentials.',
+    };
+  }
+
+  if (parsed.search || parsed.hash) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Server base URL must not include query parameters or fragments.',
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!host) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Server URL must specify a valid hostname.',
+    };
+  }
+
+  if (parsed.protocol === 'https:') {
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return {
+      valid: true,
+      normalized: `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`,
+    };
+  }
+
+  if (parsed.protocol === 'http:') {
+    if (!LOCAL_DEV_SERVER_HOSTS.has(host)) {
+      return {
+        valid: false,
+        normalized: '',
+        error: 'HTTPS is required for non-local backend URLs (HTTP is only allowed for localhost / 127.0.0.1 / 10.0.2.2).',
+      };
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return {
+      valid: true,
+      normalized: `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`,
+    };
+  }
+
+  return {
+    valid: false,
+    normalized: '',
+    error: `Unsupported URL scheme "${parsed.protocol}". Use https:// (or http:// for localhost development).`,
+  };
 }
 
 export function getApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
   try {
     const saved = window.localStorage.getItem(SERVER_URL_STORAGE_KEY)?.trim() ?? '';
-    if (saved) return saved.replace(/\/+$/, '');
+    if (saved) {
+      const checked = validateServerBaseUrl(saved);
+      if (checked.valid && checked.normalized) {
+        return checked.normalized;
+      }
+    }
   } catch {
     // Ignore storage read errors
   }
@@ -332,17 +469,29 @@ export function getApiBaseUrl(): string {
   return '';
 }
 
-export function setApiBaseUrl(url: string): void {
-  if (typeof window === 'undefined') return;
-  const normalized = url.trim().replace(/\/+$/, '');
+export function setApiBaseUrl(url: string): { ok: boolean; normalized: string; error?: string } {
+  const checked = validateServerBaseUrl(url);
+  if (!checked.valid) {
+    reportBridgeError('setApiBaseUrl', checked.error ?? 'Invalid backend URL.');
+    return { ok: false, normalized: '', error: checked.error };
+  }
+  if (typeof window === 'undefined') {
+    return { ok: true, normalized: checked.normalized };
+  }
   try {
-    if (!normalized) {
+    if (!checked.normalized) {
       window.localStorage.removeItem(SERVER_URL_STORAGE_KEY);
     } else {
-      window.localStorage.setItem(SERVER_URL_STORAGE_KEY, normalized);
+      window.localStorage.setItem(SERVER_URL_STORAGE_KEY, checked.normalized);
     }
+    return { ok: true, normalized: checked.normalized };
   } catch (err) {
     reportBridgeError('setApiBaseUrl', err);
+    return {
+      ok: false,
+      normalized: '',
+      error: err instanceof Error ? err.message : 'Unable to save server URL.',
+    };
   }
 }
 
@@ -1195,3 +1344,417 @@ export function subscribeNativeEvents(
   return () => window.removeEventListener('nexus-native-event', listener);
 }
 
+export type NativeEventType =
+  | 'app_lifecycle'
+  | 'battery_changed'
+  | 'power_connected'
+  | 'power_disconnected'
+  | 'connectivity_changed'
+  | 'permission_changed'
+  | 'notification_posted'
+  | 'notification_removed'
+  | 'native_task_update'
+  | 'command_result'
+  | 'deep_link_received'
+  | 'screen_monitor_tick'
+  | 'air_gesture'
+  | 'sentry_breach'
+  | 'voice_state'
+  | 'voice_partial'
+  | 'voice_final'
+  | 'voice_rms'
+  | 'voice_error'
+  | 'voice_audio_focus'
+  | 'tts_state'
+  | 'vision_media_picked'
+  | 'vision_media_cancelled'
+  | 'vision_error';
+
+export function getNativeBridgeMetadataRaw(): Record<string, unknown> | null {
+  const bridge = getBridge();
+  if (!bridge?.getBridgeMetadata) return null;
+  try {
+    const parsed = JSON.parse(bridge.getBridgeMetadata()) as Record<string, unknown>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    reportBridgeError('getBridgeMetadata', err);
+    return null;
+  }
+}
+
+export function getNativeCapabilitiesRaw(): Array<Record<string, unknown>> {
+  const bridge = getBridge();
+  if (!bridge?.getNativeCapabilities) return [];
+  try {
+    const parsed = JSON.parse(bridge.getNativeCapabilities()) as Array<Record<string, unknown>>;
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    reportBridgeError('getNativeCapabilities', err);
+    return [];
+  }
+}
+
+export function getNativeBrightnessPercent(): number {
+  const bridge = getBridge();
+  if (!bridge?.getBrightnessPercent) return -1;
+  try {
+    return Number(bridge.getBrightnessPercent());
+  } catch {
+    return -1;
+  }
+}
+
+export function getNativeConnectivityStatusRaw(): Record<string, unknown> | null {
+  const bridge = getBridge();
+  if (!bridge?.getConnectivityStatus) return null;
+  try {
+    const parsed = JSON.parse(bridge.getConnectivityStatus()) as Record<string, unknown>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isNativeBatteryOptimizationIgnored(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.isBatteryOptimizationIgnored) return false;
+  try {
+    return Boolean(bridge.isBatteryOptimizationIgnored());
+  } catch {
+    return false;
+  }
+}
+
+export function executeRawTypedCommand(commandJson: string): string | null {
+  const bridge = getBridge();
+  if (!bridge?.executeTypedCommand) return null;
+  try {
+    return bridge.executeTypedCommand(commandJson);
+  } catch (err) {
+    reportBridgeError('executeTypedCommand', err);
+    return null;
+  }
+}
+
+export interface TypedCommandAsyncAck {
+  accepted: boolean;
+  async?: boolean;
+  duplicate?: boolean;
+  status?: 'ALREADY_IN_FLIGHT' | 'ALREADY_COMPLETED';
+  requestId?: string;
+  command?: string;
+  bridgeVersion?: number;
+  cancellableBeforeStart?: boolean;
+  cooperativeCancelSupported?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  result?: Record<string, unknown>;
+}
+
+export type RawBridgeInvocationResult =
+  | { status: 'unsupported'; reason: string }
+  | { status: 'ok'; raw: string }
+  | { status: 'error'; message: string };
+
+export function hasAsyncTypedCommandSupport(): boolean {
+  return typeof getBridge()?.executeTypedCommandAsync === 'function';
+}
+
+export function invokeRawTypedCommand(commandJson: string): RawBridgeInvocationResult {
+  const bridge = getBridge();
+  if (!bridge?.executeTypedCommand) {
+    return { status: 'unsupported', reason: 'Sync executeTypedCommand is not available on bridge.' };
+  }
+  try {
+    const raw = bridge.executeTypedCommand(commandJson);
+    if (typeof raw !== 'string' || !raw.trim()) {
+      const msg = 'Native executeTypedCommand returned an empty or null response.';
+      reportBridgeError('executeTypedCommand', msg);
+      return { status: 'error', message: msg };
+    }
+    return { status: 'ok', raw };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err || 'Native executeTypedCommand threw an error.');
+    reportBridgeError('executeTypedCommand', err);
+    return { status: 'error', message };
+  }
+}
+
+export function invokeRawTypedCommandAsync(
+  commandJson: string
+):
+  | { status: 'unsupported' }
+  | { status: 'ack'; ack: TypedCommandAsyncAck }
+  | { status: 'error'; message: string } {
+  const bridge = getBridge();
+  if (!bridge?.executeTypedCommandAsync) {
+    return { status: 'unsupported' };
+  }
+  try {
+    const raw = bridge.executeTypedCommandAsync(commandJson);
+    if (typeof raw !== 'string' || !raw.trim()) {
+      const msg = 'Native executeTypedCommandAsync returned an empty or null ACK.';
+      reportBridgeError('executeTypedCommandAsync', msg);
+      return { status: 'error', message: msg };
+    }
+    const parsed = JSON.parse(raw) as TypedCommandAsyncAck;
+    if (!parsed || typeof parsed !== 'object') {
+      const msg = 'Native executeTypedCommandAsync returned a non-object ACK.';
+      reportBridgeError('executeTypedCommandAsync', msg);
+      return { status: 'error', message: msg };
+    }
+    return { status: 'ack', ack: parsed };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err || 'Native async command invocation failed.');
+    reportBridgeError('executeTypedCommandAsync', err);
+    return { status: 'error', message };
+  }
+}
+
+export function cancelRawTypedCommand(requestId: string): {
+  supported: boolean;
+  cancelled: boolean;
+  cancellable: boolean;
+  status?: string;
+  alreadyCompleted?: boolean;
+  notFound?: boolean;
+  message?: string;
+} {
+  const bridge = getBridge();
+  if (!bridge?.cancelTypedCommand) {
+    return {
+      supported: false,
+      cancelled: false,
+      cancellable: false,
+      message: 'Native bridge does not expose cancelTypedCommand.',
+    };
+  }
+  try {
+    const raw = bridge.cancelTypedCommand(requestId);
+    const parsed = JSON.parse(raw) as {
+      cancelled?: boolean;
+      cancellable?: boolean;
+      status?: string;
+      alreadyCompleted?: boolean;
+      notFound?: boolean;
+      message?: string;
+    };
+    return {
+      supported: true,
+      cancelled: Boolean(parsed?.cancelled),
+      cancellable: Boolean(parsed?.cancellable),
+      status: parsed?.status,
+      alreadyCompleted: Boolean(parsed?.alreadyCompleted),
+      notFound: Boolean(parsed?.notFound),
+      message: parsed?.message,
+    };
+  } catch (err) {
+    reportBridgeError('cancelTypedCommand', err);
+    return {
+      supported: true,
+      cancelled: false,
+      cancellable: false,
+      message: err instanceof Error ? err.message : 'Native cancelTypedCommand failed.',
+    };
+  }
+}
+
+export function consumePendingNativeCommandResults(): Array<Record<string, unknown>> {
+  const bridge = getBridge();
+  if (!bridge?.consumePendingCommandResults) return [];
+  try {
+    const raw = bridge.consumePendingCommandResults();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      : [];
+  } catch (err) {
+    reportBridgeError('consumePendingCommandResults', err);
+    return [];
+  }
+}
+
+export function notifyNativeJsBridgeReady(): Array<Record<string, unknown>> {
+  if (typeof window !== 'undefined') {
+    (window as unknown as { __nexusBridgeReady?: boolean }).__nexusBridgeReady = true;
+  }
+  const bridge = getBridge();
+  if (!bridge?.notifyJsBridgeReady) {
+    return consumePendingNativeCommandResults();
+  }
+  try {
+    const raw = bridge.notifyJsBridgeReady();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      : [];
+  } catch (err) {
+    reportBridgeError('notifyJsBridgeReady', err);
+    return [];
+  }
+}
+
+export interface NativeVoiceCapabilityReport {
+  isApk: boolean;
+  hasMicrophoneHardware: boolean;
+  microphoneGranted: boolean;
+  speechRecognitionAvailable: boolean;
+  nativeTtsReady: boolean;
+  audioFocusSupported: boolean;
+  foregroundVoiceRunning: boolean;
+  activeSessionId: string;
+  listening: boolean;
+  supportedLanguages: string[];
+}
+
+export function getNativeVoiceCapabilities(): NativeVoiceCapabilityReport | null {
+  const bridge = getBridge();
+  if (!bridge?.getVoiceCapabilities) return null;
+  try {
+    const parsed = JSON.parse(bridge.getVoiceCapabilities()) as NativeVoiceCapabilityReport;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    reportBridgeError('getVoiceCapabilities', err);
+    return null;
+  }
+}
+
+export function startNativeVoiceListening(config: {
+  sessionId: string;
+  language: string;
+  silenceMs?: number;
+  foregroundSession?: boolean;
+}): { ok: boolean; sessionId?: string; language?: string; errorCode?: string; errorMessage?: string } | null {
+  const bridge = getBridge();
+  if (!bridge?.startVoiceListening) return null;
+  try {
+    const raw = bridge.startVoiceListening(JSON.stringify(config));
+    return JSON.parse(raw) as {
+      ok: boolean;
+      sessionId?: string;
+      language?: string;
+      errorCode?: string;
+      errorMessage?: string;
+    };
+  } catch (err) {
+    reportBridgeError('startVoiceListening', err);
+    return {
+      ok: false,
+      errorCode: 'EXECUTION_FAILED',
+      errorMessage: err instanceof Error ? err.message : 'Native voice recognition failed.',
+    };
+  }
+}
+
+export function stopNativeVoiceListening(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.stopVoiceListening) return false;
+  try {
+    return Boolean(bridge.stopVoiceListening());
+  } catch {
+    return false;
+  }
+}
+
+export function cancelNativeVoiceListening(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.cancelVoiceListening) return false;
+  try {
+    return Boolean(bridge.cancelVoiceListening());
+  } catch {
+    return false;
+  }
+}
+
+export function stopNativeForegroundVoiceSession(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.stopForegroundVoiceSession) return false;
+  try {
+    return Boolean(bridge.stopForegroundVoiceSession());
+  } catch {
+    return false;
+  }
+}
+
+export function speakNativeTtsWithOptions(
+  text: string,
+  rate = 1.02,
+  pitch = 0.78,
+  volume = 1.0,
+  language = 'en-US',
+  flush = true
+): boolean {
+  const bridge = getBridge();
+  if (bridge?.speakNativeWithOptions) {
+    try {
+      return Boolean(bridge.speakNativeWithOptions(text, rate, pitch, volume, language, flush));
+    } catch (err) {
+      reportBridgeError('speakNativeWithOptions', err);
+      return false;
+    }
+  }
+  if (bridge?.speakNativeQueued) {
+    try {
+      return Boolean(bridge.speakNativeQueued(text, rate, pitch, flush));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export interface NativeVisionCapabilityReport {
+  hasCamera: boolean;
+  hasFlash: boolean;
+  torchAvailable: boolean;
+  cameraPermissionGranted: boolean;
+  photoPickerAvailable: boolean;
+  documentPickerAvailable: boolean;
+  screenContextAvailable: boolean;
+}
+
+export function getNativeVisionCapabilities(): NativeVisionCapabilityReport | null {
+  const bridge = getBridge();
+  if (!bridge?.getVisionCapabilities) return null;
+  try {
+    const parsed = JSON.parse(bridge.getVisionCapabilities()) as NativeVisionCapabilityReport;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    reportBridgeError('getVisionCapabilities', err);
+    return null;
+  }
+}
+
+export function pickNativeImage(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.pickImageFromPhotoPicker) return false;
+  try {
+    return Boolean(bridge.pickImageFromPhotoPicker());
+  } catch (err) {
+    reportBridgeError('pickImageFromPhotoPicker', err);
+    return false;
+  }
+}
+
+export function pickNativeDocument(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.pickDocumentFromStorage) return false;
+  try {
+    return Boolean(bridge.pickDocumentFromStorage());
+  } catch (err) {
+    reportBridgeError('pickDocumentFromStorage', err);
+    return false;
+  }
+}
+
+export function getNativeProtectedScreenContext(): Record<string, unknown> | null {
+  const bridge = getBridge();
+  if (!bridge?.getProtectedScreenContext) return null;
+  try {
+    const parsed = JSON.parse(bridge.getProtectedScreenContext()) as Record<string, unknown>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    reportBridgeError('getProtectedScreenContext', err);
+    return null;
+  }
+}

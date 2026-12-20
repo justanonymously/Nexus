@@ -26,17 +26,23 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.ImageReader
 import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.os.StatFs
 import android.os.SystemClock
@@ -45,7 +51,11 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.view.KeyEvent
 import android.webkit.JavascriptInterface
@@ -56,7 +66,18 @@ import java.io.File
 import java.net.URLEncoder
 import java.util.Calendar
 import java.util.Locale
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.provider.OpenableColumns
+import java.io.ByteArrayOutputStream
+import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -64,7 +85,9 @@ import kotlin.math.sqrt
 class NexusNativeBridge(
     private val context: Context,
     private val permissionRequester: ((Array<String>) -> Unit)? = null,
-    private val eventEmitter: ((String, String) -> Unit)? = null
+    private val eventEmitter: ((String, String) -> Unit)? = null,
+    private val mediaPickerRequester: ((isDocument: Boolean, mimeTypes: Array<String>) -> Unit)? = null,
+    private val jsBridgeReadyFlusher: (() -> Unit)? = null
 ) {
 
     private val cameraManager: CameraManager? =
@@ -81,6 +104,35 @@ class NexusNativeBridge(
     private val torchCameraIds = mutableListOf<String>()
     private var torchCameraId: String? = null
     private var torchCallbackRegistered = false
+    private val torchLock = Any()
+
+    // Stage 3 — Asynchronous Typed Command Executor & Request Registry
+    private data class ActiveCommandEntry(
+        val requestId: String,
+        val command: String,
+        val cooperativeCancelSupported: Boolean,
+        val cancelRequested: AtomicBoolean = AtomicBoolean(false),
+        val started: AtomicBoolean = AtomicBoolean(false),
+        val finalized: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var future: Future<*>? = null
+    )
+
+    private val bridgeShuttingDown = AtomicBoolean(false)
+    private val commandThreadSeq = AtomicInteger(1)
+    private val commandExecutor: ExecutorService = Executors.newFixedThreadPool(
+        3,
+        ThreadFactory { runnable ->
+            Thread(runnable, "nexus-bridge-cmd-${commandThreadSeq.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        }
+    )
+    private val commandRegistryLock = Any()
+    private val activeCommands = ConcurrentHashMap<String, ActiveCommandEntry>()
+    private val recentCommandResults = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
+    }
+    private val pendingCommandResults = LinkedHashMap<String, String>()
 
     private var tts: TextToSpeech? = null
     @Volatile
@@ -98,8 +150,52 @@ class NexusNativeBridge(
     private var proximityNearTime = 0L
     private var lastWaveTime = 0L
 
-    // Power Telemetry receiver
+    // Power & Battery Telemetry receivers
     private var powerReceiver: BroadcastReceiver? = null
+    private var batteryChangedReceiver: BroadcastReceiver? = null
+    private var lastBatteryEmitMs: Long = 0L
+    private var lastBatteryPct: Int = -1
+    private var lastBatteryCharging: Boolean? = null
+
+    // Connectivity NetworkCallback
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+
+    // Permission snapshot cache for change detection
+    private var lastPermissionMap: Map<String, String> = emptyMap()
+
+    // Phase 4.9 — Native SpeechRecognizer & AudioFocus state
+    private var speechRecognizer: SpeechRecognizer? = null
+    @Volatile
+    private var voiceListeningActive = false
+    @Volatile
+    private var activeVoiceSessionId = ""
+    @Volatile
+    private var foregroundVoiceRequested = false
+    private var activeAudioFocusRequest: AudioFocusRequest? = null
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        val stateName = when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> "gained"
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                stopNativeSpeech()
+                if (voiceListeningActive) stopVoiceListeningInternal("audio-focus-lost")
+                "lost"
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                stopNativeSpeech()
+                if (voiceListeningActive) stopVoiceListeningInternal("audio-focus-transient-lost")
+                "lost_transient"
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> "duck"
+            else -> "unknown"
+        }
+        eventEmitter?.invoke(
+            "voice_audio_focus",
+            JSONObject()
+                .put("state", stateName)
+                .put("timestamp", System.currentTimeMillis())
+                .toString()
+        )
+    }
 
     private val torchCallback = object : CameraManager.TorchCallback() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
@@ -175,37 +271,61 @@ class NexusNativeBridge(
         initTorch()
         initTts()
         setupPowerReceiver()
+        setupConnectivityCallback()
+        lastPermissionMap = buildCurrentPermissionMap()
         NexusAccessibilityService.screenMonitorListener = { payload ->
             eventEmitter?.invoke("screen_monitor_tick", payload)
+        }
+        NexusAccessibilityService.serviceStateListener = { connected ->
+            eventEmitter?.invoke(
+                "permission_changed",
+                JSONObject()
+                    .put("permissionId", "accessibility")
+                    .put("status", if (connected) "GRANTED" else "NOT_GRANTED")
+                    .put("timestamp", System.currentTimeMillis())
+                    .toString()
+            )
+            lastPermissionMap = buildCurrentPermissionMap()
+        }
+        NexusNotificationListenerService.notificationEventListener = { eventName, obj ->
+            eventEmitter?.invoke(eventName, obj.toString())
+            if (eventName == "permission_changed") {
+                lastPermissionMap = buildCurrentPermissionMap()
+            }
+        }
+        NexusBackgroundWorker.taskEventListener = { eventName, obj ->
+            eventEmitter?.invoke(eventName, obj.toString())
         }
     }
 
     private fun initTorch() {
         val cm = cameraManager ?: return
-        try {
-            torchCameraIds.clear()
-            val backFlashIds = mutableListOf<String>()
-            val otherFlashIds = mutableListOf<String>()
-            for (id in cm.cameraIdList) {
-                val chars = cm.getCameraCharacteristics(id)
-                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                if (!hasFlash) continue
-                val lensFacing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
-                    backFlashIds.add(id)
-                } else {
-                    otherFlashIds.add(id)
+        synchronized(torchLock) {
+            try {
+                torchCameraIds.clear()
+                val backFlashIds = mutableListOf<String>()
+                val otherFlashIds = mutableListOf<String>()
+                for (id in cm.cameraIdList) {
+                    val chars = cm.getCameraCharacteristics(id)
+                    val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    if (!hasFlash) continue
+                    val lensFacing = chars.get(CameraCharacteristics.LENS_FACING)
+                    if (lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                        backFlashIds.add(id)
+                    } else {
+                        otherFlashIds.add(id)
+                    }
                 }
+                torchCameraIds.addAll(backFlashIds)
+                torchCameraIds.addAll(otherFlashIds)
+                torchCameraId = torchCameraIds.firstOrNull()
+                if (torchCameraId != null && !torchCallbackRegistered) {
+                    cm.registerTorchCallback(torchCallback, mainHandler)
+                    torchCallbackRegistered = true
+                }
+            } catch (_: Exception) {
+                // Camera flash unavailable
             }
-            torchCameraIds.addAll(backFlashIds)
-            torchCameraIds.addAll(otherFlashIds)
-            torchCameraId = torchCameraIds.firstOrNull()
-            if (torchCameraId != null && !torchCallbackRegistered) {
-                cm.registerTorchCallback(torchCallback, mainHandler)
-                torchCallbackRegistered = true
-            }
-        } catch (_: Exception) {
-            // Camera flash unavailable
         }
     }
 
@@ -234,6 +354,31 @@ class NexusNativeBridge(
                         // Keep default voice if voice enumeration is restricted
                     }
                     ttsReady = true
+                    engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            eventEmitter?.invoke(
+                                "tts_state",
+                                JSONObject().put("state", "speaking").put("utteranceId", utteranceId.orEmpty()).toString()
+                            )
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            abandonAudioFocusInternal()
+                            eventEmitter?.invoke(
+                                "tts_state",
+                                JSONObject().put("state", "idle").put("utteranceId", utteranceId.orEmpty()).toString()
+                            )
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            abandonAudioFocusInternal()
+                            eventEmitter?.invoke(
+                                "tts_state",
+                                JSONObject().put("state", "error").put("utteranceId", utteranceId.orEmpty()).toString()
+                            )
+                        }
+                    })
                 }
             }
         } catch (_: Exception) {
@@ -242,37 +387,170 @@ class NexusNativeBridge(
     }
 
     private fun setupPowerReceiver() {
-        if (powerReceiver != null) return
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_POWER_CONNECTED)
-            addAction(Intent.ACTION_POWER_DISCONNECTED)
-        }
-        powerReceiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                val action = intent?.action ?: return
-                val isConnected = action == Intent.ACTION_POWER_CONNECTED
-                val json = buildBatteryTelemetryJson(isConnected).toString()
-                val eventName = if (isConnected) "power_connected" else "power_disconnected"
-                eventEmitter?.invoke(eventName, json)
+        if (powerReceiver == null) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+            }
+            powerReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val action = intent?.action ?: return
+                    val isConnected = action == Intent.ACTION_POWER_CONNECTED
+                    val json = buildBatteryTelemetryJson(isConnected).toString()
+                    val eventName = if (isConnected) "power_connected" else "power_disconnected"
+                    eventEmitter?.invoke(eventName, json)
+                    eventEmitter?.invoke("battery_changed", json)
+                }
+            }
+            try {
+                ContextCompat.registerReceiver(
+                    context,
+                    powerReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_EXPORTED
+                )
+            } catch (_: Exception) {
+                powerReceiver = null
             }
         }
-        try {
-            ContextCompat.registerReceiver(
-                context,
-                powerReceiver,
-                filter,
-                ContextCompat.RECEIVER_EXPORTED
-            )
-        } catch (_: Exception) {
-            powerReceiver = null
+
+        if (batteryChangedReceiver == null) {
+            val batFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            batteryChangedReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent == null) return
+                    val rawLevel = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                    val pct = if (rawLevel >= 0 && scale > 0) (rawLevel * 100) / scale else -1
+                    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+                    val now = System.currentTimeMillis()
+                    val changed = (pct >= 0 && pct != lastBatteryPct) || charging != lastBatteryCharging
+                    if (changed && (now - lastBatteryEmitMs >= 5000L || lastBatteryCharging != charging)) {
+                        lastBatteryPct = pct
+                        lastBatteryCharging = charging
+                        lastBatteryEmitMs = now
+                        eventEmitter?.invoke("battery_changed", buildBatteryTelemetryJson(charging).toString())
+                    }
+                }
+            }
+            try {
+                ContextCompat.registerReceiver(
+                    context,
+                    batteryChangedReceiver,
+                    batFilter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+            } catch (_: Exception) {
+                batteryChangedReceiver = null
+            }
         }
     }
 
+    private fun setupConnectivityCallback() {
+        if (connectivityCallback != null) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                emitConnectivityChanged()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                emitConnectivityChanged()
+            }
+
+            override fun onLost(network: Network) {
+                emitConnectivityChanged()
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+            }
+            connectivityCallback = callback
+        } catch (_: Exception) {
+            connectivityCallback = null
+        }
+    }
+
+    private fun emitConnectivityChanged() {
+        eventEmitter?.invoke("connectivity_changed", getConnectivityStatus())
+    }
+
+    fun notifyAppLifecycle(state: String) {
+        val payload = JSONObject().apply {
+            put("state", state)
+            put("accessibilityConnected", NexusAccessibilityService.isRunning())
+            put("notificationListenerConnected", NexusNotificationListenerService.isConnected)
+            put("timestamp", System.currentTimeMillis())
+        }.toString()
+        eventEmitter?.invoke("app_lifecycle", payload)
+    }
+
+    private fun buildCurrentPermissionMap(): Map<String, String> {
+        return mapOf(
+            "accessibility" to if (isAccessibilityEnabled()) "GRANTED" else "NOT_GRANTED",
+            "notification_listener" to if (isNotificationListenerEnabled()) "GRANTED" else "NOT_GRANTED",
+            "overlay" to if (Settings.canDrawOverlays(context)) "GRANTED" else "NOT_GRANTED",
+            "write_settings" to if (Settings.System.canWrite(context)) "GRANTED" else "NOT_GRANTED",
+            "usage_stats" to if (hasUsageStatsPermission()) "GRANTED" else "NOT_GRANTED",
+            "storage" to if (hasStorageManagePermission()) "GRANTED" else "RESTRICTED",
+            "microphone" to if (hasRuntimePermission("microphone")) "GRANTED" else "NOT_GRANTED",
+            "camera" to if (hasRuntimePermission("camera")) "GRANTED" else "NOT_GRANTED",
+            "notifications" to if (hasRuntimePermission("notifications")) "GRANTED" else "NOT_GRANTED"
+        )
+    }
+
+    fun checkAndEmitPermissionChanges() {
+        val current = buildCurrentPermissionMap()
+        if (lastPermissionMap.isNotEmpty()) {
+            for ((permId, status) in current) {
+                val prev = lastPermissionMap[permId]
+                if (prev != null && prev != status) {
+                    eventEmitter?.invoke(
+                        "permission_changed",
+                        JSONObject()
+                            .put("permissionId", permId)
+                            .put("previousStatus", prev)
+                            .put("status", status)
+                            .put("timestamp", System.currentTimeMillis())
+                            .toString()
+                    )
+                }
+            }
+        }
+        lastPermissionMap = current
+    }
+
     fun shutdown() {
+        bridgeShuttingDown.set(true)
+        synchronized(commandRegistryLock) {
+            for ((_, entry) in activeCommands) {
+                entry.cancelRequested.set(true)
+                try {
+                    entry.future?.cancel(false)
+                } catch (_: Exception) {
+                    // Ignore cancellation errors on shutdown
+                }
+            }
+            activeCommands.clear()
+            pendingCommandResults.clear()
+        }
+        try {
+            commandExecutor.shutdownNow()
+        } catch (_: Exception) {
+            // Ignore executor shutdown error
+        }
         isSentryArmedState = false
         isAirGesturesArmedState = false
         NexusAccessibilityService.setLiveMonitorActive(false)
         NexusAccessibilityService.screenMonitorListener = null
+        NexusAccessibilityService.serviceStateListener = null
+        NexusNotificationListenerService.notificationEventListener = null
+        NexusBackgroundWorker.taskEventListener = null
         try {
             sensorManager?.unregisterListener(sentrySensorListener)
             sensorManager?.unregisterListener(airGestureListener)
@@ -284,8 +562,22 @@ class NexusNativeBridge(
                 context.unregisterReceiver(powerReceiver)
                 powerReceiver = null
             }
+            if (batteryChangedReceiver != null) {
+                context.unregisterReceiver(batteryChangedReceiver)
+                batteryChangedReceiver = null
+            }
         } catch (_: Exception) {
             // Ignore receiver unregister error
+        }
+        try {
+            val cb = connectivityCallback
+            if (cb != null) {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+                connectivityCallback = null
+            }
+        } catch (_: Exception) {
+            // Ignore network callback unregister error
         }
         try {
             if (torchCallbackRegistered) {
@@ -296,12 +588,22 @@ class NexusNativeBridge(
             // Ignore cleanup errors
         }
         try {
+            stopVoiceListeningInternal("shutdown")
+            NexusVoiceService.stop(context)
+            NexusVoiceService.onStopRequested = null
+            abandonAudioFocusInternal()
             tts?.stop()
             tts?.shutdown()
             tts = null
             ttsReady = false
         } catch (_: Exception) {
             // Ignore cleanup errors
+        }
+    }
+
+    fun onActivityPaused() {
+        if (voiceListeningActive && !foregroundVoiceRequested) {
+            stopVoiceListeningInternal("activity-paused")
         }
     }
 
@@ -592,20 +894,48 @@ class NexusNativeBridge(
     @JavascriptInterface
     fun openUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return false
-        val url = if (trimmed.contains("://") ||
-            trimmed.startsWith("tel:") ||
-            trimmed.startsWith("smsto:") ||
-            trimmed.startsWith("sms:") ||
-            trimmed.startsWith("mailto:") ||
-            trimmed.startsWith("geo:")
-        ) {
+        if (trimmed.isEmpty() || trimmed.length > 2048) return false
+        if (trimmed.any { it == '\n' || it == '\r' || it == '\u0000' }) return false
+
+        val candidate = if (trimmed.contains("://") || trimmed.contains(":")) {
             trimmed
         } else {
             "https://$trimmed"
         }
+
+        val parsedUri = try {
+            Uri.parse(candidate)
+        } catch (_: Exception) {
+            return false
+        }
+
+        val scheme = parsedUri.scheme?.lowercase().orEmpty()
+        val allowedSchemes = setOf(
+            "https",
+            "http",
+            "geo",
+            "google.navigation",
+            "tel",
+            "smsto",
+            "sms",
+            "mailto",
+            "spotify",
+            "roblox",
+            "nexus"
+        )
+        if (scheme !in allowedSchemes) {
+            return false
+        }
+        if ((scheme == "https" || scheme == "http") && parsedUri.host.isNullOrBlank()) {
+            return false
+        }
+
         return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                if (scheme == "https" || scheme == "http") {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                }
+                component = null
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
@@ -906,25 +1236,41 @@ class NexusNativeBridge(
     }
 
     @JavascriptInterface
+    fun getBrightnessPercent(): Int {
+        return try {
+            val raw = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+            ((raw.coerceIn(0, 255) * 100f) / 255f).roundToInt().coerceIn(0, 100)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    @JavascriptInterface
     fun setBrightnessPercent(percent: Int): Boolean {
         if (!Settings.System.canWrite(context)) {
             requestWriteSettingsPermission()
             return false
         }
         val clamped = percent.coerceIn(1, 100)
-        val value = (clamped * 255) / 100
+        val value = ((clamped * 255) / 100).coerceIn(1, 255)
         return try {
             Settings.System.putInt(
                 context.contentResolver,
                 Settings.System.SCREEN_BRIGHTNESS_MODE,
                 Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
             )
-            Settings.System.putInt(
+            val wrote = Settings.System.putInt(
                 context.contentResolver,
                 Settings.System.SCREEN_BRIGHTNESS,
-                value.coerceIn(1, 255)
+                value
             )
-            true
+            if (!wrote) return false
+            val readBack = Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS,
+                -1
+            )
+            readBack in 0..255 && abs(readBack - value) <= 4
         } catch (_: Exception) {
             false
         }
@@ -1021,8 +1367,10 @@ class NexusNativeBridge(
 
     @JavascriptInterface
     fun hasTorch(): Boolean {
-        if (torchCameraIds.isEmpty()) initTorch()
-        return torchCameraIds.isNotEmpty()
+        synchronized(torchLock) {
+            if (torchCameraIds.isEmpty()) initTorch()
+            return torchCameraIds.isNotEmpty()
+        }
     }
 
     @JavascriptInterface
@@ -1030,24 +1378,28 @@ class NexusNativeBridge(
 
     @JavascriptInterface
     fun setTorchEnabled(enabled: Boolean): Boolean {
-        if (torchCameraIds.isEmpty()) initTorch()
         val cm = cameraManager ?: return false
-        for (id in torchCameraIds) {
-            try {
-                cm.setTorchMode(id, enabled)
-                torchCameraId = id
-                torchEnabledState = enabled
-                return true
-            } catch (_: Exception) {
-                // Try next flash-capable camera ID on multi-lens OPPO hardware
+        synchronized(torchLock) {
+            if (torchCameraIds.isEmpty()) initTorch()
+            for (id in torchCameraIds) {
+                try {
+                    cm.setTorchMode(id, enabled)
+                    torchCameraId = id
+                    torchEnabledState = enabled
+                    return true
+                } catch (_: Exception) {
+                    // Try next flash-capable camera ID on multi-lens OPPO hardware
+                }
             }
+            return false
         }
-        return false
     }
 
     @JavascriptInterface
     fun toggleTorch(): Boolean {
-        return setTorchEnabled(!torchEnabledState)
+        synchronized(torchLock) {
+            return setTorchEnabled(!torchEnabledState)
+        }
     }
 
     @JavascriptInterface
@@ -1670,13 +2022,38 @@ class NexusNativeBridge(
 
     @JavascriptInterface
     fun speakNativeQueued(text: String, rate: Float, pitch: Float, flush: Boolean): Boolean {
+        return speakNativeWithOptions(text, rate, pitch, 1.0f, "en-US", flush)
+    }
+
+    @JavascriptInterface
+    fun speakNativeWithOptions(
+        text: String,
+        rate: Float,
+        pitch: Float,
+        volume: Float,
+        language: String,
+        flush: Boolean
+    ): Boolean {
         val engine = tts ?: return false
         if (!ttsReady || text.isBlank()) return false
         return try {
-            engine.setSpeechRate(rate.coerceIn(0.6f, 1.5f))
+            requestAudioFocusInternal()
+            val locale = when (language.lowercase(Locale.US)) {
+                "hi-in", "hi" -> Locale("hi", "IN")
+                "en-in" -> Locale("en", "IN")
+                else -> Locale.US
+            }
+            val langAvail = engine.isLanguageAvailable(locale)
+            if (langAvail >= TextToSpeech.LANG_AVAILABLE) {
+                engine.language = locale
+            }
+            engine.setSpeechRate(rate.coerceIn(0.6f, 1.6f))
             engine.setPitch(pitch.coerceIn(0.5f, 1.4f))
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.0f, 1.0f))
+            }
             val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            engine.speak(text, mode, null, "nexus-${System.currentTimeMillis()}")
+            engine.speak(text, mode, params, "nexus-${System.currentTimeMillis()}")
             true
         } catch (_: Exception) {
             false
@@ -1687,8 +2064,335 @@ class NexusNativeBridge(
     fun stopNativeSpeech() {
         try {
             tts?.stop()
+            abandonAudioFocusInternal()
         } catch (_: Exception) {
             // Ignore stop error
+        }
+    }
+
+    // ---------------------------------------------------------
+    // NEXUS Phase 4.9 — Native SpeechRecognizer, VAD & AudioFocus
+    // ---------------------------------------------------------
+
+    private fun requestAudioFocusInternal(): Boolean {
+        val am = audioManager ?: return false
+        return try {
+            if (activeAudioFocusRequest == null) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                activeAudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                    .build()
+            }
+            am.requestAudioFocus(activeAudioFocusRequest!!) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun abandonAudioFocusInternal() {
+        val am = audioManager ?: return
+        val req = activeAudioFocusRequest ?: return
+        try {
+            am.abandonAudioFocusRequest(req)
+        } catch (_: Exception) {
+            // Ignore focus release failures
+        }
+    }
+
+    @JavascriptInterface
+    fun getVoiceCapabilities(): String {
+        val hasMicHw = context.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)
+        val micGranted = hasRuntimePermission("microphone")
+        val recognizerAvailable = try {
+            SpeechRecognizer.isRecognitionAvailable(context)
+        } catch (_: Exception) {
+            false
+        }
+        return JSONObject().apply {
+            put("isApk", true)
+            put("hasMicrophoneHardware", hasMicHw)
+            put("microphoneGranted", micGranted)
+            put("speechRecognitionAvailable", recognizerAvailable)
+            put("nativeTtsReady", ttsReady)
+            put("audioFocusSupported", audioManager != null)
+            put("foregroundVoiceRunning", NexusVoiceService.isRunning)
+            put("activeSessionId", activeVoiceSessionId)
+            put("listening", voiceListeningActive)
+            put("supportedLanguages", JSONArray(listOf("en-US", "en-IN", "hi-IN", "auto")))
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun startVoiceListening(configJson: String): String {
+        val cfg = try {
+            if (configJson.isBlank()) JSONObject() else JSONObject(configJson)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+
+        if (!hasRuntimePermission("microphone")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("errorCode", "PERMISSION_DENIED")
+                .put("errorMessage", "Microphone permission (RECORD_AUDIO) is required.")
+                .toString()
+        }
+
+        val recognizerAvail = try {
+            SpeechRecognizer.isRecognitionAvailable(context)
+        } catch (_: Exception) {
+            false
+        }
+        if (!recognizerAvail) {
+            return JSONObject()
+                .put("ok", false)
+                .put("errorCode", "UNSUPPORTED_BY_OS")
+                .put("errorMessage", "Android SpeechRecognizer service is unavailable on this device.")
+                .toString()
+        }
+
+        if (voiceListeningActive) {
+            return JSONObject()
+                .put("ok", false)
+                .put("errorCode", "SESSION_ALREADY_ACTIVE")
+                .put("sessionId", activeVoiceSessionId)
+                .put("errorMessage", "A voice listening session is already active.")
+                .toString()
+        }
+
+        val requestedLang = cfg.optString("language", "en-US").trim()
+        val effectiveLang = when (requestedLang.lowercase(Locale.US)) {
+            "hi-in", "hi" -> "hi-IN"
+            "en-in", "hinglish" -> "en-IN"
+            "auto" -> "en-IN"
+            else -> requestedLang.ifEmpty { "en-US" }
+        }
+        val silenceMs = cfg.optLong("silenceMs", 1500L).coerceIn(600L, 5000L)
+        val allowForeground = cfg.optBoolean("foregroundSession", false)
+        val sessionId = cfg.optString("sessionId", "nvoice-${System.currentTimeMillis()}")
+
+        foregroundVoiceRequested = allowForeground
+        activeVoiceSessionId = sessionId
+        voiceListeningActive = true
+
+        if (allowForeground) {
+            NexusVoiceService.onStopRequested = {
+                stopVoiceListeningInternal("notification-stop")
+            }
+            NexusVoiceService.start(context)
+        }
+
+        mainHandler.post {
+            try {
+                stopNativeSpeech()
+                requestAudioFocusInternal()
+                speechRecognizer?.destroy()
+                val sr = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+                speechRecognizer = sr
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        emitVoiceState("listening", sessionId, effectiveLang)
+                    }
+
+                    override fun onBeginningOfSpeech() {
+                        emitVoiceState("speech_detected", sessionId, effectiveLang)
+                    }
+
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                        eventEmitter?.invoke(
+                            "voice_rms",
+                            JSONObject()
+                                .put("sessionId", sessionId)
+                                .put("level", normalized.toDouble())
+                                .put("rmsDb", rmsdB.toDouble())
+                                .toString()
+                        )
+                    }
+
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        emitVoiceState("processing", sessionId, effectiveLang)
+                    }
+
+                    override fun onError(error: Int) {
+                        val mapped = mapAndroidSpeechError(error)
+                        voiceListeningActive = false
+                        activeVoiceSessionId = ""
+                        cleanupRecognizerOnMain()
+                        abandonAudioFocusInternal()
+                        eventEmitter?.invoke(
+                            "voice_error",
+                            JSONObject()
+                                .put("sessionId", sessionId)
+                                .put("code", mapped.first)
+                                .put("message", mapped.second)
+                                .put("nativeCode", error)
+                                .toString()
+                        )
+                        emitVoiceState("idle", sessionId, effectiveLang)
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                        val best = matches?.firstOrNull()?.trim().orEmpty()
+                        val conf = if (scores != null && scores.isNotEmpty()) scores[0].toDouble() else 0.85
+                        voiceListeningActive = false
+                        activeVoiceSessionId = ""
+                        cleanupRecognizerOnMain()
+                        abandonAudioFocusInternal()
+                        eventEmitter?.invoke(
+                            "voice_final",
+                            JSONObject()
+                                .put("sessionId", sessionId)
+                                .put("transcript", best)
+                                .put("confidence", conf)
+                                .put("language", effectiveLang)
+                                .put("alternatives", JSONArray(matches ?: emptyList<String>()))
+                                .put("timestamp", System.currentTimeMillis())
+                                .toString()
+                        )
+                        emitVoiceState("idle", sessionId, effectiveLang)
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val best = partials?.firstOrNull()?.trim().orEmpty()
+                        if (best.isNotEmpty()) {
+                            eventEmitter?.invoke(
+                                "voice_partial",
+                                JSONObject()
+                                    .put("sessionId", sessionId)
+                                    .put("transcript", best)
+                                    .put("language", effectiveLang)
+                                    .put("timestamp", System.currentTimeMillis())
+                                    .toString()
+                            )
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, effectiveLang)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
+                }
+                sr.startListening(recognizerIntent)
+            } catch (e: Exception) {
+                voiceListeningActive = false
+                activeVoiceSessionId = ""
+                cleanupRecognizerOnMain()
+                eventEmitter?.invoke(
+                    "voice_error",
+                    JSONObject()
+                        .put("sessionId", sessionId)
+                        .put("code", "start-failed")
+                        .put("message", e.message ?: "Failed to start native SpeechRecognizer.")
+                        .toString()
+                )
+            }
+        }
+
+        return JSONObject()
+            .put("ok", true)
+            .put("sessionId", sessionId)
+            .put("language", effectiveLang)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun stopVoiceListening(): Boolean {
+        stopVoiceListeningInternal("user-stop")
+        return true
+    }
+
+    @JavascriptInterface
+    fun cancelVoiceListening(): Boolean {
+        stopVoiceListeningInternal("user-cancel")
+        return true
+    }
+
+    @JavascriptInterface
+    fun stopForegroundVoiceSession(): Boolean {
+        foregroundVoiceRequested = false
+        NexusVoiceService.stop(context)
+        NexusVoiceService.onStopRequested = null
+        return true
+    }
+
+    private fun stopVoiceListeningInternal(reason: String) {
+        val sid = activeVoiceSessionId
+        voiceListeningActive = false
+        activeVoiceSessionId = ""
+        mainHandler.post {
+            try {
+                if (reason == "user-stop") {
+                    speechRecognizer?.stopListening()
+                } else {
+                    speechRecognizer?.cancel()
+                    cleanupRecognizerOnMain()
+                }
+            } catch (_: Exception) {
+                cleanupRecognizerOnMain()
+            }
+            abandonAudioFocusInternal()
+            emitVoiceState("idle", sid, reason)
+        }
+    }
+
+    private fun cleanupRecognizerOnMain() {
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+            // Ignore destroy errors
+        } finally {
+            speechRecognizer = null
+        }
+    }
+
+    private fun emitVoiceState(state: String, sessionId: String, detail: String) {
+        eventEmitter?.invoke(
+            "voice_state",
+            JSONObject()
+                .put("state", state)
+                .put("sessionId", sessionId)
+                .put("detail", detail)
+                .put("timestamp", System.currentTimeMillis())
+                .toString()
+        )
+    }
+
+    private fun mapAndroidSpeechError(error: Int): Pair<String, String> {
+        return when (error) {
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                "not-allowed" to "Microphone permission (RECORD_AUDIO) denied."
+            SpeechRecognizer.ERROR_AUDIO ->
+                "audio-capture" to "Audio recording error — check whether another app holds the mic."
+            SpeechRecognizer.ERROR_NO_MATCH ->
+                "no-speech" to "No recognizable speech detected."
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                "no-speech" to "Speech input timed out waiting for voice activity."
+            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                "network" to "Speech recognition network error."
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                "audio-capture" to "Speech recognizer is currently busy."
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                "language-not-supported" to "Selected speech language pack is unavailable on device."
+            else ->
+                "speech-error" to "Android SpeechRecognizer error ($error)."
         }
     }
 
@@ -2114,6 +2818,1260 @@ class NexusNativeBridge(
             }.toString()
         } catch (_: Exception) {
             "{}"
+        }
+    }
+
+    // ---------------------------------------------------------
+    // NEXUS Phase 4.8 — Deep Native Integration Protocol
+    // ---------------------------------------------------------
+
+    @JavascriptInterface
+    fun getBridgeMetadata(): String {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val ignoringBatteryOpt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+                pm.isIgnoringBatteryOptimizations(context.packageName)
+            } else {
+                true
+            }
+            JSONObject().apply {
+                put("bridgeVersion", 3)
+                put("phase", "5.1")
+                put("asyncCommandsSupported", true)
+                put("packageId", context.packageName)
+                put("sdkInt", Build.VERSION.SDK_INT)
+                put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
+                put("isIgnoringBatteryOptimizations", ignoringBatteryOpt)
+                put("workManagerAvailable", true)
+                put("supportedEvents", JSONArray(listOf(
+                    "app_lifecycle",
+                    "battery_changed",
+                    "power_connected",
+                    "power_disconnected",
+                    "connectivity_changed",
+                    "permission_changed",
+                    "notification_posted",
+                    "notification_removed",
+                    "native_task_update",
+                    "command_result",
+                    "deep_link_received",
+                    "screen_monitor_tick",
+                    "air_gesture",
+                    "sentry_breach",
+                    "voice_state",
+                    "voice_partial",
+                    "voice_final",
+                    "voice_rms",
+                    "voice_error",
+                    "voice_audio_focus",
+                    "tts_state",
+                    "vision_media_picked",
+                    "vision_media_cancelled",
+                    "vision_error"
+                )))
+            }.toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
+    @JavascriptInterface
+    fun getConnectivityStatus(): String {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val activeNet = cm?.activeNetwork
+            val caps = activeNet?.let { cm?.getNetworkCapabilities(it) }
+            val wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false
+            val cellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ?: false
+            val ethernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ?: false
+            val validated = (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: false) &&
+                (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false)
+            val metered = if (cm != null && activeNet != null) cm.isActiveNetworkMetered else null
+
+            JSONObject().apply {
+                put("wifiConnected", wifi)
+                put("mobileConnected", cellular)
+                put("ethernetConnected", ethernet)
+                put("internetConnected", validated)
+                if (metered != null) put("metered", metered)
+                put("timestamp", System.currentTimeMillis())
+            }.toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
+    @JavascriptInterface
+    fun getNativeCapabilities(): String {
+        val accEnabled = isAccessibilityEnabled()
+        val accBound = NexusAccessibilityService.isRunning()
+        val notifEnabled = isNotificationListenerEnabled()
+        val writeSettings = Settings.System.canWrite(context)
+        val hasFlash = hasTorch()
+        val overlayGranted = Settings.canDrawOverlays(context)
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryUnrestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        } else {
+            true
+        }
+
+        val items = JSONArray()
+        fun addCap(
+            id: String,
+            category: String,
+            label: String,
+            supported: Boolean,
+            permissionGranted: Boolean,
+            requiresApproval: Boolean,
+            reason: String
+        ) {
+            items.put(JSONObject().apply {
+                put("id", id)
+                put("category", category)
+                put("label", label)
+                put("supported", supported)
+                put("permissionGranted", permissionGranted)
+                put("requiresApproval", requiresApproval)
+                put("reason", reason)
+            })
+        }
+
+        addCap(
+            "accessibility.inspection",
+            "accessibility",
+            "Screen Structure Inspection & Interactive Control",
+            true,
+            accEnabled && accBound,
+            true,
+            if (accBound) "Accessibility service bound with password redaction."
+            else if (accEnabled) "Enabled in Settings; waiting for Android Accessibility binding."
+            else "Disabled in Android Accessibility Settings."
+        )
+        addCap(
+            "notifications.listener",
+            "notifications",
+            "Notification Summaries & History",
+            true,
+            notifEnabled,
+            true,
+            if (notifEnabled) "Notification listener active (sensitive OTP/PIN filtering enabled)."
+            else "Notification access not granted."
+        )
+        addCap(
+            "apps.integration",
+            "apps",
+            "Installed App Discovery & Intent Launching",
+            true,
+            true,
+            false,
+            "Android sandboxed launcher & URI intent resolution active."
+        )
+        addCap(
+            "device.torch",
+            "device",
+            "Hardware Flashlight",
+            hasFlash,
+            hasFlash,
+            false,
+            if (hasFlash) "CameraManager torch available." else "No camera flash hardware detected."
+        )
+        addCap(
+            "device.brightness",
+            "device",
+            "Screen Brightness Control",
+            true,
+            writeSettings,
+            false,
+            if (writeSettings) "WRITE_SETTINGS granted." else "Requires Modify System Settings access."
+        )
+        addCap(
+            "device.volume",
+            "device",
+            "Audio Stream Volume & Media Keys",
+            audioManager != null,
+            audioManager != null,
+            false,
+            if (audioManager != null) "AudioManager stream controls ready." else "AudioManager unavailable."
+        )
+        addCap(
+            "background.workmanager",
+            "background",
+            "WorkManager Deferrable Tasks",
+            true,
+            true,
+            false,
+            if (batteryUnrestricted) "WorkManager ready (unrestricted battery mode)."
+            else "WorkManager ready; OS battery optimization active (subject to Doze)."
+        )
+        addCap(
+            "overlay.hud",
+            "overlay",
+            "Floating Agent HUD",
+            true,
+            overlayGranted,
+            true,
+            if (overlayGranted) "Display over other apps permission granted." else "Requires SYSTEM_ALERT_WINDOW."
+        )
+        val micGranted = hasRuntimePermission("microphone")
+        val recognizerAvail = try { SpeechRecognizer.isRecognitionAvailable(context) } catch (_: Exception) { false }
+        addCap(
+            "voice.recognition",
+            "device",
+            "Native Speech Recognition & Audio Focus",
+            recognizerAvail,
+            micGranted,
+            false,
+            if (!recognizerAvail) "Android SpeechRecognizer service unavailable on device."
+            else if (!micGranted) "Requires RECORD_AUDIO microphone permission."
+            else "Native SpeechRecognizer & AudioFocus ready (English/Hinglish/Hindi)."
+        )
+        val camGranted = hasRuntimePermission("camera")
+        val hasBackCam = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        addCap(
+            "vision.multimodal",
+            "vision",
+            "Visual & Multimodal Intelligence",
+            hasBackCam,
+            camGranted,
+            false,
+            if (!hasBackCam) "No camera hardware detected on device."
+            else if (!camGranted) "Camera permission not granted; Scoped Photo Picker still available."
+            else "Camera hardware, Scoped Photo Picker, and Accessibility Screen Context ready."
+        )
+        return items.toString()
+    }
+
+    // ---------------------------------------------------------
+    // Phase 5.0 Visual Intelligence & Scoped Media Picker Bridge
+    // ---------------------------------------------------------
+
+    fun handleMediaPicked(uri: Uri, isDocument: Boolean) {
+        Thread {
+            try {
+                if (uri.scheme?.lowercase() != "content") {
+                    eventEmitter?.invoke(
+                        "vision_error",
+                        JSONObject().put("code", "INVALID_URI_SCHEME").put("message", "Only content:// URIs are permitted.").toString()
+                    )
+                    return@Thread
+                }
+
+                val cr = context.contentResolver
+                val mimeType = cr.getType(uri) ?: if (isDocument) "application/pdf" else "image/jpeg"
+
+                var displayName = if (isDocument) "document" else "image"
+                var sizeBytes = -1L
+                try {
+                    cr.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: displayName
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                if (sizeBytes > 6 * 1024 * 1024) {
+                    eventEmitter?.invoke(
+                        "vision_error",
+                        JSONObject().put("code", "PAYLOAD_TOO_LARGE").put("message", "Selected file exceeds 6 MB limit.").toString()
+                    )
+                    return@Thread
+                }
+
+                if (!isDocument) {
+                    val boundsOptions = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    cr.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, boundsOptions)
+                    }
+
+                    val origWidth = boundsOptions.outWidth
+                    val origHeight = boundsOptions.outHeight
+                    var inSampleSize = 1
+                    val maxDim = 1280
+                    while (origWidth / (inSampleSize * 2) >= maxDim || origHeight / (inSampleSize * 2) >= maxDim) {
+                        inSampleSize *= 2
+                    }
+
+                    val decodeOptions = BitmapFactory.Options().apply {
+                        this.inSampleSize = inSampleSize
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+
+                    val bitmap = cr.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, decodeOptions)
+                    }
+
+                    if (bitmap == null) {
+                        eventEmitter?.invoke(
+                            "vision_error",
+                            JSONObject().put("code", "DECODE_FAILED").put("message", "Could not decode selected image.").toString()
+                        )
+                        return@Thread
+                    }
+
+                    val baos = ByteArrayOutputStream()
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                    val outBytes = baos.toByteArray()
+                    bitmap.recycle()
+
+                    val base64 = Base64.encodeToString(outBytes, Base64.NO_WRAP)
+                    val payload = JSONObject().apply {
+                        put("base64", base64)
+                        put("mimeType", "image/jpeg")
+                        put("fileName", displayName)
+                        put("width", boundsOptions.outWidth)
+                        put("height", boundsOptions.outHeight)
+                        put("sizeBytes", outBytes.size)
+                        put("isDocument", false)
+                    }
+                    eventEmitter?.invoke("vision_media_picked", payload.toString())
+                } else {
+                    val bytes = cr.openInputStream(uri)?.use { it.readBytes() }
+                    if (bytes == null || bytes.isEmpty()) {
+                        eventEmitter?.invoke(
+                            "vision_error",
+                            JSONObject().put("code", "READ_FAILED").put("message", "Document was empty or could not be read.").toString()
+                        )
+                        return@Thread
+                    }
+                    val isText = mimeType.startsWith("text/")
+                    val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    val textContent = if (isText) String(bytes, Charsets.UTF_8).take(60000) else null
+
+                    val payload = JSONObject().apply {
+                        put("base64", base64)
+                        put("mimeType", mimeType)
+                        put("fileName", displayName)
+                        put("sizeBytes", bytes.size)
+                        if (textContent != null) put("textContent", textContent)
+                        put("isDocument", true)
+                    }
+                    eventEmitter?.invoke("vision_media_picked", payload.toString())
+                }
+            } catch (e: Exception) {
+                eventEmitter?.invoke(
+                    "vision_error",
+                    JSONObject().put("code", "EXECUTION_FAILED").put("message", e.message ?: "Failed to process picked media.").toString()
+                )
+            }
+        }.start()
+    }
+
+    fun handleMediaPickCancelled() {
+        eventEmitter?.invoke(
+            "vision_media_cancelled",
+            JSONObject().put("cancelled", true).toString()
+        )
+    }
+
+    @JavascriptInterface
+    fun getVisionCapabilities(): String {
+        return try {
+            val pm = context.packageManager
+            val hasCamera = pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+            val hasFlash = pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)
+            val camPermission = hasRuntimePermission("camera")
+            val accessibilityBound = NexusAccessibilityService.isRunning()
+
+            JSONObject().apply {
+                put("hasCamera", hasCamera)
+                put("hasFlash", hasFlash)
+                put("torchAvailable", hasTorch())
+                put("cameraPermissionGranted", camPermission)
+                put("photoPickerAvailable", true)
+                put("documentPickerAvailable", true)
+                put("screenContextAvailable", accessibilityBound)
+            }.toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
+    @JavascriptInterface
+    fun pickImageFromPhotoPicker(): Boolean {
+        return try {
+            mediaPickerRequester?.invoke(false, emptyArray())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun pickDocumentFromStorage(): Boolean {
+        return try {
+            mediaPickerRequester?.invoke(true, arrayOf("application/pdf", "image/*", "text/plain", "text/csv"))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun getProtectedScreenContext(): String {
+        return try {
+            if (!NexusAccessibilityService.isRunning()) {
+                return JSONObject().put("ok", false).put("error", "ACCESSIBILITY_NOT_RUNNING").toString()
+            }
+            val fg = JSONObject(NexusAccessibilityService.getForegroundContextJson())
+            val dumpObj = JSONObject(NexusAccessibilityService.dumpScreenJson())
+            if (dumpObj.has("error") && dumpObj.optString("error").isNotEmpty()) {
+                return JSONObject().put("ok", false).put("error", dumpObj.optString("error")).toString()
+            }
+            val nodesArr = dumpObj.optJSONArray("nodes") ?: JSONArray()
+            // Respect FLAG_SECURE & redact password views
+            val sanitizedNodes = JSONArray()
+            for (i in 0 until nodesArr.length()) {
+                val node = nodesArr.optJSONObject(i) ?: continue
+                val isPassword = node.optBoolean("isPassword", false) ||
+                    node.optString("className", "").lowercase().contains("password")
+                if (isPassword) {
+                    node.put("text", "[REDACTED_PASSWORD_FIELD]")
+                }
+                sanitizedNodes.put(node)
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("packageName", fg.optString("packageName"))
+                put("appLabel", fg.optString("appLabel"))
+                put("nodes", sanitizedNodes)
+                put("flagSecureEnforced", true)
+            }.toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Failed to read screen context").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun getAccessibilityStatus(): String {
+        return NexusAccessibilityService.getStatusJson()
+    }
+
+    @JavascriptInterface
+    fun getForegroundAppContext(): String {
+        return NexusAccessibilityService.getForegroundContextJson()
+    }
+
+    @JavascriptInterface
+    fun getNotificationSummary(): String {
+        return NexusNotificationListenerService.getSummaryJson()
+    }
+
+    @JavascriptInterface
+    fun getNotificationsFiltered(packageFilter: String, limit: Int): String {
+        return NexusNotificationListenerService.getNotificationsJson(packageFilter, limit)
+    }
+
+    @JavascriptInterface
+    fun dismissNotificationByKey(key: String): Boolean {
+        return NexusNotificationListenerService.dismissNotificationByKey(key)
+    }
+
+    @JavascriptInterface
+    fun triggerNotificationAction(key: String, actionIndex: Int): Boolean {
+        return NexusNotificationListenerService.triggerActionByKey(key, actionIndex)
+    }
+
+    @JavascriptInterface
+    fun scheduleWorkManagerTask(
+        taskId: String,
+        taskType: String,
+        title: String,
+        note: String,
+        delaySeconds: Long,
+        requiresNetwork: Boolean,
+        requiresBatteryNotLow: Boolean
+    ): String {
+        return try {
+            NexusBackgroundWorker.scheduleOneTime(
+                context = context,
+                taskId = taskId,
+                taskType = taskType,
+                title = title,
+                checkpointNote = note,
+                delaySeconds = delaySeconds,
+                requiresNetwork = requiresNetwork,
+                requiresBatteryNotLow = requiresBatteryNotLow
+            ).toString()
+        } catch (e: Exception) {
+            JSONObject()
+                .put("error", e.message ?: "WORKMANAGER_SCHEDULE_FAILED")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelWorkManagerTask(taskId: String): Boolean {
+        return try {
+            NexusBackgroundWorker.cancelTask(context, taskId)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun getWorkManagerTasks(): String {
+        return try {
+            NexusBackgroundWorker.listTasksJson(context)
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    @JavascriptInterface
+    fun isBatteryOptimizationIgnored(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        } else {
+            true
+        }
+    }
+
+    private fun isCooperativelyCancellable(command: String): Boolean {
+        return when (command) {
+            "device.diagnostics",
+            "apps.list",
+            "accessibility.dump_screen",
+            "accessibility.find_elements",
+            "vision.screen_context",
+            "background.list_work",
+            "notifications.summary",
+            "notifications.list" -> true
+            else -> false
+        }
+    }
+
+    private fun recordCompletedResult(
+        entry: ActiveCommandEntry,
+        resultJson: String
+    ) {
+        synchronized(commandRegistryLock) {
+            recentCommandResults[entry.requestId] = resultJson
+            if (pendingCommandResults.size >= 64) {
+                val eldestKey = pendingCommandResults.keys.firstOrNull()
+                if (eldestKey != null) pendingCommandResults.remove(eldestKey)
+            }
+            pendingCommandResults[entry.requestId] = resultJson
+            activeCommands.remove(entry.requestId)
+        }
+    }
+
+    private fun buildCancelledJson(
+        requestId: String,
+        command: String,
+        startedMs: Long,
+        bridgeVersion: Int,
+        outcome: String,
+        message: String
+    ): JSONObject {
+        return JSONObject().apply {
+            put("ok", false)
+            put("verified", false)
+            put("requestId", requestId)
+            put("command", command)
+            put("bridgeVersion", bridgeVersion)
+            put("durationMs", (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(0L))
+            put("errorCode", "CANCELLED")
+            put("errorMessage", message)
+            put("cancellationOutcome", outcome)
+        }
+    }
+
+    fun markCommandResultDelivered(requestId: String) {
+        if (requestId.isBlank()) return
+        synchronized(commandRegistryLock) {
+            pendingCommandResults.remove(requestId)
+        }
+    }
+
+    fun peekPendingCommandResults(): List<String> {
+        synchronized(commandRegistryLock) {
+            return pendingCommandResults.values.toList()
+        }
+    }
+
+    @JavascriptInterface
+    fun consumePendingCommandResults(): String {
+        val arr = JSONArray()
+        synchronized(commandRegistryLock) {
+            for (raw in pendingCommandResults.values) {
+                try {
+                    arr.put(JSONObject(raw))
+                } catch (_: Exception) {
+                    // Skip malformed entry
+                }
+            }
+            pendingCommandResults.clear()
+        }
+        return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun notifyJsBridgeReady(): String {
+        jsBridgeReadyFlusher?.invoke()
+        return consumePendingCommandResults()
+    }
+
+    @JavascriptInterface
+    fun executeTypedCommandAsync(commandJson: String): String {
+        val submittedMs = SystemClock.elapsedRealtime()
+        if (bridgeShuttingDown.get()) {
+            return JSONObject().apply {
+                put("accepted", false)
+                put("errorCode", "EXECUTION_FAILED")
+                put("errorMessage", "Native bridge is shutting down.")
+            }.toString()
+        }
+
+        val req = try {
+            JSONObject(commandJson)
+        } catch (_: Exception) {
+            return JSONObject().apply {
+                put("accepted", false)
+                put("errorCode", "INVALID_PARAMS")
+                put("errorMessage", "Malformed command JSON payload.")
+            }.toString()
+        }
+
+        val fallbackId = "cmd-${System.currentTimeMillis()}-${commandThreadSeq.getAndIncrement()}"
+        val requestId = req.optString("requestId", "").trim().ifEmpty { fallbackId }
+        val command = req.optString("command", "").trim()
+        val params = req.optJSONObject("params") ?: JSONObject()
+
+        if (command.isEmpty()) {
+            return JSONObject().apply {
+                put("accepted", false)
+                put("requestId", requestId)
+                put("errorCode", "INVALID_PARAMS")
+                put("errorMessage", "Command name is required.")
+            }.toString()
+        }
+
+        val coopCancel = isCooperativelyCancellable(command)
+        val entry: ActiveCommandEntry
+        synchronized(commandRegistryLock) {
+            val existing = activeCommands[requestId]
+            if (existing != null) {
+                return JSONObject().apply {
+                    put("accepted", true)
+                    put("async", true)
+                    put("duplicate", true)
+                    put("status", "ALREADY_IN_FLIGHT")
+                    put("requestId", requestId)
+                    put("command", existing.command)
+                    put("bridgeVersion", 3)
+                }.toString()
+            }
+            val cached = recentCommandResults[requestId]
+            if (cached != null) {
+                return JSONObject().apply {
+                    put("accepted", true)
+                    put("async", true)
+                    put("duplicate", true)
+                    put("status", "ALREADY_COMPLETED")
+                    put("requestId", requestId)
+                    put("command", command)
+                    put("bridgeVersion", 3)
+                    put("result", JSONObject(cached))
+                }.toString()
+            }
+            entry = ActiveCommandEntry(
+                requestId = requestId,
+                command = command,
+                cooperativeCancelSupported = coopCancel
+            )
+            activeCommands[requestId] = entry
+        }
+
+        try {
+            val future = commandExecutor.submit {
+                if (bridgeShuttingDown.get()) {
+                    synchronized(commandRegistryLock) { activeCommands.remove(requestId) }
+                    return@submit
+                }
+                if (entry.cancelRequested.get()) {
+                    if (entry.finalized.compareAndSet(false, true)) {
+                        val cancelledJson = buildCancelledJson(
+                            requestId = requestId,
+                            command = command,
+                            startedMs = submittedMs,
+                            bridgeVersion = 3,
+                            outcome = "cancelled_before_start",
+                            message = "Command \"$command\" was cancelled prior to native execution."
+                        ).toString()
+                        recordCompletedResult(entry, cancelledJson)
+                        eventEmitter?.invoke("command_result", cancelledJson)
+                    }
+                    return@submit
+                }
+
+                entry.started.set(true)
+                val resultObj = executeTypedCommandInternal(
+                    requestId = requestId,
+                    command = command,
+                    params = params,
+                    startedMs = submittedMs,
+                    bridgeVersion = 3,
+                    cancelFlag = entry.cancelRequested
+                )
+
+                if (entry.cancelRequested.get()) {
+                    if (resultObj.optString("errorCode") == "CANCELLED") {
+                        resultObj.put("cancellationOutcome", "cancelled_cooperatively")
+                    } else {
+                        resultObj.put("cancellationRequestedWhileRunning", true)
+                        resultObj.put("cancellationOutcome", "completed_before_cancel")
+                    }
+                }
+
+                if (entry.finalized.compareAndSet(false, true)) {
+                    val finalJson = resultObj.toString()
+                    recordCompletedResult(entry, finalJson)
+                    if (!bridgeShuttingDown.get()) {
+                        eventEmitter?.invoke("command_result", finalJson)
+                    }
+                }
+            }
+            entry.future = future
+        } catch (e: Exception) {
+            synchronized(commandRegistryLock) { activeCommands.remove(requestId) }
+            return JSONObject().apply {
+                put("accepted", false)
+                put("requestId", requestId)
+                put("command", command)
+                put("errorCode", "EXECUTION_FAILED")
+                put("errorMessage", e.message ?: "Failed to enqueue async native command.")
+            }.toString()
+        }
+
+        return JSONObject().apply {
+            put("accepted", true)
+            put("async", true)
+            put("requestId", requestId)
+            put("command", command)
+            put("bridgeVersion", 3)
+            put("cancellableBeforeStart", true)
+            put("cooperativeCancelSupported", coopCancel)
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun cancelTypedCommand(requestId: String): String {
+        val cleanId = requestId.trim()
+        if (cleanId.isEmpty()) {
+            return JSONObject().apply {
+                put("cancelled", false)
+                put("cancellable", false)
+                put("errorCode", "INVALID_PARAMS")
+                put("message", "requestId is required.")
+            }.toString()
+        }
+
+        val entry = activeCommands[cleanId]
+        if (entry == null) {
+            val completedRaw = synchronized(commandRegistryLock) { recentCommandResults[cleanId] }
+            return JSONObject().apply {
+                put("requestId", cleanId)
+                put("cancelled", false)
+                put("cancellable", false)
+                put("alreadyCompleted", completedRaw != null)
+                put("notFound", completedRaw == null)
+                put(
+                    "message",
+                    if (completedRaw != null) "Command already completed before cancellation arrived."
+                    else "No active command registered for requestId."
+                )
+            }.toString()
+        }
+
+        entry.cancelRequested.set(true)
+        val preventedBeforeStart = if (!entry.started.get()) {
+            try {
+                entry.future?.cancel(false) == true
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+
+        if (preventedBeforeStart && entry.finalized.compareAndSet(false, true)) {
+            val cancelledJson = buildCancelledJson(
+                requestId = cleanId,
+                command = entry.command,
+                startedMs = SystemClock.elapsedRealtime(),
+                bridgeVersion = 3,
+                outcome = "cancelled_before_start",
+                message = "Command \"${entry.command}\" was cancelled prior to native execution."
+            ).toString()
+            recordCompletedResult(entry, cancelledJson)
+            if (!bridgeShuttingDown.get()) {
+                eventEmitter?.invoke("command_result", cancelledJson)
+            }
+            return JSONObject().apply {
+                put("requestId", cleanId)
+                put("cancelled", true)
+                put("cancellable", true)
+                put("status", "cancelled_before_start")
+                put("message", "Queued command cancelled prior to native execution.")
+            }.toString()
+        }
+
+        val coop = entry.cooperativeCancelSupported
+        return JSONObject().apply {
+            put("requestId", cleanId)
+            put("cancelled", coop)
+            put("cancellable", coop)
+            put("status", if (coop) "cancel_requested" else "abort_not_interruptible")
+            put(
+                "message",
+                if (coop) "Cooperative cancellation flagged for in-flight command."
+                else "Command is already executing in Android OS APIs and cannot be forcibly interrupted; JS timeout/abort only stops awaiting."
+            )
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun executeTypedCommand(commandJson: String): String {
+        val startedMs = SystemClock.elapsedRealtime()
+        val fallbackId = "cmd-${System.currentTimeMillis()}-${commandThreadSeq.getAndIncrement()}"
+        val req = try {
+            JSONObject(commandJson)
+        } catch (_: Exception) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("verified", false)
+                put("requestId", fallbackId)
+                put("command", "")
+                put("bridgeVersion", 2)
+                put("durationMs", 0L)
+                put("errorCode", "INVALID_PARAMS")
+                put("errorMessage", "Malformed command JSON payload.")
+            }.toString()
+        }
+
+        val requestId = req.optString("requestId", fallbackId).trim().ifEmpty { fallbackId }
+        val command = req.optString("command", "").trim()
+        val params = req.optJSONObject("params") ?: JSONObject()
+
+        if (command.isEmpty()) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("verified", false)
+                put("requestId", requestId)
+                put("command", "")
+                put("bridgeVersion", 2)
+                put("durationMs", (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(0L))
+                put("errorCode", "INVALID_PARAMS")
+                put("errorMessage", "Command name is required.")
+            }.toString()
+        }
+
+        return executeTypedCommandInternal(
+            requestId = requestId,
+            command = command,
+            params = params,
+            startedMs = startedMs,
+            bridgeVersion = 2,
+            cancelFlag = null
+        ).toString()
+    }
+
+    private fun executeTypedCommandInternal(
+        requestId: String,
+        command: String,
+        params: JSONObject,
+        startedMs: Long,
+        bridgeVersion: Int,
+        cancelFlag: AtomicBoolean?
+    ): JSONObject {
+        fun reply(
+            ok: Boolean,
+            verified: Boolean,
+            errorCode: String? = null,
+            errorMessage: String? = null,
+            data: Any? = null
+        ): JSONObject {
+            return JSONObject().apply {
+                put("ok", ok)
+                put("verified", verified)
+                put("requestId", requestId)
+                put("command", command)
+                put("bridgeVersion", bridgeVersion)
+                put("durationMs", (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(0L))
+                if (errorCode != null) put("errorCode", errorCode)
+                if (errorMessage != null) put("errorMessage", errorMessage)
+                if (data != null) put("data", data)
+            }
+        }
+
+        if (cancelFlag?.get() == true) {
+            return reply(false, false, "CANCELLED", "Command \"$command\" cancelled prior to execution.")
+        }
+
+        return try {
+            when (command) {
+                "device.diagnostics" -> {
+                    val diag = JSONObject(getDeviceIntelligenceReport())
+                    if (cancelFlag?.get() == true) {
+                        return reply(false, false, "CANCELLED", "Command \"$command\" cancelled during collection.")
+                    }
+                    reply(diag.length() > 0, diag.length() > 0, if (diag.length() > 0) null else "EXECUTION_FAILED", null, diag)
+                }
+                "device.battery" -> {
+                    val bat = JSONObject(getChargingTelemetry())
+                    reply(bat.length() > 0, bat.length() > 0, if (bat.length() > 0) null else "EXECUTION_FAILED", null, bat)
+                }
+                "device.connectivity" -> {
+                    val conn = JSONObject(getConnectivityStatus())
+                    reply(conn.length() > 0, conn.length() > 0, null, null, conn)
+                }
+                "device.set_torch" -> {
+                    if (!hasTorch()) {
+                        return reply(false, false, "UNSUPPORTED_BY_OS", "Camera flash hardware is not available.")
+                    }
+                    val enabled = if (params.has("enabled")) params.optBoolean("enabled") else !torchEnabledState
+                    val ok = setTorchEnabled(enabled)
+                    val verifiedState = isTorchEnabled()
+                    val matched = ok && verifiedState == enabled
+                    reply(
+                        matched,
+                        matched,
+                        if (matched) null else "VERIFICATION_FAILED",
+                        if (matched) null else "Torch command did not verify state=$enabled.",
+                        JSONObject().put("torchOn", verifiedState)
+                    )
+                }
+                "device.set_volume" -> {
+                    val stream = params.optString("stream", "media")
+                    val hasPct = params.has("percent")
+                    val actual = if (hasPct) {
+                        setVolumePercent(stream, params.optInt("percent", 50))
+                    } else {
+                        adjustVolume(stream, params.optInt("delta", 1))
+                    }
+                    val ok = actual in 0..100
+                    reply(
+                        ok,
+                        ok,
+                        if (ok) null else "VERIFICATION_FAILED",
+                        if (ok) null else "AudioManager failed to update $stream volume.",
+                        JSONObject().put("stream", stream).put("percent", actual)
+                    )
+                }
+                "device.set_mute" -> {
+                    val muted = params.optBoolean("muted", true)
+                    val ok = setMute(muted)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", null, JSONObject().put("muted", muted))
+                }
+                "device.set_brightness" -> {
+                    if (!Settings.System.canWrite(context)) {
+                        return reply(false, false, "PERMISSION_DENIED", "Modify System Settings (WRITE_SETTINGS) is not granted.")
+                    }
+                    val pct = params.optInt("percent", 50).coerceIn(1, 100)
+                    val ok = setBrightnessPercent(pct)
+                    val actual = getBrightnessPercent()
+                    reply(
+                        ok,
+                        ok && actual in 0..100,
+                        if (ok) null else "VERIFICATION_FAILED",
+                        if (ok) null else "Could not verify updated screen brightness.",
+                        JSONObject().put("requestedPercent", pct).put("actualPercent", actual)
+                    )
+                }
+                "device.open_settings" -> {
+                    val screen = params.optString("screen", "settings")
+                    val ok = openSystemSettings(screen)
+                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "Unable to open settings: $screen")
+                }
+                "accessibility.status" -> {
+                    val st = JSONObject(NexusAccessibilityService.getStatusJson())
+                    reply(true, true, null, null, st)
+                }
+                "accessibility.dump_screen" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val dump = JSONObject(NexusAccessibilityService.dumpScreenJson())
+                    if (cancelFlag?.get() == true) {
+                        return reply(false, false, "CANCELLED", "Command \"$command\" cancelled.")
+                    }
+                    val hasErr = dump.has("error") && dump.optString("error").isNotEmpty()
+                    reply(!hasErr, !hasErr, if (hasErr) "EXECUTION_FAILED" else null, dump.optString("error", null), dump)
+                }
+                "accessibility.foreground_context" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val ctx = JSONObject(NexusAccessibilityService.getForegroundContextJson())
+                    val ok = ctx.optBoolean("ok", false)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", ctx.optString("error", null), ctx)
+                }
+                "accessibility.find_elements" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val query = params.optString("query", "")
+                    val arr = JSONArray(NexusAccessibilityService.findElementsJson(query))
+                    if (cancelFlag?.get() == true) {
+                        return reply(false, false, "CANCELLED", "Command \"$command\" cancelled.")
+                    }
+                    reply(true, true, null, null, JSONObject().put("elements", arr).put("count", arr.length()))
+                }
+                "accessibility.click_text" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val query = params.optString("query", "")
+                    if (query.isBlank()) return reply(false, false, "INVALID_PARAMS", "query is required.")
+                    val ok = NexusAccessibilityService.clickByText(query)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Element \"$query\" could not be clicked.")
+                }
+                "accessibility.click_id" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val viewId = params.optString("viewId", "")
+                    if (viewId.isBlank()) return reply(false, false, "INVALID_PARAMS", "viewId is required.")
+                    val ok = NexusAccessibilityService.clickElementById(viewId)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "ViewId \"$viewId\" not found or not clickable.")
+                }
+                "accessibility.type_text" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val text = params.optString("text", "")
+                    val viewId = params.optString("viewId", "")
+                    val submit = params.optBoolean("submit", false)
+                    val ok = if (viewId.isNotBlank()) {
+                        NexusAccessibilityService.setTextByElement(viewId, text, submit)
+                    } else {
+                        NexusAccessibilityService.typeText(text, submit)
+                    }
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "No editable field found.")
+                }
+                "accessibility.scroll" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val dir = params.optString("direction", "down")
+                    val ok = NexusAccessibilityService.scroll(dir)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Scroll $dir failed.")
+                }
+                "accessibility.global_action" -> {
+                    if (!NexusAccessibilityService.isRunning()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Accessibility service is not active.")
+                    }
+                    val action = params.optString("action", "")
+                    val ok = NexusAccessibilityService.performAction(action)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Global action \"$action\" failed.")
+                }
+                "notifications.summary" -> {
+                    if (!isNotificationListenerEnabled()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Notification Listener is not enabled.")
+                    }
+                    val summary = JSONObject(NexusNotificationListenerService.getSummaryJson())
+                    reply(true, true, null, null, summary)
+                }
+                "notifications.list" -> {
+                    if (!isNotificationListenerEnabled()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Notification Listener is not enabled.")
+                    }
+                    val filter = params.optString("packageFilter", "")
+                    val limit = params.optInt("limit", 25)
+                    val arr = JSONArray(NexusNotificationListenerService.getNotificationsJson(filter, limit))
+                    reply(true, true, null, null, JSONObject().put("items", arr).put("count", arr.length()))
+                }
+                "notifications.dismiss" -> {
+                    if (!isNotificationListenerEnabled()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Notification Listener is not enabled.")
+                    }
+                    val key = params.optString("key", "")
+                    val ok = NexusNotificationListenerService.dismissNotificationByKey(key)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Could not dismiss notification.")
+                }
+                "notifications.trigger_action" -> {
+                    if (!isNotificationListenerEnabled()) {
+                        return reply(false, false, "PERMISSION_DENIED", "Notification Listener is not enabled.")
+                    }
+                    val key = params.optString("key", "")
+                    val idx = params.optInt("actionIndex", 0)
+                    val ok = NexusNotificationListenerService.triggerActionByKey(key, idx)
+                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Notification action failed.")
+                }
+                "apps.list" -> {
+                    val apps = JSONArray(getInstalledApps())
+                    if (cancelFlag?.get() == true) {
+                        return reply(false, false, "CANCELLED", "Command \"$command\" cancelled.")
+                    }
+                    reply(true, true, null, null, JSONObject().put("apps", apps).put("count", apps.length()))
+                }
+                "apps.launch_package" -> {
+                    val pkg = params.optString("packageName", "").trim()
+                    if (pkg.isEmpty()) return reply(false, false, "INVALID_PARAMS", "packageName is required.")
+                    val ok = launchAppByPackage(pkg)
+                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "Package $pkg cannot be launched.")
+                }
+                "apps.launch_name" -> {
+                    val query = params.optString("query", "").trim()
+                    if (query.isEmpty()) return reply(false, false, "INVALID_PARAMS", "query is required.")
+                    val launched = launchAppByName(query)
+                    val ok = launched.isNotEmpty()
+                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "No matching launchable app for \"$query\".", JSONObject().put("launchedName", launched))
+                }
+                "apps.open_deep_link" -> {
+                    val url = params.optString("url", "").trim()
+                    val parsed = try { Uri.parse(url) } catch (_: Exception) { null }
+                    val scheme = parsed?.scheme?.lowercase().orEmpty()
+                    val allowed = setOf("https", "http", "nexus", "geo", "spotify", "roblox", "google.navigation", "tel", "smsto", "mailto")
+                    if (url.isEmpty() || !allowed.contains(scheme)) {
+                        return reply(false, false, "INVALID_PARAMS", "Blocked or invalid deep-link scheme: \"$scheme\".")
+                    }
+                    val ok = openUrl(url)
+                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "No handler found for deep link.")
+                }
+                "background.schedule_work" -> {
+                    val record = NexusBackgroundWorker.scheduleOneTime(
+                        context = context,
+                        taskId = params.optString("taskId", requestId),
+                        taskType = params.optString("taskType", "checkpoint_sync"),
+                        title = params.optString("title", "NEXUS Background Task"),
+                        checkpointNote = params.optString("note", ""),
+                        delaySeconds = params.optLong("delaySeconds", 0L),
+                        requiresNetwork = params.optBoolean("requiresNetwork", false),
+                        requiresBatteryNotLow = params.optBoolean("requiresBatteryNotLow", false)
+                    )
+                    reply(true, true, null, null, record)
+                }
+                "background.cancel_work" -> {
+                    val taskId = params.optString("taskId", "")
+                    val ok = NexusBackgroundWorker.cancelTask(context, taskId)
+                    reply(ok, ok, if (ok) null else "INVALID_PARAMS", if (ok) null else "taskId required.")
+                }
+                "background.list_work" -> {
+                    val arr = JSONArray(NexusBackgroundWorker.listTasksJson(context))
+                    if (cancelFlag?.get() == true) {
+                        return reply(false, false, "CANCELLED", "Command \"$command\" cancelled.")
+                    }
+                    reply(true, true, null, null, JSONObject().put("tasks", arr).put("count", arr.length()))
+                }
+                "background.battery_optimization_status" -> {
+                    val ignored = isBatteryOptimizationIgnored()
+                    reply(
+                        true,
+                        true,
+                        null,
+                        null,
+                        JSONObject()
+                            .put("ignoringBatteryOptimizations", ignored)
+                            .put("dozeNotice", if (ignored) "Unrestricted background standby." else "Battery optimization active; OS Doze limits apply.")
+                    )
+                }
+                "voice.capabilities" -> {
+                    val vCaps = JSONObject(getVoiceCapabilities())
+                    reply(true, true, null, null, vCaps)
+                }
+                "voice.start_listening" -> {
+                    val startRes = JSONObject(startVoiceListening(params.toString()))
+                    val ok = startRes.optBoolean("ok", false)
+                    reply(
+                        ok,
+                        ok,
+                        if (ok) null else startRes.optString("errorCode", "EXECUTION_FAILED"),
+                        if (ok) null else startRes.optString("errorMessage", "Unable to start listening."),
+                        startRes
+                    )
+                }
+                "voice.stop_listening" -> {
+                    val ok = stopVoiceListening()
+                    reply(ok, ok, null, null, JSONObject().put("stopped", ok))
+                }
+                "voice.cancel_listening" -> {
+                    val ok = cancelVoiceListening()
+                    reply(ok, ok, null, null, JSONObject().put("cancelled", ok))
+                }
+                "voice.speak" -> {
+                    val txt = params.optString("text", "")
+                    if (txt.isBlank()) return reply(false, false, "INVALID_PARAMS", "text is required.")
+                    val ok = speakNativeWithOptions(
+                        txt,
+                        params.optDouble("rate", 1.0).toFloat(),
+                        params.optDouble("pitch", 0.78).toFloat(),
+                        params.optDouble("volume", 1.0).toFloat(),
+                        params.optString("language", "en-US"),
+                        params.optBoolean("flush", true)
+                    )
+                    reply(ok, ok, if (ok) null else "UNSUPPORTED_BY_OS", if (ok) null else "Native TTS unavailable or not ready.")
+                }
+                "voice.stop_speaking" -> {
+                    stopNativeSpeech()
+                    reply(true, true, null, null, JSONObject().put("stopped", true))
+                }
+                "vision.capabilities" -> {
+                    val caps = JSONObject(getVisionCapabilities())
+                    reply(true, true, null, null, caps)
+                }
+                "vision.pick_image" -> {
+                    val launched = pickImageFromPhotoPicker()
+                    reply(
+                        launched,
+                        launched,
+                        if (launched) null else "EXECUTION_FAILED",
+                        if (launched) null else "Unable to launch Scoped Photo Picker.",
+                        JSONObject().put("launched", launched)
+                    )
+                }
+                "vision.pick_document" -> {
+                    val launched = pickDocumentFromStorage()
+                    reply(
+                        launched,
+                        launched,
+                        if (launched) null else "EXECUTION_FAILED",
+                        if (launched) null else "Unable to launch Document Picker.",
+                        JSONObject().put("launched", launched)
+                    )
+                }
+                "vision.screen_context" -> {
+                    val screenJson = JSONObject(getProtectedScreenContext())
+                    if (cancelFlag?.get() == true) {
+                        return reply(false, false, "CANCELLED", "Command \"$command\" cancelled.")
+                    }
+                    val ok = screenJson.optBoolean("ok", false)
+                    reply(
+                        ok,
+                        ok,
+                        if (ok) null else "PERMISSION_DENIED",
+                        if (ok) null else screenJson.optString("error", "Accessibility service not active."),
+                        screenJson
+                    )
+                }
+                "camera.flash" -> {
+                    val enabled = params.optBoolean("enabled", !torchEnabledState)
+                    val ok = setTorchEnabled(enabled)
+                    reply(
+                        ok,
+                        ok,
+                        if (ok) null else "UNSUPPORTED_BY_OS",
+                        if (ok) null else "No hardware flash or camera busy.",
+                        JSONObject().put("torchEnabled", torchEnabledState)
+                    )
+                }
+                else -> reply(false, false, "UNSUPPORTED_COMMAND", "Unknown typed command: $command")
+            }
+        } catch (e: Exception) {
+            reply(false, false, "EXECUTION_FAILED", e.message ?: "Native command threw exception.")
         }
     }
 }

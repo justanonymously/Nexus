@@ -11,7 +11,7 @@ import type {
   ModelMetadata,
   ProviderCapability,
   ProviderId,
-} from './providerTypes';
+} from './providerTypes.ts';
 
 export class ModelRegistry {
   private readonly models = new Map<string, ModelMetadata>();
@@ -97,7 +97,7 @@ export const DEFAULT_GEMINI_MODELS: ModelMetadata[] = [
     modelId: 'gemini-3.5-flash-lite',
     displayName: 'Gemini 3.5 Flash Lite',
     description: 'Default fast multimodal model for NEXUS chat, vision, memory extraction, and task planning.',
-    capabilities: ['chat', 'streaming', 'vision', 'json', 'reasoning', 'tool-planning'],
+    capabilities: ['chat', 'streaming', 'vision', 'document', 'json', 'reasoning', 'tool-planning'],
     contextWindowTokens: null,
     specsVerified: true,
     supportsStreaming: true,
@@ -120,7 +120,7 @@ export const DEFAULT_GEMINI_MODELS: ModelMetadata[] = [
     modelId: 'gemini-4-hydrogen',
     displayName: 'Gemini 4 Hydrogen',
     description: 'Higher-depth Gemini model supporting low/medium/high thinking levels for complex planning and analysis.',
-    capabilities: ['chat', 'streaming', 'vision', 'json', 'reasoning', 'tool-planning'],
+    capabilities: ['chat', 'streaming', 'vision', 'document', 'json', 'reasoning', 'tool-planning'],
     contextWindowTokens: null,
     specsVerified: true,
     supportsStreaming: true,

@@ -15,7 +15,7 @@
  *   - Full manual override & preference control
  */
 
-import { ProviderManager } from '../providers/providerManager';
+import { ProviderManager } from '../providers/providerManager.ts';
 import {
   ProviderError,
   redactProviderSecrets,
@@ -24,14 +24,14 @@ import {
   type ProviderChatResult,
   type ProviderId,
   type ProviderStreamEvent,
-} from '../providers/providerTypes';
+} from '../providers/providerTypes.ts';
 import {
   CircuitBreakerRegistry,
   DuplicateRequestGuard,
   type CircuitBreakerOptions,
-} from './circuitBreaker';
-import { classifyRoutingRequest, type ClassifierInput } from './requestClassifier';
-import { RoutingTelemetryStore } from './routingTelemetry';
+} from './circuitBreaker.ts';
+import { classifyRoutingRequest, type ClassifierInput } from './requestClassifier.ts';
+import { RoutingTelemetryStore } from './routingTelemetry.ts';
 import {
   DEFAULT_USER_ROUTING_PREFERENCES,
   type RoutedChatMeta,
@@ -40,7 +40,7 @@ import {
   type RoutingClassification,
   type RoutingDecision,
   type UserRoutingPreferences,
-} from './routingTypes';
+} from './routingTypes.ts';
 
 export interface ModelRouterOptions {
   breaker?: CircuitBreakerOptions;
@@ -297,6 +297,8 @@ export class ModelRouter {
   decide(params: {
     message: string;
     history?: { role: string; text: string }[];
+    attachments?: ProviderChatRequest['attachments'];
+    requiresJson?: boolean;
     preferredModelId?: string;
     stream?: boolean;
     classificationHints?: Omit<ClassifierInput, 'message' | 'historyTextLength' | 'requiresStreaming'>;
@@ -304,10 +306,19 @@ export class ModelRouter {
   }): RoutingDecision {
     const prefs = this.mergePreferences(params.preferences);
     const historyChars = (params.history ?? []).reduce((sum, t) => sum + (t.text?.length ?? 0), 0);
+    const hasImageAttachment = Boolean(params.attachments?.some((a) => a.kind === 'image'));
+    const hasDocAttachment = Boolean(params.attachments?.some((a) => a.kind === 'document'));
+    const textDocChars = (params.attachments ?? [])
+      .filter((a) => a.kind === 'text' && a.textContent)
+      .reduce((sum, a) => sum + (a.textContent?.length ?? 0), 0);
+
     const classification = classifyRoutingRequest({
       message: params.message,
-      historyTextLength: historyChars,
+      historyTextLength: historyChars + textDocChars,
       requiresStreaming: params.stream !== false,
+      hasImage: hasImageAttachment || params.classificationHints?.hasImage,
+      hasDocument: hasDocAttachment || params.classificationHints?.hasDocument,
+      requiresJson: params.requiresJson ?? params.classificationHints?.requiresJson,
       ...params.classificationHints,
     });
 
@@ -399,11 +410,23 @@ export class ModelRouter {
           reason: `manual override (${targetProvider}:${ordered[0].modelId})`,
         };
       } else if (!prefs.fallbackEnabled) {
-        // Honor strict manual override even when unavailable — fail honestly later
+        const manualAdapter = (() => {
+          try {
+            return this.manager.getProvider(targetProvider);
+          } catch {
+            return null;
+          }
+        })();
+        const isConfigured = Boolean(manualAdapter?.isConfigured());
+        // Honor strict manual override even when unavailable or lacking capabilities — fail honestly
         throw new ProviderError({
-          code: 'MISSING_KEY',
-          status: 503,
-          message: `Manual provider override "${targetProvider}" is unavailable or lacks required capabilities (${classification.requiredCapabilities.join(', ')}).`,
+          code: isConfigured ? 'UNSUPPORTED_CAPABILITY' : 'MISSING_KEY',
+          status: isConfigured ? 400 : 503,
+          message: `Manual provider override "${targetProvider}" is ${
+            isConfigured
+              ? `missing required capability (${classification.requiredCapabilities.join(', ')})`
+              : 'not configured'
+          }.`,
           provider: targetProvider,
           retryable: false,
           redacted: false,
@@ -499,6 +522,8 @@ export class ModelRouter {
       const decision = this.decide({
         message: input.message,
         history: input.history,
+        attachments: input.attachments,
+        requiresJson: Boolean(input.responseSchema) || input.classificationHints?.requiresJson,
         preferredModelId: input.preferredModelId,
         stream,
         classificationHints: input.classificationHints,
@@ -529,6 +554,8 @@ export class ModelRouter {
               message: input.message,
               systemInstruction: input.systemInstruction,
               history: input.history,
+              attachments: input.attachments,
+              responseSchema: input.responseSchema,
               thinkingLevel: this.getThinkingLevelForModel(
                 candidate.modelId,
                 decision.classification,

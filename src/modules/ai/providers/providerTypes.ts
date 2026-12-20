@@ -13,6 +13,7 @@ export type ProviderCapability =
   | 'chat'
   | 'streaming'
   | 'vision'
+  | 'document'
   | 'json'
   | 'reasoning'
   | 'audio-tts'
@@ -115,11 +116,22 @@ export interface ProviderChatTurn {
   text: string;
 }
 
+export interface MultimodalInputAttachment {
+  kind: 'image' | 'document' | 'text';
+  mimeType: string;
+  base64?: string;
+  textContent?: string;
+  label?: string;
+  fileName?: string;
+}
+
 export interface ProviderChatRequest {
   modelId: string;
   message: string;
   systemInstruction?: string;
   history?: ProviderChatTurn[];
+  attachments?: MultimodalInputAttachment[];
+  responseSchema?: Record<string, unknown>;
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   timeoutMs?: number;
   signal?: AbortSignal;

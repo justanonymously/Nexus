@@ -14,6 +14,7 @@ import {
   performNativeGlobalAction,
   type ScrollDirection,
 } from '../../core/nativeBridge';
+import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth';
 import { recordActivityEvent } from '../../core/activityStore';
 import type { GeminiModelId, MacroRecordedStep, ScreenNodeInfo } from '../../core/types';
 
@@ -486,13 +487,14 @@ async function requestDecisionWithUntrustedBarrier(params: {
 
   const res = await fetch(apiUrl('/api/ai/agent-step'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     signal: params.signal,
   });
 
   if (!res.ok) {
-    const errData = (await res.json().catch(() => ({}))) as { message?: string };
+    const errData = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+    if (res.status === 401) handleBackendUnauthorized(errData.code, errData.message);
     throw new Error(errData.message || `Agent step failed with HTTP ${res.status}`);
   }
 

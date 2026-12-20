@@ -1,3 +1,4 @@
+import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth';
 import { apiUrl, isNativeAndroidApk, launchNativeAppByName } from '../../core/nativeBridge';
 import type { GeminiModelId, MemoryEntry } from '../../core/types';
 import { recordModelCall, resolveModelForTask } from '../ai/modelManager';
@@ -115,11 +116,16 @@ async function fetchWithModelFallback(
     try {
       const res = await fetch(apiUrl(path), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ ...payload, model }),
       });
       recordModelCall(model, Date.now() - start, !res.ok);
       if (res.ok) return res;
+      if (res.status === 401) {
+        const err = (await res.clone().json().catch(() => ({}))) as { code?: string; message?: string };
+        handleBackendUnauthorized(err.code, err.message);
+        return res;
+      }
       lastRes = res;
       // Retry with fallback on model-not-found or upstream availability errors
       if (res.status !== 404 && res.status !== 502 && res.status !== 503 && res.status !== 429) {

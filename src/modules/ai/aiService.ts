@@ -1,7 +1,9 @@
-import { apiUrl } from '../../core/nativeBridge';
-import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types';
-import { recordModelCall } from './modelManager';
-import type { RoutedChatMeta, UserRoutingPreferences } from './router/routingTypes';
+import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth.ts';
+import { apiUrl } from '../../core/nativeBridge.ts';
+import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types.ts';
+import { filterSensitiveMemoryContent } from '../memory/memoryPrivacy.ts';
+import { recordModelCall } from './modelManager.ts';
+import type { RoutedChatMeta, UserRoutingPreferences } from './router/routingTypes.ts';
 
 export interface AiTurnContext {
   role: 'user' | 'nexus';
@@ -148,22 +150,29 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
     );
   }
 
+  const sanitizedHistory = Array.isArray(params.recentHistory)
+    ? params.recentHistory.map((turn) => ({
+        role: turn.role,
+        text: filterSensitiveMemoryContent(turn.text).text,
+      }))
+    : undefined;
+
   const startedAt = Date.now();
   let response: Response;
   try {
     response = await fetch(apiUrl('/api/ai/chat'), {
       method: 'POST',
-      headers: {
+      headers: getApiAuthHeaders({
         'Content-Type': 'application/json',
         Accept: 'text/event-stream, application/json;q=0.9',
-      },
+      }),
       signal: params.signal,
       body: JSON.stringify({
         message: params.message,
         model: params.model,
         thinkingLevel: params.thinkingLevel,
         previousInteractionId: params.previousInteractionId,
-        recentHistory: params.recentHistory,
+        recentHistory: sanitizedHistory,
         memoryContext: params.memoryContext,
         personaContext: params.personaContext,
         assistantName: params.assistantName,
@@ -209,6 +218,9 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
       }
     } catch {
       // Keep default HTTP status message
+    }
+    if (response.status === 401) {
+      handleBackendUnauthorized(errCode, errMessage);
     }
     recordModelCall(params.model, Date.now() - startedAt, true);
     throw new AiServiceError(errCode, errMessage);

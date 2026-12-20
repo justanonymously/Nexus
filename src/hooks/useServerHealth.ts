@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { apiUrl, getApiBaseUrl, isNativeAndroidApk, setApiBaseUrl } from '../core/nativeBridge';
+import { refreshBackendAuthStatus } from '../core/apiAuth';
+import { apiUrl, getApiBaseUrl, setApiBaseUrl } from '../core/nativeBridge';
 import type { SystemStatusResponse } from '../core/types';
 
 export type ServerConnectionStatus = 'online' | 'offline' | 'checking';
@@ -94,6 +95,7 @@ export function useServerHealth() {
         geminiReady: Boolean(data.geminiKeyConfigured && data.serverOnline),
         retryAttempt: 0,
       }));
+      void refreshBackendAuthStatus();
       return true;
     } catch (err) {
       window.clearTimeout(timeout);
@@ -154,18 +156,22 @@ export function useServerHealth() {
   }, [checkHealth, scheduleNextCheck]);
 
   const updateBackendUrl = useCallback(
-    (newUrl: string) => {
-      setApiBaseUrl(newUrl);
+    (newUrl: string): { ok: boolean; error?: string } => {
+      const saveResult = setApiBaseUrl(newUrl);
+      if (!saveResult.ok) {
+        return { ok: false, error: saveResult.error };
+      }
       const updatedUrl = getApiBaseUrl();
       setHealth((prev) => ({
         ...prev,
         backendUrl: updatedUrl,
-        isCustomUrl: Boolean(window.localStorage?.getItem('nexus_apk_server_url_v1')),
+        isCustomUrl: Boolean(saveResult.normalized),
       }));
       attemptRef.current = 0;
       void checkHealth(true).then(() => {
         if (isMountedRef.current) scheduleNextCheck();
       });
+      return { ok: true };
     },
     [checkHealth, scheduleNextCheck]
   );

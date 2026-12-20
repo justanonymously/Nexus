@@ -10,6 +10,7 @@
  *   - All generated plans persist to localStorage and emit real events to Timeline.
  */
 
+import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth';
 import { apiUrl, isNativeAndroidApk } from '../../core/nativeBridge';
 import type { GeminiModelId } from '../../core/types';
 import { resolveModelForTask, recordModelCall } from '../ai/modelManager';
@@ -533,7 +534,7 @@ export async function createIntelligentTaskPlan(params: {
       try {
         const res = await fetch(apiUrl('/api/ai/plan'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             request,
             model,
@@ -544,6 +545,10 @@ export async function createIntelligentTaskPlan(params: {
         });
         recordModelCall(model, Date.now() - attemptStart, !res.ok);
         if (!res.ok) {
+          if (res.status === 401) {
+            handleBackendUnauthorized('AUTH_REQUIRED');
+            break;
+          }
           if (res.status === 404 || res.status === 429 || res.status === 502 || res.status === 503) {
             continue;
           }

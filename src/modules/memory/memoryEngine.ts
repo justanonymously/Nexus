@@ -240,6 +240,17 @@ function buildNormalizedCandidateEntry(candidate: MemoryCandidate, nowIso: strin
     accessCount: 0,
     redacted: Boolean(contentFilter.redacted || titleFilter.redacted) || undefined,
     relationships: candidate.relationships,
+    visualMetadata: candidate.visualMetadata
+      ? {
+          ...candidate.visualMetadata,
+          ocrText: candidate.visualMetadata.ocrText
+            ? (() => {
+                const f = filterSensitiveMemoryContent(candidate.visualMetadata!.ocrText!);
+                return f.blocked ? undefined : f.text.slice(0, 1200);
+              })()
+            : undefined,
+        }
+      : undefined,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
@@ -312,16 +323,28 @@ export function ingestMemoryCandidates(
       continue;
     }
 
-    // 2. Merge true non-contradictory duplicates
-    const dupIdx = working.findIndex(
-      (k) =>
-        !k.supersededById &&
-        computeEntrySimilarity(`${k.title} ${k.content}`, `${nextEntry.title} ${nextEntry.content}`) >= 0.84
-    );
+    // 2. Merge true non-contradictory duplicates (including matching visual/document fingerprints)
+    const fp = nextEntry.visualMetadata?.fingerprint;
+    const dupIdx = working.findIndex((k) => {
+      if (k.supersededById) return false;
+      if (fp && k.visualMetadata?.fingerprint === fp) return true;
+      return computeEntrySimilarity(`${k.title} ${k.content}`, `${nextEntry.title} ${nextEntry.content}`) >= 0.84;
+    });
     if (dupIdx >= 0) {
       const existing = working[dupIdx];
+      const mergedContent =
+        fp && existing.visualMetadata?.fingerprint === fp && existing.content !== nextEntry.content
+          ? existing.content.includes(nextEntry.content)
+            ? existing.content
+            : `${existing.content}\n[Updated note]: ${nextEntry.content}`.slice(
+                0,
+                DEFAULT_MEMORY_STORAGE_LIMITS.maxContentChars
+              )
+          : existing.content;
+
       working[dupIdx] = {
         ...existing,
+        content: mergedContent,
         importance: Math.max(existing.importance ?? 5, nextEntry.importance ?? 5),
         confidence: Number(
           Math.max(existing.confidence ?? 0.8, nextEntry.confidence ?? 0.8).toFixed(2)
@@ -332,6 +355,14 @@ export function ingestMemoryCandidates(
         updatedAt: nowIso,
         outdated: false,
         tags: Array.from(new Set([...(existing.tags ?? []), ...(nextEntry.tags ?? [])])).slice(0, 12),
+        visualMetadata: nextEntry.visualMetadata
+          ? {
+              ...(existing.visualMetadata ?? nextEntry.visualMetadata),
+              ...nextEntry.visualMetadata,
+              ocrText:
+                nextEntry.visualMetadata.ocrText || existing.visualMetadata?.ocrText,
+            }
+          : existing.visualMetadata,
         factStatus:
           nextEntry.factStatus === 'confirmed-fact' || existing.factStatus === 'confirmed-fact'
             ? 'confirmed-fact'

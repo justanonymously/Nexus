@@ -274,6 +274,39 @@ export function migrateMemoryEntry(raw: unknown, index = 0, nowIso = new Date().
             typeof (r as { relation?: unknown }).relation === 'string'
         ) as MemoryEntry['relationships'])
       : undefined,
+    visualMetadata: (() => {
+      if (!obj.visualMetadata || typeof obj.visualMetadata !== 'object') return undefined;
+      const vm = obj.visualMetadata as Record<string, unknown>;
+      if (typeof vm.fingerprint !== 'string' || !vm.fingerprint.trim()) return undefined;
+      const ocrCheck =
+        typeof vm.ocrText === 'string' && vm.ocrText.trim()
+          ? filterSensitiveMemoryContent(vm.ocrText.trim().slice(0, 1200))
+          : null;
+      return {
+        sourceKind:
+          vm.sourceKind === 'camera' ||
+          vm.sourceKind === 'screenshot' ||
+          vm.sourceKind === 'gallery' ||
+          vm.sourceKind === 'document' ||
+          vm.sourceKind === 'comparison'
+            ? vm.sourceKind
+            : 'gallery',
+        mimeType: typeof vm.mimeType === 'string' ? vm.mimeType.slice(0, 80) : 'image/jpeg',
+        width: typeof vm.width === 'number' && Number.isFinite(vm.width) ? Math.round(vm.width) : undefined,
+        height: typeof vm.height === 'number' && Number.isFinite(vm.height) ? Math.round(vm.height) : undefined,
+        fingerprint: vm.fingerprint.trim().slice(0, 64),
+        ocrText: ocrCheck && !ocrCheck.blocked ? ocrCheck.text : undefined,
+        documentName:
+          typeof vm.documentName === 'string' && vm.documentName.trim()
+            ? vm.documentName.trim().slice(0, 120)
+            : undefined,
+        conversationId:
+          typeof vm.conversationId === 'string' && vm.conversationId.trim()
+            ? vm.conversationId.trim().slice(0, 100)
+            : undefined,
+        userConfirmed: Boolean(vm.userConfirmed),
+      };
+    })(),
     createdAt,
     updatedAt,
   };

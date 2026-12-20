@@ -11,10 +11,10 @@
  *   - Never exposes API keys or secret config values in public snapshots.
  */
 
-import { GeminiProvider } from './geminiProvider';
-import { createDefaultModelRegistry, ModelRegistry } from './modelRegistry';
-import { OpenAICompatibleProvider } from './openAICompatibleProvider';
-import { ProviderHealthService } from './providerHealthService';
+import { GeminiProvider } from './geminiProvider.ts';
+import { createDefaultModelRegistry, ModelRegistry } from './modelRegistry.ts';
+import { OpenAICompatibleProvider } from './openAICompatibleProvider.ts';
+import { ProviderHealthService } from './providerHealthService.ts';
 import {
   ProviderError,
   type AiProviderAdapter,
@@ -26,7 +26,7 @@ import {
   type ProviderId,
   type ProviderStreamEvent,
   type PublicProviderInfo,
-} from './providerTypes';
+} from './providerTypes.ts';
 
 export class ProviderManager {
   readonly registry: ModelRegistry;

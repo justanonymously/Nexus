@@ -27,6 +27,7 @@ class NexusAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        serviceStateListener?.invoke(true)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -34,16 +35,20 @@ class NexusAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isEmpty()) return
 
-        // Macro recording mode (ignores NEXUS itself)
+        // Macro recording mode (ignores NEXUS itself and never logs password fields)
         if (isRecordingMacro && pkg != packageName) {
             when (event.eventType) {
                 AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                     val node = event.source
                     val rect = Rect()
                     node?.getBoundsInScreen(rect)
-                    val text = event.text?.joinToString(" ")?.trim().orEmpty()
+                    val rawText = if (event.isPassword || node?.isPassword == true) {
+                        ""
+                    } else {
+                        event.text?.joinToString(" ")?.trim().orEmpty()
+                    }
                     val desc = event.contentDescription?.toString()?.trim().orEmpty()
-                    val label = text.ifEmpty { desc }
+                    val label = rawText.ifEmpty { desc }
                     val viewId = node?.viewIdResourceName.orEmpty()
 
                     val item = mapOf<String, Any>(
@@ -60,6 +65,9 @@ class NexusAccessibilityService : AccessibilityService() {
                     }
                 }
                 AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                    if (event.isPassword || event.source?.isPassword == true) {
+                        return
+                    }
                     val text = event.text?.joinToString("") ?: ""
                     if (text.isNotEmpty()) {
                         val item = mapOf<String, Any>(
@@ -147,6 +155,7 @@ class NexusAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         if (instance === this) {
             instance = null
+            serviceStateListener?.invoke(false)
         }
         return super.onUnbind(intent)
     }
@@ -155,6 +164,7 @@ class NexusAccessibilityService : AccessibilityService() {
         monitorDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         if (instance === this) {
             instance = null
+            serviceStateListener?.invoke(false)
         }
         super.onDestroy()
     }
@@ -248,7 +258,9 @@ class NexusAccessibilityService : AccessibilityService() {
             for (node in allNodes) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
-                val text = node.text?.toString()?.trim().orEmpty()
+                val isPwd = node.isPassword
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val text = if (isPwd && rawText.isNotEmpty()) "[REDACTED_PASSWORD]" else rawText
                 val desc = node.contentDescription?.toString()?.trim().orEmpty()
                 val viewId = node.viewIdResourceName.orEmpty()
                 val className = node.className?.toString().orEmpty()
@@ -264,6 +276,8 @@ class NexusAccessibilityService : AccessibilityService() {
                         put("contentDescription", desc.take(120))
                         put("className", className.substringAfterLast('.'))
                         put("viewId", viewId.substringAfterLast('/'))
+                        put("fullViewId", viewId)
+                        put("isPassword", isPwd)
                         put("isClickable", node.isClickable)
                         put("isEditable", node.isEditable)
                         put("isScrollable", node.isScrollable)
@@ -276,7 +290,7 @@ class NexusAccessibilityService : AccessibilityService() {
                         put("centerX", rect.centerX())
                         put("centerY", rect.centerY())
                     })
-                    if (hashParts.size < 16) {
+                    if (hashParts.size < 16 && !isPwd) {
                         val label = text.ifEmpty { desc }
                         if (label.isNotEmpty()) hashParts.add(label.take(32))
                     }
@@ -519,10 +533,111 @@ class NexusAccessibilityService : AccessibilityService() {
         @Volatile
         var screenMonitorListener: ((String) -> Unit)? = null
 
+        @Volatile
+        var serviceStateListener: ((Boolean) -> Unit)? = null
+
         private var lastMonitorEmitMs: Long = 0L
         private var lastMonitorHash: String = ""
 
         fun isRunning(): Boolean = instance != null
+
+        fun getStatusJson(): String {
+            val svc = instance
+            val root = svc?.getBestActiveRoot(preferForeign = true)
+            return JSONObject().apply {
+                put("connected", svc != null)
+                put("liveMonitorEnabled", liveMonitorEnabled)
+                put("isRecordingMacro", svc?.isRecordingMacro ?: false)
+                put("foregroundPackage", root?.packageName?.toString().orEmpty())
+                put("windowCount", try { svc?.windows?.size ?: 0 } catch (_: Exception) { 0 })
+                put("canPerformGestures", svc != null)
+                put("canRetrieveWindowContent", svc != null)
+            }.toString()
+        }
+
+        fun getForegroundContextJson(): String {
+            val svc = instance ?: return JSONObject()
+                .put("ok", false)
+                .put("error", "SERVICE_OFF")
+                .toString()
+            val root = svc.getBestActiveRoot(preferForeign = true)
+                ?: return JSONObject().put("ok", false).put("error", "NO_ACTIVE_WINDOW").toString()
+            val pkg = root.packageName?.toString().orEmpty()
+            val appLabel = try {
+                val ai = svc.packageManager.getApplicationInfo(pkg, 0)
+                svc.packageManager.getApplicationLabel(ai).toString()
+            } catch (_: Exception) {
+                pkg
+            }
+            val nodes = svc.collectAllNodes(preferForeign = true)
+            return JSONObject().apply {
+                put("ok", true)
+                put("packageName", pkg)
+                put("appLabel", appLabel)
+                put("nodeCount", nodes.size)
+                put("editableCount", nodes.count { it.isEditable && it.isVisibleToUser })
+                put("clickableCount", nodes.count { it.isClickable && it.isVisibleToUser })
+            }.toString()
+        }
+
+        fun findElementsJson(query: String): String {
+            val svc = instance ?: return "[]"
+            val q = query.trim().lowercase()
+            val arr = JSONArray()
+            var idx = 0
+            for (node in svc.collectAllNodes(preferForeign = true)) {
+                if (!node.isVisibleToUser) continue
+                val txt = if (node.isPassword) "" else node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val vid = node.viewIdResourceName.orEmpty()
+                val matches = q.isEmpty() ||
+                    txt.lowercase().contains(q) ||
+                    desc.lowercase().contains(q) ||
+                    vid.lowercase().contains(q)
+                if (!matches) continue
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                arr.put(JSONObject().apply {
+                    put("index", idx++)
+                    put("text", txt.take(100))
+                    put("contentDescription", desc.take(100))
+                    put("viewId", vid)
+                    put("isClickable", node.isClickable)
+                    put("isEditable", node.isEditable)
+                    put("isEnabled", node.isEnabled)
+                    put("centerX", rect.centerX())
+                    put("centerY", rect.centerY())
+                })
+                if (arr.length() >= 40) break
+            }
+            return arr.toString()
+        }
+
+        fun clickElementById(viewId: String): Boolean {
+            val svc = instance ?: return false
+            val q = viewId.trim().lowercase()
+            if (q.isEmpty()) return false
+            val target = svc.collectAllNodes(preferForeign = true).firstOrNull { node ->
+                val vid = node.viewIdResourceName?.lowercase().orEmpty()
+                vid == q || vid.endsWith("/$q")
+            } ?: return false
+            return svc.clickSelfOrParent(target)
+        }
+
+        fun setTextByElement(viewId: String, text: String, submit: Boolean): Boolean {
+            val svc = instance ?: return false
+            val q = viewId.trim().lowercase()
+            val nodes = svc.collectAllNodes(preferForeign = true)
+            val target = if (q.isEmpty()) {
+                svc.findEditableTarget(nodes)
+            } else {
+                nodes.firstOrNull { node ->
+                    val vid = node.viewIdResourceName?.lowercase().orEmpty()
+                    node.isEditable && (vid == q || vid.endsWith("/$q"))
+                }
+            } ?: return false
+            return svc.applyTextAndSubmit(target, text, submit)
+        }
 
         fun setLiveMonitorActive(enabled: Boolean): Boolean {
             if (enabled && instance == null) return false
@@ -669,6 +784,7 @@ class NexusAccessibilityService : AccessibilityService() {
             val items = mutableListOf<String>()
             val seen = HashSet<String>()
             for (node in service.collectAllNodes()) {
+                if (node.isPassword) continue
                 val txt = node.text?.toString()?.trim().orEmpty()
                 val desc = node.contentDescription?.toString()?.trim().orEmpty()
                 val label = txt.ifEmpty { desc }

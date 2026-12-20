@@ -54,6 +54,7 @@ export type ThinkingLevelPreset = 'low' | 'medium' | 'high';
 export type VoiceProfilePreset = 'jarvis-male' | 'synthetic-robotic' | 'custom';
 export type TtsEngineMode = 'gemini-male' | 'device-tts';
 export type GeminiMaleVoice = 'Charon' | 'Fenrir' | 'Puck';
+export type VoiceLanguageMode = 'auto' | 'en-US' | 'en-IN' | 'hi-IN';
 
 export interface NexusSettings {
   schemaVersion?: number;
@@ -94,12 +95,19 @@ export interface NexusSettings {
   voiceProfile: VoiceProfilePreset;
   selectedVoiceURI: string;
   speechLanguage: string;
+  voiceLanguageMode: VoiceLanguageMode;
+  voiceListeningMode: 'manual' | 'auto';
+  voiceSilenceMs: number;
+  voiceVadSensitivity: number;
   ttsRate: number;
   ttsPitch: number;
+  ttsVolume: number;
   autoSpeakResponses: boolean;
   wakeWordEnabled: boolean;
   wakeWordPhrase: string;
   continuousVoiceMode: boolean;
+  foregroundVoiceSessionEnabled: boolean;
+  voiceConsentAccepted: boolean;
   requireConfirmationForActions: boolean;
   shareMemoryWithAI: boolean;
   autoLearnMemories: boolean;
@@ -138,6 +146,10 @@ export interface SystemStatusResponse {
   geminiKeyConfigured: boolean;
   aiEndpointReady: boolean;
   aiStageNote: string;
+  authRequired?: boolean;
+  authConfigured?: boolean;
+  authNeedsClaim?: boolean;
+  authMode?: 'env-key' | 'claimed-passphrase' | 'unclaimed';
   timestamp: string;
 }
 
@@ -221,6 +233,18 @@ export interface MemoryRelationship {
   updatedAt: string;
 }
 
+export interface VisualMemoryMetadata {
+  sourceKind: 'camera' | 'screenshot' | 'gallery' | 'document' | 'comparison';
+  mimeType: string;
+  width?: number;
+  height?: number;
+  fingerprint: string;
+  ocrText?: string;
+  documentName?: string;
+  conversationId?: string;
+  userConfirmed: boolean;
+}
+
 export interface MemoryEntry {
   id: string;
   title: string;
@@ -249,6 +273,8 @@ export interface MemoryEntry {
   lastAccessedAt?: string;
   redacted?: boolean;
   relationships?: MemoryRelationship[];
+  // Phase 5.0 optional visual/document reference metadata (no raw base64 stored)
+  visualMetadata?: VisualMemoryMetadata;
   createdAt: string;
   updatedAt: string;
 }

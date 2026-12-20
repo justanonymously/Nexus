@@ -1,4 +1,4 @@
-import type { GeminiModelId } from '../../core/types';
+import type { GeminiModelId } from '../../core/types.ts';
 
 export interface ModelMetricRecord {
   model: GeminiModelId;
@@ -104,9 +104,10 @@ export function resolveModelForTask(
 ): { model: GeminiModelId; fallback: GeminiModelId; rule: ModelRoutingRule } {
   const rules = loadRoutingRules();
   const rule = rules.find((r) => r.taskType === taskType) ?? DEFAULT_ROUTING_RULES[0];
-  const primary = override && (override === 'gemini-3.5-flash-lite' || override === 'gemini-4-hydrogen')
-    ? rule.model // routing rule governs per-task preference
-    : rule.model;
+  const primary: GeminiModelId =
+    override === 'gemini-3.5-flash-lite' || override === 'gemini-4-hydrogen'
+      ? override
+      : rule.model;
   return {
     model: primary,
     fallback: primary === 'gemini-3.5-flash-lite' ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite',

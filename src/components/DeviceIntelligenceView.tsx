@@ -27,6 +27,7 @@ import {
   type PermissionMonitorItem,
 } from '../modules/device/deviceIntelligenceService';
 import { recordTimelineEvent } from '../modules/timeline/timelineStore';
+import { NativeAndroidHubPanel } from './NativeAndroidHubPanel';
 
 const REFRESH_INTERVAL_MS = 30_000;
 
@@ -497,6 +498,8 @@ export const DeviceIntelligenceView: React.FC = () => {
           NEXUS never claims a permission is granted without re-checking the OS after you return. Values marked &ldquo;Not exposed&rdquo; or &ldquo;UNSUPPORTED&rdquo; are never fabricated.
         </p>
       </div>
+
+      <NativeAndroidHubPanel />
     </div>
   );
 };

@@ -256,44 +256,76 @@ export function executeHardwareSkill(
   switch (action) {
     case 'torch_toggle': {
       const ok = toggleNativeTorch();
-      return { success: ok, message: 'Flashlight toggled.' };
+      return {
+        success: ok,
+        message: ok ? 'Flashlight toggled (verified).' : 'Flashlight toggle failed or requires Android APK.',
+      };
     }
     case 'torch_on': {
       const ok = setNativeTorch(true);
-      return { success: ok, message: 'Flashlight turned ON.' };
+      return {
+        success: ok,
+        message: ok ? 'Flashlight turned ON (verified).' : 'Could not turn ON flashlight (requires Android APK).',
+      };
     }
     case 'torch_off': {
       const ok = setNativeTorch(false);
-      return { success: ok, message: 'Flashlight turned OFF.' };
+      return {
+        success: ok,
+        message: ok ? 'Flashlight turned OFF (verified).' : 'Could not turn OFF flashlight (requires Android APK).',
+      };
     }
     case 'volume_up': {
       const lvl = adjustNativeVolume('media', 1);
-      return { success: lvl >= 0, message: 'Media volume raised.' };
+      return {
+        success: lvl >= 0,
+        message: lvl >= 0 ? `Media volume raised to ${lvl}%.` : 'Volume control requires native Android APK.',
+      };
     }
     case 'volume_down': {
       const lvl = adjustNativeVolume('media', -1);
-      return { success: lvl >= 0, message: 'Media volume lowered.' };
+      return {
+        success: lvl >= 0,
+        message: lvl >= 0 ? `Media volume lowered to ${lvl}%.` : 'Volume control requires native Android APK.',
+      };
     }
     case 'mute': {
       const ok = setNativeMute(true);
-      return { success: ok, message: 'Device muted.' };
+      return {
+        success: ok,
+        message: ok ? 'Device muted.' : 'Mute failed or requires native Android APK.',
+      };
     }
     case 'unmute': {
       const ok = setNativeMute(false);
-      return { success: ok, message: 'Device unmuted.' };
+      return {
+        success: ok,
+        message: ok ? 'Device unmuted.' : 'Unmute failed or requires native Android APK.',
+      };
     }
     case 'brightness': {
       const pct = Math.min(Math.max(value ?? 50, 0), 100);
       const ok = setNativeBrightness(pct);
-      return { success: ok, message: `Brightness adjusted to ${pct}%.` };
+      return {
+        success: ok,
+        message: ok
+          ? `Brightness adjusted to ${pct}% (verified).`
+          : 'Brightness adjustment failed or requires Modify System Settings permission.',
+      };
     }
     case 'wifi': {
       const ok = openNativeSystemSettings('wifi');
-      return { success: ok, message: 'Opened Wi-Fi settings.' };
+      return {
+        success: ok,
+        message: ok ? 'Opened Wi-Fi settings.' : 'Opening Wi-Fi settings requires native Android APK.',
+      };
     }
     case 'bluetooth': {
       const ok = openNativeSystemSettings('bluetooth');
-      return { success: ok, message: 'Opened Bluetooth settings.' };
+      return {
+        success: ok,
+        message: ok ? 'Opened Bluetooth settings.' : 'Opening Bluetooth settings requires native Android APK.',
+      };
     }
   }
 }

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { AppControlView } from './components/AppControlView';
 import { AppLockModal } from './components/AppLockModal';
+import { BackendAuthModal } from './components/BackendAuthModal';
 import { BrainDumpModal } from './components/BrainDumpModal';
 import { CodeBlackOverlay } from './components/CodeBlackOverlay';
 import { ControlHubView } from './components/ControlHubView';
@@ -43,6 +44,7 @@ import {
   probePermissions,
 } from './core/diagnostics';
 import {
+  apiUrl,
   cancelNativeAlarm,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
@@ -61,6 +63,15 @@ import {
   subscribeNativeEvents,
   type BridgeErrorEvent,
 } from './core/nativeBridge';
+import {
+  getApiAuthHeaders,
+  getBackendAuthSnapshot,
+  handleBackendUnauthorized,
+  refreshBackendAuthStatus,
+  subscribeBackendAuth,
+  type BackendAuthSnapshot,
+} from './core/apiAuth';
+import { attachNativeEventTimelineObserver } from './modules/native/nativeCommandLayer';
 import {
   applyThemeVariables,
   loadSettings,
@@ -95,6 +106,7 @@ import type {
   SystemStatusResponse,
 } from './core/types';
 import { streamGeminiChat } from './modules/ai/aiService';
+import { analyzeMultimodalWithNexus } from './modules/vision/visionService';
 import { loadUserRoutingPreferences } from './modules/ai/router/routingPreferencesStore';
 import {
   buildProfileContextString,
@@ -124,18 +136,32 @@ import { createMacro } from './modules/automation/macroService';
 import {
   detectSensitiveAction,
   evaluateTrustDecision,
+  isAppLockConfigured,
   loadAppLockSettings,
+  migrateLegacyAppLockIfNeeded,
   recordAuditLog,
+  type AppLockSettings,
   type PendingCriticalAction,
 } from './modules/safety/safetyGuardrails';
 import { isWithinQuietHours, resolveModelForTask } from './modules/ai/modelManager';
 import { recordTimelineEvent } from './modules/timeline/timelineStore';
 import {
   applyRevisedPlanToStore,
-  createIntelligentTaskPlan,
   getActiveTaskPlan,
+  getDefaultPlannerContext,
   setActiveTaskPlanId,
 } from './modules/planner/taskPlannerService';
+import { intelligenceCore } from './modules/intelligence/intelligenceCore';
+import {
+  recoverInterruptedAutonomousTasks,
+  suspendActiveTasksForBackground,
+} from './modules/autonomous/autonomousAgentManager';
+import { registerBackgroundLifecycleHandlers } from './modules/autonomous/backgroundAgentBridge';
+import type {
+  ModelExecutionPort,
+  RoutingComplexity,
+} from './modules/intelligence/intelligenceTypes';
+import type { RoutingCategory } from './modules/ai/router/routingTypes';
 import type { TaskPlan } from './modules/planner/taskPlannerTypes';
 import {
   cancelExecution,
@@ -150,7 +176,6 @@ import {
 import type { ExecutionRunSnapshot } from './modules/planner/executionTypes';
 import {
   appendConversationMessage,
-  buildModelHistory,
   clearAllConversations,
   createConversationSession,
   deleteConversationSession,
@@ -203,12 +228,27 @@ import {
 } from './modules/schedules/scheduleService';
 import {
   getCurrentVoiceEnergy,
+  getVoicePlaybackState,
+  isSpeechRecognitionSupported,
+  pauseSpeaking,
+  resumeSpeaking,
   speakText,
   startPushToTalk,
   stopSpeaking,
+  subscribeVoicePlaybackState,
   unlockAudioPlayback,
   type PushToTalkSession,
+  type VoicePlaybackSnapshot,
 } from './modules/voice/voiceService';
+import {
+  resolveResponseVoiceLocale,
+  resolveSpeechLocale,
+} from './modules/voice/voiceLanguage';
+import { analyzeVoiceTurn } from './modules/voice/voiceCommandEngine';
+import {
+  voiceSessionManager,
+  type VoiceSessionSnapshot,
+} from './modules/voice/voiceSessionManager';
 
 type SecondaryView = 'schedules' | 'vision' | 'appcontrol' | 'console' | 'studio' | 'hub' | null;
 
@@ -275,12 +315,10 @@ export default function App() {
   const [settings, setSettings] = useState<NexusSettings>(() => loadSettings());
   const [savedBackgrounds, setSavedBackgrounds] = useState<SavedBackgroundPhoto[]>([]);
 
-  // App Lock on open
-  const [isUnlocked, setIsUnlocked] = useState<boolean>(() => {
-    const lock = loadAppLockSettings();
-    return !(lock.enabled && lock.pin.length >= 4);
-  });
-  const lockSettings = loadAppLockSettings();
+  // App Lock on open & resume
+  const [lockSettings, setLockSettings] = useState<AppLockSettings>(() => loadAppLockSettings());
+  const [isUnlocked, setIsUnlocked] = useState<boolean>(() => !isAppLockConfigured(loadAppLockSettings()));
+  const [backendAuth, setBackendAuth] = useState<BackendAuthSnapshot>(() => getBackendAuthSnapshot());
 
   // Safety Confirmation Modal
   const [pendingSafetyAction, setPendingSafetyAction] = useState<PendingCriticalAction | null>(null);
@@ -306,6 +344,60 @@ export default function App() {
   });
 
   useEffect(() => {
+    recoverInterruptedAutonomousTasks();
+    const unsubLifecycle = registerBackgroundLifecycleHandlers({
+      onBeforeSuspend: () => {
+        suspendActiveTasksForBackground();
+      },
+      onForegroundResume: () => {
+        recoverInterruptedAutonomousTasks();
+      },
+    });
+    const unsubNativeTimeline = attachNativeEventTimelineObserver();
+
+    // Migrate legacy plaintext PINs safely without locking out user & refresh backend auth status
+    void migrateLegacyAppLockIfNeeded().then(({ settings: migratedLock }) => {
+      setLockSettings(migratedLock);
+    });
+    void refreshBackendAuthStatus();
+    const unsubBackendAuth = subscribeBackendAuth(setBackendAuth);
+    const handleAppLockUpdated = () => {
+      setLockSettings(loadAppLockSettings());
+    };
+    window.addEventListener('nexus-applock-updated', handleAppLockUpdated);
+
+    const lockIfRequiredOnResume = () => {
+      const latest = loadAppLockSettings();
+      if (latest.requireOnResume && isAppLockConfigured(latest)) {
+        setIsUnlocked(false);
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        lockIfRequiredOnResume();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const unsubNativeLockLifecycle = subscribeNativeEvents((eventType, data) => {
+      if (
+        eventType === 'app_lifecycle' &&
+        (data.state === 'paused' || data.state === 'background')
+      ) {
+        lockIfRequiredOnResume();
+      }
+    });
+
+    return () => {
+      unsubLifecycle();
+      unsubNativeTimeline();
+      unsubBackendAuth();
+      window.removeEventListener('nexus-applock-updated', handleAppLockUpdated);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unsubNativeLockLifecycle();
+    };
+  }, []);
+
+  useEffect(() => {
     return subscribeExecutionRuns((runs) => {
       setActiveExecutionRun((prev) => {
         const planId = activeTaskPlan?.id ?? prev?.planId;
@@ -320,13 +412,22 @@ export default function App() {
     getActivityStatsSnapshot(7)
   );
 
-  // Voice Controls State
+  // Voice Controls State (Phase 4.9)
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [lastAssistantReply, setLastAssistantReply] = useState<string | null>(null);
+  const [voicePlayback, setVoicePlayback] = useState<VoicePlaybackSnapshot>(() =>
+    getVoicePlaybackState()
+  );
+  const [voiceSession, setVoiceSession] = useState<VoiceSessionSnapshot>(() =>
+    voiceSessionManager.getSnapshot()
+  );
   const pttSessionRef = useRef<PushToTalkSession | null>(null);
+  const autoRearmTimerRef = useRef<number | null>(null);
+  const lastInputSourceRef = useRef<'text' | 'voice'>('text');
+  const handleToggleMicRef = useRef<() => void>(() => {});
 
   // Stage 4: Shortcuts
   const [customShortcuts, setCustomShortcuts] = useState<AppShortcut[]>(() =>
@@ -615,6 +716,74 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isListening, isSpeaking]);
 
+  // Phase 4.9: Voice playback & session orchestration + lifecycle cleanup
+  useEffect(() => {
+    const unsubPlayback = subscribeVoicePlaybackState((snap) => {
+      setVoicePlayback(snap);
+      setIsSpeaking(snap.status === 'speaking' || snap.status === 'loading');
+    });
+    const unsubSession = voiceSessionManager.subscribe(setVoiceSession);
+
+    const onVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        if (autoRearmTimerRef.current) {
+          window.clearTimeout(autoRearmTimerRef.current);
+          autoRearmTimerRef.current = null;
+        }
+        voiceSessionManager.handleLifecyclePause();
+        if (!voiceSessionManager.getSnapshot().listening) {
+          pttSessionRef.current = null;
+          setIsListening(false);
+          setInterimTranscript('');
+        }
+      }
+    };
+    const onPageHide = () => {
+      if (autoRearmTimerRef.current) {
+        window.clearTimeout(autoRearmTimerRef.current);
+        autoRearmTimerRef.current = null;
+      }
+      voiceSessionManager.handleLifecyclePause();
+      if (!voiceSessionManager.getSnapshot().listening) {
+        pttSessionRef.current = null;
+        setIsListening(false);
+        setInterimTranscript('');
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityOrHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      if (autoRearmTimerRef.current) {
+        window.clearTimeout(autoRearmTimerRef.current);
+        autoRearmTimerRef.current = null;
+      }
+      document.removeEventListener('visibilitychange', onVisibilityOrHide);
+      window.removeEventListener('pagehide', onPageHide);
+      unsubPlayback();
+      unsubSession();
+      voiceSessionManager.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    voiceSessionManager.setConsentGranted(Boolean(settings.voiceConsentAccepted));
+    voiceSessionManager.setAutoRearmArmed(
+      Boolean(settings.voiceConsentAccepted && settings.continuousVoiceMode)
+    );
+    voiceSessionManager.setForegroundSessionActive(
+      Boolean(
+        settings.voiceConsentAccepted &&
+          settings.continuousVoiceMode &&
+          settings.foregroundVoiceSessionEnabled
+      )
+    );
+  }, [
+    settings.voiceConsentAccepted,
+    settings.continuousVoiceMode,
+    settings.foregroundVoiceSessionEnabled,
+  ]);
+
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [activeNav, secondaryView]);
@@ -885,7 +1054,20 @@ export default function App() {
   };
 
   const handleUpdateSettings = (partial: Partial<NexusSettings>) => {
-    setSettings((prev) => ({ ...prev, ...partial }));
+    setSettings((prev) => {
+      const next = { ...prev, ...partial };
+      if ('voiceListeningMode' in partial && !('continuousVoiceMode' in partial)) {
+        next.continuousVoiceMode = partial.voiceListeningMode === 'auto';
+      } else if ('continuousVoiceMode' in partial && !('voiceListeningMode' in partial)) {
+        next.voiceListeningMode = partial.continuousVoiceMode ? 'auto' : 'manual';
+      }
+      if (partial.voiceConsentAccepted === false) {
+        next.foregroundVoiceSessionEnabled = false;
+        next.continuousVoiceMode = false;
+        next.voiceListeningMode = 'manual';
+      }
+      return next;
+    });
     appendLog('info', 'Settings', `Updated ${Object.keys(partial).join(', ')}.`);
   };
 
@@ -1110,13 +1292,28 @@ export default function App() {
   const speakConfirmation = useCallback(
     (text: string) => {
       setLastAssistantReply(text);
+      const sessionSnap = voiceSessionManager.getSnapshot();
+      if (lastInputSourceRef.current === 'voice') {
+        voiceSessionManager.recordTurn({
+          role: 'assistant',
+          text,
+          language: sessionSnap.detectedLanguage,
+          backend: 'tts',
+        });
+      }
       if (!settings.autoSpeakResponses) return;
       unlockAudioPlayback();
+      const targetLocale = resolveResponseVoiceLocale(
+        settings.voiceLanguageMode ?? 'auto',
+        text,
+        sessionSnap.detectedLanguage
+      );
       speakText({
         text,
-        language: settings.speechLanguage,
+        language: targetLocale || settings.speechLanguage,
         rate: settings.ttsRate,
         pitch: settings.ttsPitch,
+        volume: settings.ttsVolume ?? 1.0,
         ttsEngine: settings.ttsEngine,
         geminiVoice: settings.geminiVoice,
         voiceProfile: settings.voiceProfile,
@@ -1129,6 +1326,20 @@ export default function App() {
         onEnd: () => {
           setIsSpeaking(false);
           setCoreState((prev) => (prev === 'speaking' ? 'idle' : prev));
+          if (
+            lastInputSourceRef.current === 'voice' &&
+            voiceSessionManager.canAutoRearmAfterSpeech()
+          ) {
+            if (autoRearmTimerRef.current) {
+              window.clearTimeout(autoRearmTimerRef.current);
+            }
+            autoRearmTimerRef.current = window.setTimeout(() => {
+              autoRearmTimerRef.current = null;
+              if (voiceSessionManager.canAutoRearmAfterSpeech()) {
+                handleToggleMicRef.current();
+              }
+            }, 280);
+          }
         },
         onError: () => {
           setIsSpeaking(false);
@@ -1171,6 +1382,7 @@ export default function App() {
       const cmd = raw.trim();
       if (!cmd) return;
       const inputSource = opts?.source ?? 'text';
+      lastInputSourceRef.current = inputSource;
 
       const lower = cmd.toLowerCase();
       const cmdStart = Date.now();
@@ -1418,9 +1630,6 @@ export default function App() {
       let routingCategory = 'general-conversation';
       let routingMode = 'auto';
 
-      // Build multi-turn history from persisted transcript BEFORE adding placeholder reply
-      const historyForModel = buildModelHistory(convMessagesRef.current, 10);
-      const messageForModel = resolution.contextualMessage || cmd;
       const routingPrefs = loadUserRoutingPreferences();
 
       // Create ONE assistant placeholder message that receives progressive SSE deltas
@@ -1456,63 +1665,136 @@ export default function App() {
         }
       };
 
-      // Phase 4.5: Query-aware memory retrieval (strictly informational, zero tool authorization)
-      const retrieval = settings.shareMemoryWithAI
-        ? retrieveMemoriesForTask(memories, {
-            query: cmd,
-            conversationId: activeSession.id,
-            limit: 8,
-          })
-        : null;
+      const modelPort: ModelExecutionPort = {
+        async previewRoute(previewParams) {
+          const resp = await fetch(apiUrl('/api/ai/routing/preview'), {
+            method: 'POST',
+            headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              message: previewParams.message,
+              history: previewParams.history,
+              stream: previewParams.stream,
+              hasImage: previewParams.hasImage,
+              hasDocument: previewParams.hasDocument,
+              categoryHint: previewParams.categoryHint,
+              preferences: previewParams.preferences,
+            }),
+          });
+          if (!resp.ok) {
+            if (resp.status === 401) {
+              handleBackendUnauthorized('AUTH_REQUIRED');
+            }
+            throw new Error(`Routing preview HTTP ${resp.status}`);
+          }
+          const payload = (await resp.json()) as {
+            decision: {
+              selected: {
+                provider: string;
+                modelId: string;
+                reason: string;
+              };
+              mode: string;
+              classification: {
+                category: RoutingCategory;
+                complexity: RoutingComplexity;
+              };
+            };
+          };
+          return {
+            category: payload.decision.classification.category,
+            complexity: payload.decision.classification.complexity,
+            provider: payload.decision.selected.provider,
+            modelId: payload.decision.selected.modelId,
+            mode: payload.decision.mode,
+            reason: payload.decision.selected.reason,
+          };
+        },
+        async runChat(chatParams) {
+          const res = await streamGeminiChat({
+            message: chatParams.message,
+            model: chatParams.model,
+            thinkingLevel: settings.thinkingLevel,
+            previousInteractionId: chatParams.previousInteractionId,
+            recentHistory: chatParams.history,
+            memoryContext: chatParams.memoryContext,
+            memorySignal: chatParams.memorySignal,
+            personaContext: buildProfileContextString(nexusProfile),
+            assistantName: settings.assistantName,
+            personalityTone: settings.personalityTone,
+            responseVerbosity: settings.responseVerbosity,
+            customInstructions: settings.customInstructions,
+            clientRequestId: chatParams.clientRequestId,
+            routingPreferences: chatParams.routingPreferences,
+            signal: chatParams.signal,
+            onDelta: (chunk) => {
+              chatParams.onDelta?.(chunk);
+            },
+            onMeta: chatParams.onMeta,
+            onRouting: chatParams.onRouting,
+          });
+          return res;
+        },
+        async runMultimodal(mmParams) {
+          const resp = await analyzeMultimodalWithNexus({
+            prompt: mmParams.message,
+            images: mmParams.images,
+            documents: mmParams.documents,
+            mode: mmParams.mode,
+            ocrLanguage: mmParams.ocrLanguage,
+            model: mmParams.model,
+            recentHistory: mmParams.history,
+            memoryContext: mmParams.memoryContext,
+            routingPreferences: mmParams.routingPreferences,
+            clientRequestId: mmParams.clientRequestId,
+            signal: mmParams.signal,
+          });
+          return {
+            interactionId: resp.interactionId,
+            fullText: resp.text,
+            provider: resp.provider,
+            model: resp.model,
+            routing: resp.routing,
+            structured: resp.structured,
+          };
+        },
+      };
 
       try {
-        // Backend ModelRouter handles classification, capability matching, retries,
-        // circuit breaking, and pre-delta provider fallback across Gemini + Groq.
-        const result = await streamGeminiChat({
-          message: messageForModel,
-          model: routed.model,
-          thinkingLevel: settings.thinkingLevel,
+        const orchResult = await intelligenceCore.orchestrate({
+          userInput: cmd,
+          conversationId: activeSession.id,
+          messages: convMessagesRef.current,
+          pendingState: activeSession.pendingState,
+          pendingExecutionApproval: pendingExecApproval,
+          pendingSafetyAction: pendingSafetyAction
+            ? { id: pendingSafetyAction.id, title: pendingSafetyAction.title }
+            : null,
           previousInteractionId: activeSession.interactionId,
-          recentHistory: historyForModel,
-          memoryContext: retrieval ? retrieval.promptLines : [],
-          memorySignal: retrieval
-            ? {
-                matchCount: retrieval.contextSignal.matchCount,
-                estimatedTokens: retrieval.contextSignal.estimatedTokens,
-                projectMatched: retrieval.contextSignal.projectMatched,
-              }
-            : undefined,
-          personaContext: buildProfileContextString(nexusProfile),
-          assistantName: settings.assistantName,
-          personalityTone: settings.personalityTone,
-          responseVerbosity: settings.responseVerbosity,
-          customInstructions: settings.customInstructions,
-          clientRequestId: opts?.clientRequestId,
+          memories,
+          shareMemoryWithAI: settings.shareMemoryWithAI,
+          selectedModel: routed.model,
           routingPreferences: routingPrefs,
+          plannerContext: getDefaultPlannerContext({
+            serverOnline: serverHealth.status === 'online',
+          }),
+          allowExecution: false,
+          clientRequestId: opts?.clientRequestId,
           signal: controller.signal,
+          modelPort,
           onDelta: applyDelta,
-          onMeta: (meta) => {
-            if (meta.model) usedModel = meta.model;
-            if (meta.provider) usedProvider = meta.provider;
-          },
-          onRouting: (r) => {
-            usedModel = r.modelId || usedModel;
-            usedProvider = r.provider || usedProvider;
-            usedFallback = Boolean(r.fallbackUsed);
-            routingCategory = r.category || routingCategory;
-            routingMode = r.mode || routingMode;
-          },
         });
 
-        if (result.model) usedModel = result.model;
-        if (result.provider) usedProvider = result.provider;
-        if (result.routing) {
-          usedFallback = Boolean(result.routing.fallbackUsed);
-          routingCategory = result.routing.category;
-          routingMode = result.routing.mode;
+        if (orchResult.plan) {
+          setActiveTaskPlan(orchResult.plan);
         }
 
-        const reply = result.fullText.trim() || accumulatedText.trim() || 'Done.';
+        if (orchResult.decision.modelId) usedModel = orchResult.decision.modelId;
+        if (orchResult.decision.provider) usedProvider = orchResult.decision.provider;
+        usedFallback = Boolean(orchResult.decision.fallbackUsed);
+        routingCategory = orchResult.decision.intentCategory || routingCategory;
+        routingMode = orchResult.decision.routingMode || routingMode;
+
+        const reply = orchResult.finalText.trim() || accumulatedText.trim() || 'Done.';
         const pendingNext = detectAssistantPendingQuestion(reply);
 
         // Update EXISTING assistant message (never create a duplicate!)
@@ -1550,7 +1832,7 @@ export default function App() {
           )
         );
         const updatedSession = await updateSessionMeta(activeSession.id, {
-          interactionId: result.interactionId || activeSession.interactionId,
+          interactionId: orchResult.interactionId || activeSession.interactionId,
           pendingState: pendingNext,
         });
         if (updatedSession) setConvSession(updatedSession);
@@ -1565,16 +1847,18 @@ export default function App() {
             ? `AI response (${usedProvider}:${usedModel}, fallback)`
             : `AI response (${usedProvider}:${usedModel})`,
           summary: reply.slice(0, 240),
-          source: 'ModelRouter',
+          source: 'IntelligenceCore',
           durationMs: Date.now() - cmdStart,
           metadata: {
             provider: usedProvider,
             model: usedModel,
             category: routingCategory,
             routingMode,
+            workflow: orchResult.decision.workflow,
+            verificationStatus: orchResult.state.verification.status,
+            confidence: orchResult.state.verification.confidence,
             usedFallback,
-            historyTurns: historyForModel.length,
-            memoryContextCount: retrieval ? retrieval.contextSignal.matchCount : 0,
+            memoryContextCount: orchResult.state.retrievalSummary.matchCount,
             conversationId: activeSession.id,
           },
         });
@@ -1845,26 +2129,73 @@ export default function App() {
   );
 
   const handleToggleMic = useCallback(() => {
+    if (autoRearmTimerRef.current) {
+      window.clearTimeout(autoRearmTimerRef.current);
+      autoRearmTimerRef.current = null;
+    }
+
     if (isListening && pttSessionRef.current) {
+      voiceSessionManager.setAutoRearmArmed(false);
       pttSessionRef.current.stop();
       pttSessionRef.current = null;
       setIsListening(false);
       setInterimTranscript('');
+      voiceSessionManager.setPartialTranscript('');
       setCoreState('idle');
+      return;
+    }
+
+    if (!settings.voiceConsentAccepted) {
+      const consentMsg =
+        'Microphone access requires your explicit consent. Click "Allow Voice Access" in the Voice panel.';
+      voiceSessionManager.setError({
+        code: 'consent-required',
+        message: consentMsg,
+        isPermissionError: false,
+      });
+      setLastAssistantReply(consentMsg);
+      appendLog('info', 'VoiceConsent', consentMsg);
       return;
     }
 
     stopSpeaking();
     unlockAudioPlayback();
     setInterimTranscript('');
+    voiceSessionManager.setPartialTranscript('');
+    voiceSessionManager.setError(null);
+    voiceSessionManager.setAutoRearmArmed(Boolean(settings.continuousVoiceMode));
+    voiceSessionManager.setForegroundSessionActive(
+      Boolean(settings.continuousVoiceMode && settings.foregroundVoiceSessionEnabled)
+    );
     setIsListening(true);
     setCoreState('listening');
 
+    const locale = resolveSpeechLocale(
+      settings.voiceLanguageMode ?? 'auto',
+      settings.speechLanguage
+    );
+
     const session = startPushToTalk({
-      language: settings.speechLanguage,
-      onInterim: (text) => setInterimTranscript(text),
-      onFinal: (text) => {
+      language: locale,
+      silenceMs: settings.voiceSilenceMs ?? 1500,
+      vadSensitivity: settings.voiceVadSensitivity ?? 0.45,
+      foregroundSession: Boolean(
+        settings.continuousVoiceMode && settings.foregroundVoiceSessionEnabled
+      ),
+      preventDuplicate: true,
+      onVoiceLevel: (lvl) => {
+        setVoiceLevel(lvl);
+      },
+      onInterim: (text, meta) => {
+        setInterimTranscript(text);
+        voiceSessionManager.setPartialTranscript(text);
+        if (meta?.detectedLanguage) {
+          voiceSessionManager.setDetectedLanguage(meta.detectedLanguage);
+        }
+      },
+      onFinal: (text, meta) => {
         setInterimTranscript('');
+        voiceSessionManager.setPartialTranscript('');
         setIsListening(false);
         pttSessionRef.current = null;
         const clean = text.trim();
@@ -1872,23 +2203,86 @@ export default function App() {
           setCoreState('idle');
           return;
         }
+
+        let effectiveText = clean;
         if (settings.wakeWordEnabled && settings.continuousVoiceMode) {
           const phrase = settings.wakeWordPhrase.trim().toLowerCase();
           if (phrase && !clean.toLowerCase().includes(phrase)) {
             setCoreState('idle');
             return;
           }
-          const stripped = clean.toLowerCase().replace(phrase, '').trim();
-          if (stripped) handleQuickCommand(stripped, { source: 'voice' });
-          else setCoreState('idle');
+          effectiveText = clean.toLowerCase().replace(phrase, '').trim();
+          if (!effectiveText) {
+            setCoreState('idle');
+            return;
+          }
+        }
+
+        lastInputSourceRef.current = 'voice';
+        const analyzed = analyzeVoiceTurn(effectiveText, {
+          currentLanguageMode: settings.voiceLanguageMode ?? 'auto',
+        });
+        voiceSessionManager.setDetectedLanguage(
+          meta?.detectedLanguage ?? analyzed.detectedLanguage
+        );
+        voiceSessionManager.recordTurn({
+          role: 'user',
+          text: effectiveText,
+          language: analyzed.detectedLanguage,
+          intentKind: analyzed.kind,
+          backend:
+            voiceSessionManager.getSnapshot().capabilities.asrBackend === 'native-android'
+              ? 'native-android'
+              : 'web-speech',
+        });
+
+        if (analyzed.kind === 'voice-control') {
+          switch (analyzed.voiceControlAction) {
+            case 'stop-speaking':
+              stopSpeaking();
+              setIsSpeaking(false);
+              setCoreState('idle');
+              break;
+            case 'pause-speaking':
+              pauseSpeaking();
+              break;
+            case 'resume-speaking':
+              resumeSpeaking();
+              break;
+            case 'stop-listening':
+              voiceSessionManager.setAutoRearmArmed(false);
+              stopSpeaking();
+              setCoreState('idle');
+              break;
+            case 'switch-language':
+              if (analyzed.targetLanguageMode) {
+                handleUpdateSettings({ voiceLanguageMode: analyzed.targetLanguageMode });
+                speakConfirmation(
+                  `Voice language switched to ${analyzed.targetLanguageMode}.`
+                );
+              }
+              break;
+            default:
+              setCoreState('idle');
+          }
           return;
         }
-        handleQuickCommand(clean, { source: 'voice' });
+
+        handleQuickCommand(analyzed.normalizedCommandText, { source: 'voice' });
       },
       onError: (err) => {
         setIsListening(false);
         setInterimTranscript('');
+        voiceSessionManager.setPartialTranscript('');
         pttSessionRef.current = null;
+        voiceSessionManager.setError(err);
+        if (err.isPermissionError) {
+          handleUpdateSettings({
+            foregroundVoiceSessionEnabled: false,
+            continuousVoiceMode: false,
+            voiceListeningMode: 'manual',
+          });
+        }
         if (err.code === 'no-speech' || err.code === 'aborted') {
           setCoreState('idle');
           appendLog('info', 'Voice', err.message);
@@ -1905,9 +2299,12 @@ export default function App() {
     });
 
     if (!session) {
-      const msg = isNativeAndroidApk()
-        ? 'Voice input is unavailable inside Android WebView. Use the text command bar below or open NEXUS in Chrome for mic dictation.'
-        : 'Speech recognition is unavailable on this browser/device.';
+      const supported = isSpeechRecognitionSupported();
+      const msg = !supported
+        ? isNativeAndroidApk()
+          ? 'Native Android speech recognizer unavailable on this device. Use the text command bar below.'
+          : 'Speech recognition is unavailable on this browser/device. Use Chrome or text input below.'
+        : 'Could not start speech recognition session.';
       setIsListening(false);
       setCoreState('error');
       setLastAssistantReply(msg);
@@ -1915,7 +2312,25 @@ export default function App() {
       return;
     }
     pttSessionRef.current = session;
-  }, [appendLog, handleQuickCommand, isListening, settings.continuousVoiceMode, settings.speechLanguage, settings.wakeWordEnabled, settings.wakeWordPhrase]);
+  }, [
+    appendLog,
+    handleQuickCommand,
+    isListening,
+    settings.continuousVoiceMode,
+    settings.foregroundVoiceSessionEnabled,
+    settings.speechLanguage,
+    settings.voiceConsentAccepted,
+    settings.voiceLanguageMode,
+    settings.voiceSilenceMs,
+    settings.voiceVadSensitivity,
+    settings.wakeWordEnabled,
+    settings.wakeWordPhrase,
+    speakConfirmation,
+  ]);
+
+  useEffect(() => {
+    handleToggleMicRef.current = handleToggleMic;
+  }, [handleToggleMic]);
 
   const handleSaveAgentAsMacro = useCallback(() => {
     const steps = convertAgentLogsToMacroSteps(agentState.logs);
@@ -1935,24 +2350,34 @@ export default function App() {
       setIsPlanningTask(true);
       setCoreState('thinking');
       try {
-        const planHints = settings.shareMemoryWithAI
-          ? retrieveMemoriesForTask(memories, { query: cleaned, limit: 6 }).promptLines
-          : [];
-        const plan = await createIntelligentTaskPlan({
-          request: cleaned,
-          model: settings.selectedModel,
-          context: {
-            serverOnline: serverHealth.status === 'online',
-            memoryHints: planHints,
+        const planModelPort: ModelExecutionPort = {
+          async runChat() {
+            return { interactionId: '', fullText: '' };
           },
+        };
+        const orchResult = await intelligenceCore.orchestrate({
+          userInput: cleaned,
+          conversationId: convSessionRef.current?.id ?? 'planner',
+          messages: convMessagesRef.current,
+          memories,
+          shareMemoryWithAI: settings.shareMemoryWithAI,
+          selectedModel: settings.selectedModel,
+          plannerContext: getDefaultPlannerContext({
+            serverOnline: serverHealth.status === 'online',
+          }),
+          allowExecution: false,
+          workflowOverride: 'multi-step-plan',
+          modelPort: planModelPort,
         });
-        setActiveTaskPlan(plan);
+        if (orchResult.plan) {
+          setActiveTaskPlan(orchResult.plan);
+          appendLog(
+            orchResult.plan.validation.valid ? 'info' : 'warn',
+            'IntelligenceCore',
+            `Generated ${orchResult.plan.steps.length}-step plan (${orchResult.plan.priority}, ${orchResult.plan.validation.status}, plan-only).`
+          );
+        }
         setCoreState('idle');
-        appendLog(
-          plan.validation.valid ? 'info' : 'warn',
-          'TaskPlanner',
-          `Generated ${plan.steps.length}-step plan (${plan.priority}, ${plan.validation.status}, plan-only).`
-        );
       } catch (err) {
         setCoreState('error');
         appendLog(
@@ -2353,6 +2778,8 @@ export default function App() {
                 speechLanguage={settings.speechLanguage}
                 ttsRate={settings.ttsRate}
                 ttsPitch={settings.ttsPitch}
+                memories={memories}
+                activeConversationId={convSession?.id}
                 onEnableVisionUploads={(enabled) =>
                   handleUpdateSettings({ allowVisionUploads: enabled })
                 }
@@ -2360,6 +2787,12 @@ export default function App() {
                   handleAddMemory(title, content, category, false)
                 }
                 onLogEvent={appendLog}
+                onNavigateToChat={(msg) => {
+                  setSecondaryView(null);
+                  if (msg) {
+                    void handleQuickCommand(msg);
+                  }
+                }}
               />
             )}
 
@@ -2482,6 +2915,26 @@ export default function App() {
                 onClearAllConversations={() => void handleClearAllConversations()}
                 onCancelStream={handleCancelConversationStream}
                 onRetryConversationMessage={handleRetryConversationMessage}
+                voicePlayback={voicePlayback}
+                voiceSession={voiceSession}
+                onPauseSpeech={() => {
+                  pauseSpeaking();
+                }}
+                onResumeSpeech={() => {
+                  resumeSpeaking();
+                }}
+                onStopSpeech={() => {
+                  stopSpeaking();
+                  setIsSpeaking(false);
+                  setCoreState((prev) => (prev === 'speaking' ? 'idle' : prev));
+                }}
+                onAcceptVoiceConsent={() => {
+                  handleUpdateSettings({ voiceConsentAccepted: true });
+                  voiceSessionManager.setConsentGranted(true);
+                  voiceSessionManager.setError(null);
+                }}
+                onClearVoiceHistory={() => voiceSessionManager.clearHistory()}
+                onUpdateSettings={handleUpdateSettings}
               />
             )}
 
@@ -2539,6 +2992,7 @@ export default function App() {
                 serverHealthError={serverHealth.errorReason}
                 onUpdateSettings={handleUpdateSettings}
                 onResetSettings={handleResetSettings}
+                onClearAllConversations={handleClearAllConversations}
                 onNavigateToConsole={() => setSecondaryView('console')}
                 onOpenStudio={() => setSecondaryView('studio')}
                 onOpenControlHub={() => setSecondaryView('hub')}
@@ -2620,12 +3074,20 @@ export default function App() {
       />
 
       {/* App Lock Modal */}
-      {!isUnlocked && lockSettings.enabled && lockSettings.pin.length >= 4 && (
+      {!isUnlocked && isAppLockConfigured(lockSettings) && (
         <AppLockModal
-          correctPin={lockSettings.pin}
+          pinLength={lockSettings.pinLength ?? 4}
           onUnlocked={() => setIsUnlocked(true)}
         />
       )}
+
+      {/* Backend API Session Unlock / Setup Modal */}
+      <BackendAuthModal
+        authState={backendAuth}
+        onAuthenticated={() => {
+          void serverHealth.retryNow();
+        }}
+      />
 
       {/* Brain Dump Multi-Tasker Modal */}
       <BrainDumpModal

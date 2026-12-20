@@ -35,6 +35,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nativeBridge: NexusNativeBridge
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    @Volatile
+    private var isWebPageReady: Boolean = false
+    @Volatile
+    private var isWebViewPaused: Boolean = false
+    @Volatile
+    private var isActivityDestroyed: Boolean = false
+    private val pendingLifecycleEvents = java.util.ArrayDeque<String>()
+    private val pendingEventsLock = Any()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -44,39 +52,128 @@ class MainActivity : AppCompatActivity() {
         filePathCallback = null
     }
 
+    private val pickVisualMediaLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (::nativeBridge.isInitialized) {
+            if (uri != null) {
+                nativeBridge.handleMediaPicked(uri, false)
+            } else {
+                nativeBridge.handleMediaPickCancelled()
+            }
+        }
+    }
+
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (::nativeBridge.isInitialized) {
+            if (uri != null) {
+                nativeBridge.handleMediaPicked(uri, true)
+            } else {
+                nativeBridge.handleMediaPickCancelled()
+            }
+        }
+    }
+
     private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
+        if (::nativeBridge.isInitialized) {
+            nativeBridge.checkAndEmitPermissionChanges()
+        }
         val pending = pendingWebPermissionRequest ?: return@registerForActivityResult
         pendingWebPermissionRequest = null
         grantWebPermissionsIfAllowed(pending)
     }
 
     private fun emitEventToWeb(eventType: String, jsonPayload: String) {
-        if (!::webView.isInitialized) return
-        val safeDetailJson = try {
-            val parsedData = if (jsonPayload.trim().startsWith("{")) {
+        if (isActivityDestroyed || !::webView.isInitialized) return
+        val parsedData = try {
+            if (jsonPayload.trim().startsWith("{")) {
                 JSONObject(jsonPayload)
             } else {
                 JSONObject().put("raw", jsonPayload)
             }
-            JSONObject()
-                .put("type", eventType)
-                .put("data", parsedData)
-                .toString()
         } catch (_: Exception) {
             JSONObject()
-                .put("type", eventType)
-                .put("data", JSONObject())
-                .toString()
+        }
+        val resultRequestId = if (eventType == "command_result") {
+            parsedData.optString("requestId", "")
+        } else {
+            ""
+        }
+        val safeDetailJson = JSONObject()
+            .put("type", eventType)
+            .put("data", parsedData)
+            .toString()
+
+        if (!isWebPageReady || isWebViewPaused) {
+            // command_result payloads are already queued inside NexusNativeBridge.pendingCommandResults
+            if (eventType != "command_result" && eventType != "voice_rms" && eventType != "screen_monitor_tick") {
+                synchronized(pendingEventsLock) {
+                    while (pendingLifecycleEvents.size >= 32) {
+                        pendingLifecycleEvents.removeFirst()
+                    }
+                    pendingLifecycleEvents.addLast(safeDetailJson)
+                }
+            }
+            return
         }
 
-        val js = "window.dispatchEvent(new CustomEvent('nexus-native-event', { detail: $safeDetailJson }));"
+        dispatchDetailJsonToWebView(safeDetailJson, resultRequestId)
+    }
+
+    private fun dispatchDetailJsonToWebView(safeDetailJson: String, commandResultRequestId: String = "") {
+        if (isActivityDestroyed || !::webView.isInitialized) return
+        val js = """
+            (function() {
+              if (typeof window === 'undefined' || window.__nexusBridgeReady !== true) {
+                return 'not_ready';
+              }
+              window.dispatchEvent(new CustomEvent('nexus-native-event', { detail: $safeDetailJson }));
+              return 'delivered';
+            })();
+        """.trimIndent()
         webView.post {
+            if (isActivityDestroyed || isWebViewPaused || !isWebPageReady) return@post
             try {
-                webView.evaluateJavascript(js, null)
+                webView.evaluateJavascript(js) { evalResult ->
+                    if (evalResult == "\"delivered\"" && commandResultRequestId.isNotEmpty() && ::nativeBridge.isInitialized) {
+                        nativeBridge.markCommandResultDelivered(commandResultRequestId)
+                    }
+                }
             } catch (_: Exception) {
-                // Ignore evaluate failures during Activity teardown
+                // Ignore evaluate failures during Activity teardown; pending queue preserves command_result
+            }
+        }
+    }
+
+    private fun flushPendingEventsToWeb() {
+        if (isActivityDestroyed || !isWebPageReady || isWebViewPaused || !::webView.isInitialized) return
+        val queuedEvents = mutableListOf<String>()
+        synchronized(pendingEventsLock) {
+            while (pendingLifecycleEvents.isNotEmpty()) {
+                queuedEvents.add(pendingLifecycleEvents.removeFirst())
+            }
+        }
+        for (detailJson in queuedEvents) {
+            dispatchDetailJsonToWebView(detailJson)
+        }
+        if (::nativeBridge.isInitialized) {
+            val pendingResults = nativeBridge.peekPendingCommandResults()
+            for (resultJson in pendingResults) {
+                try {
+                    val data = JSONObject(resultJson)
+                    val reqId = data.optString("requestId", "")
+                    val detail = JSONObject()
+                        .put("type", "command_result")
+                        .put("data", data)
+                        .toString()
+                    dispatchDetailJsonToWebView(detail, reqId)
+                } catch (_: Exception) {
+                    // Ignore malformed queued entry
+                }
             }
         }
     }
@@ -132,8 +229,15 @@ class MainActivity : AppCompatActivity() {
             databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
             allowContentAccess = true
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                safeBrowsingEnabled = true
+            }
         }
 
         nativeBridge = NexusNativeBridge(
@@ -145,11 +249,45 @@ class MainActivity : AppCompatActivity() {
             },
             eventEmitter = { eventType, payload ->
                 emitEventToWeb(eventType, payload)
+            },
+            mediaPickerRequester = { isDocument, mimeTypes ->
+                runOnUiThread {
+                    try {
+                        if (isDocument) {
+                            val types = if (mimeTypes.isNotEmpty()) mimeTypes else arrayOf("application/pdf", "image/*", "text/plain")
+                            openDocumentLauncher.launch(types)
+                        } else {
+                            pickVisualMediaLauncher.launch(
+                                androidx.activity.result.PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                                )
+                            )
+                        }
+                    } catch (e: Exception) {
+                        emitEventToWeb("vision_error", JSONObject().put("code", "LAUNCHER_FAILED").put("message", e.message ?: "Failed to open media picker.").toString())
+                    }
+                }
+            },
+            jsBridgeReadyFlusher = {
+                runOnUiThread {
+                    flushPendingEventsToWeb()
+                }
             }
         )
         webView.addJavascriptInterface(nativeBridge, "NexusNative")
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                isWebPageReady = false
+                super.onPageStarted(view, url, favicon)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                isWebPageReady = true
+                flushPendingEventsToWeb()
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest
@@ -170,20 +308,66 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest
             ): Boolean {
                 val uri = request.url
-                if (uri.host == "appassets.androidplatform.net") {
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme == "https" && uri.host == "appassets.androidplatform.net") {
                     return false
                 }
+                val safeExternalSchemes = setOf(
+                    "https",
+                    "http",
+                    "geo",
+                    "google.navigation",
+                    "tel",
+                    "smsto",
+                    "sms",
+                    "mailto",
+                    "spotify",
+                    "roblox",
+                    "nexus"
+                )
                 return try {
-                    val intent = if (uri.scheme == "intent") {
-                        Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                    if (scheme == "intent") {
+                        val parsed = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                        // Strip explicit component/selector and reject self-package targeting to block internal activity hijacking.
+                        if (parsed.`package` == packageName) {
+                            return true
+                        }
+                        parsed.component = null
+                        parsed.selector = null
+                        parsed.action = Intent.ACTION_VIEW
+                        val targetScheme = parsed.data?.scheme?.lowercase().orEmpty()
+                        if (targetScheme !in safeExternalSchemes || targetScheme == "intent") {
+                            val fallbackUrl = parsed.getStringExtra("browser_fallback_url")?.trim().orEmpty()
+                            val fallbackUri = if (fallbackUrl.isNotEmpty()) Uri.parse(fallbackUrl) else null
+                            val fallbackScheme = fallbackUri?.scheme?.lowercase().orEmpty()
+                            if (fallbackUri != null && (fallbackScheme == "https" || fallbackScheme == "http")) {
+                                val fallbackIntent = Intent(Intent.ACTION_VIEW, fallbackUri).apply {
+                                    addCategory(Intent.CATEGORY_BROWSABLE)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                startActivity(fallbackIntent)
+                            }
+                            return true
+                        }
+                        parsed.addCategory(Intent.CATEGORY_BROWSABLE)
+                        parsed.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(parsed)
+                        true
+                    } else if (scheme in safeExternalSchemes) {
+                        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                            if (scheme == "https" || scheme == "http") {
+                                addCategory(Intent.CATEGORY_BROWSABLE)
+                            }
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        true
                     } else {
-                        Intent(Intent.ACTION_VIEW, uri)
+                        // Cancel unsafe schemes (file://, content://, javascript:, data:, etc.) instead of letting WebView load them.
+                        true
                     }
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                    true
                 } catch (_: Exception) {
-                    false
+                    true
                 }
             }
         }
@@ -251,10 +435,37 @@ class MainActivity : AppCompatActivity() {
 
         requestInitialRuntimePermissions()
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
+        forwardDeepLinkIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        forwardDeepLinkIntent(intent)
+    }
+
+    private fun forwardDeepLinkIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme != "nexus") return
+        val payload = JSONObject().apply {
+            put("url", uri.toString().take(512))
+            put("host", uri.host.orEmpty())
+            put("path", uri.path.orEmpty())
+            put("timestamp", System.currentTimeMillis())
+        }.toString()
+        emitEventToWeb("deep_link_received", payload)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::nativeBridge.isInitialized) {
+            nativeBridge.notifyAppLifecycle("foreground")
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        isWebViewPaused = false
         if (::webView.isInitialized) {
             webView.onResume()
             webView.resumeTimers()
@@ -262,9 +473,19 @@ class MainActivity : AppCompatActivity() {
         if (::rootContainer.isInitialized) {
             ViewCompat.requestApplyInsets(rootContainer)
         }
+        if (::nativeBridge.isInitialized) {
+            nativeBridge.notifyAppLifecycle("resumed")
+            nativeBridge.checkAndEmitPermissionChanges()
+        }
+        flushPendingEventsToWeb()
     }
 
     override fun onPause() {
+        isWebViewPaused = true
+        if (::nativeBridge.isInitialized) {
+            nativeBridge.notifyAppLifecycle("paused")
+            nativeBridge.onActivityPaused()
+        }
         // Keep JS timers active while Accessibility Live Monitor or Screen Agent operates over other apps
         if (::webView.isInitialized && !NexusAccessibilityService.liveMonitorEnabled) {
             webView.onPause()
@@ -272,9 +493,26 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        if (::nativeBridge.isInitialized) {
+            nativeBridge.notifyAppLifecycle("background")
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        nativeBridge.shutdown()
-        webView.destroy()
+        isActivityDestroyed = true
+        isWebViewPaused = true
+        isWebPageReady = false
+        synchronized(pendingEventsLock) {
+            pendingLifecycleEvents.clear()
+        }
+        if (::nativeBridge.isInitialized) {
+            nativeBridge.shutdown()
+        }
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
         super.onDestroy()
     }
 

@@ -11,7 +11,7 @@ import type {
   ProviderCapability,
   ProviderErrorCode,
   ProviderId,
-} from '../providers/providerTypes';
+} from '../providers/providerTypes.ts';
 
 export type RoutingCategory =
   | 'general-conversation'

@@ -10,6 +10,7 @@ export type ConversationRole = 'user' | 'assistant' | 'system';
 export type ConversationMessageKind =
   | 'chat'
   | 'voice'
+  | 'vision'
   | 'tool'
   | 'approval'
   | 'clarification'
@@ -49,7 +50,7 @@ export interface ConversationMessage {
   timestamp: string; // ISO-8601 UTC
   status: ConversationMessageStatus;
   clientRequestId?: string;
-  source?: 'text' | 'voice' | 'tool' | 'system' | 'ai';
+  source?: 'text' | 'voice' | 'vision' | 'tool' | 'system' | 'ai';
   model?: string;
   errorCode?: string;
   errorMessage?: string;

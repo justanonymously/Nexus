@@ -12,7 +12,7 @@
  *   - Reuses parseSseFrame() from aiService.ts (no duplicate SSE parser)
  */
 
-import { parseSseFrame } from '../aiService';
+import { parseSseFrame } from '../aiService.ts';
 import {
   createTimeoutController,
   normalizeCommonError,
@@ -26,7 +26,7 @@ import {
   type ProviderConfigValidation,
   type ProviderHealthReport,
   type ProviderStreamEvent,
-} from './providerTypes';
+} from './providerTypes.ts';
 
 export interface OpenAICompatibleProviderOptions {
   getBaseUrl?: () => string;
@@ -330,6 +330,16 @@ export class OpenAICompatibleProvider implements AiProviderAdapter {
   }
 
   async chat(request: ProviderChatRequest): Promise<ProviderChatResult> {
+    if (request.attachments?.some((a) => a.kind === 'image' || a.kind === 'document')) {
+      throw new ProviderError({
+        code: 'UNSUPPORTED_CAPABILITY',
+        status: 400,
+        message: 'OpenAI-compatible text adapter does not support image or binary PDF attachments.',
+        provider: this.id,
+        retryable: false,
+        redacted: false,
+      });
+    }
     const startedAt = Date.now();
     const timeout = createTimeoutController(
       request.timeoutMs ?? this.defaultTimeoutMs,
@@ -383,6 +393,16 @@ export class OpenAICompatibleProvider implements AiProviderAdapter {
     request: ProviderChatRequest,
     onEvent: (event: ProviderStreamEvent) => void
   ): Promise<ProviderChatResult> {
+    if (request.attachments?.some((a) => a.kind === 'image' || a.kind === 'document')) {
+      throw new ProviderError({
+        code: 'UNSUPPORTED_CAPABILITY',
+        status: 400,
+        message: 'OpenAI-compatible text adapter does not support image or binary PDF attachments.',
+        provider: this.id,
+        retryable: false,
+        redacted: false,
+      });
+    }
     const startedAt = Date.now();
     const timeout = createTimeoutController(
       request.timeoutMs ?? this.defaultTimeoutMs,

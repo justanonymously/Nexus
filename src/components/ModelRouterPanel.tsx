@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, RotateCcw, Shuffle } from 'lucide-react';
+import { getApiAuthHeaders, handleBackendUnauthorized } from '../core/apiAuth';
 import { apiUrl } from '../core/nativeBridge';
 import type { PublicProviderInfo } from '../modules/ai/providers/providerTypes';
 import {
@@ -38,7 +39,14 @@ export const ModelRouterPanel: React.FC<ModelRouterPanelProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/ai/routing/status'), { cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/ai/routing/status'), {
+        cache: 'no-store',
+        headers: getApiAuthHeaders({ Accept: 'application/json' }),
+      });
+      if (res.status === 401) {
+        handleBackendUnauthorized('AUTH_REQUIRED');
+        throw new Error('Unlock backend session to inspect router diagnostics.');
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as RoutingStatusResponse;
       setStatus(data);
@@ -60,9 +68,13 @@ export const ModelRouterPanel: React.FC<ModelRouterPanelProps> = ({
     try {
       const res = await fetch(apiUrl('/api/ai/routing/preferences'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(next),
       });
+      if (res.status === 401) {
+        handleBackendUnauthorized('AUTH_REQUIRED');
+        return;
+      }
       if (res.ok) {
         onLogEvent?.('info', 'ModelRouter', 'Updated automatic routing preferences.');
         void fetchStatus();
@@ -76,7 +88,14 @@ export const ModelRouterPanel: React.FC<ModelRouterPanelProps> = ({
     if (!serverOnline) return;
     setLoading(true);
     try {
-      const res = await fetch(apiUrl('/api/ai/routing/reset'), { method: 'POST' });
+      const res = await fetch(apiUrl('/api/ai/routing/reset'), {
+        method: 'POST',
+        headers: getApiAuthHeaders(),
+      });
+      if (res.status === 401) {
+        handleBackendUnauthorized('AUTH_REQUIRED');
+        return;
+      }
       if (res.ok) {
         onLogEvent?.('info', 'ModelRouter', 'Reset circuit breakers and routing diagnostics.');
         await fetchStatus();
