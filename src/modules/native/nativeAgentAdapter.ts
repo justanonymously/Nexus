@@ -21,6 +21,11 @@ import {
   dispatchNativeCommand,
   type NativeCommandName,
 } from './nativeCommandLayer';
+import {
+  getActionCapabilityId,
+  resolveUnifiedAction,
+} from '../nmai/unifiedActionRegistry';
+import { classifyNativeError } from '../nmai/errorRecovery';
 
 export interface NativeAgentCommandInput {
   toolId: TaskToolId;
@@ -31,23 +36,8 @@ export interface NativeAgentCommandInput {
   signal?: AbortSignal;
 }
 
-const CAPABILITY_BY_COMMAND_PREFIX: Record<string, string> = {
-  accessibility: 'accessibility.inspection',
-  notifications: 'notifications.listener',
-  apps: 'apps.integration',
-  'device.set_torch': 'device.torch',
-  'device.set_brightness': 'device.brightness',
-  'device.set_volume': 'device.volume',
-  'device.set_mute': 'device.volume',
-  background: 'background.workmanager',
-};
-
 function findMatchingCapabilityId(command: NativeCommandName): string | null {
-  if (CAPABILITY_BY_COMMAND_PREFIX[command]) {
-    return CAPABILITY_BY_COMMAND_PREFIX[command];
-  }
-  const prefix = command.split('.')[0];
-  return CAPABILITY_BY_COMMAND_PREFIX[prefix] ?? null;
+  return getActionCapabilityId(command);
 }
 
 function toToolData(
@@ -136,22 +126,90 @@ export async function executeAuthorizedNativeAgentCommand(
     signal: input.signal,
   });
 
-  if (!response.ok || !response.verified) {
+  const verificationStatus =
+    response.verificationStatus ??
+    (response.ok && response.verified
+      ? 'verified'
+      : !response.ok
+        ? 'failed'
+        : response.executed
+          ? 'executed'
+          : response.dispatched
+            ? 'dispatched'
+            : 'unconfirmed');
+
+  const mergedData = toToolData({
+    ...(response.data && typeof response.data === 'object' ? response.data : {}),
+    verificationStatus,
+    ...(typeof response.dispatched === 'boolean' ? { dispatched: response.dispatched } : {}),
+    ...(typeof response.executed === 'boolean' ? { executed: response.executed } : {}),
+  });
+
+  const unifiedDef = resolveUnifiedAction(input.command);
+  const canonicalActionId = response.canonicalActionId ?? unifiedDef?.canonicalActionId;
+
+  if (!response.ok || !response.verified || verificationStatus !== 'verified') {
+    const derivedErrorCode =
+      response.errorCode ??
+      (verificationStatus === 'unconfirmed'
+        ? 'VERIFICATION_UNCONFIRMED'
+        : verificationStatus === 'dispatched'
+          ? 'VERIFICATION_PENDING'
+          : 'VERIFICATION_FAILED');
+    const detailReason =
+      response.verificationReason ??
+      response.errorMessage ??
+      `Native command "${input.command}" finished with status "${verificationStatus}" (not verified).`;
+
+    const structuredError =
+      response.structuredError ??
+      classifyNativeError({
+        legacyErrorCode: derivedErrorCode,
+        message: detailReason,
+        verificationStatus,
+        requestId: response.requestId,
+        actionId: canonicalActionId ?? input.command,
+        safety: unifiedDef
+          ? {
+              actionId: unifiedDef.canonicalActionId,
+              retryable: unifiedDef.retryable,
+              destructive: unifiedDef.destructive,
+              requiresApproval: unifiedDef.requiresApproval,
+              cancellable: unifiedDef.cancellable,
+            }
+          : undefined,
+      });
+
     return {
       ok: false,
       verified: false,
-      retryable: response.errorCode === 'TIMEOUT',
-      errorCode: response.errorCode ?? 'NATIVE_EXECUTION_FAILED',
-      errorMessage: response.errorMessage ?? `Native command "${input.command}" did not verify.`,
-      outputSummary: response.errorMessage ?? `Command "${input.command}" failed.`,
-      data: toToolData(response.data),
+      verificationStatus,
+      verificationReason: detailReason,
+      verificationEvidence: response.verificationEvidence ?? null,
+      retryable: structuredError.retryable,
+      errorCode: derivedErrorCode,
+      errorMessage: detailReason,
+      outputSummary: detailReason,
+      canonicalActionId,
+      requestId: response.requestId,
+      structuredError,
+      data: mergedData,
     };
   }
+
+  const verifiedSummary =
+    response.verificationReason ??
+    `Verified native execution of ${input.command} in ${response.durationMs}ms.`;
 
   return {
     ok: true,
     verified: true,
-    outputSummary: `Verified native execution of ${input.command} in ${response.durationMs}ms.`,
-    data: toToolData(response.data),
+    verificationStatus: 'verified',
+    verificationReason: verifiedSummary,
+    verificationEvidence: response.verificationEvidence ?? null,
+    outputSummary: verifiedSummary,
+    canonicalActionId,
+    requestId: response.requestId,
+    data: mergedData,
   };
 }

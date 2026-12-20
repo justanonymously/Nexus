@@ -1,8 +1,4 @@
 import {
-  accessibilityClickAtNative,
-  accessibilityClickTextNative,
-  accessibilityScrollNative,
-  accessibilityTypeTextNative,
   isMacroRecordingNative,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
@@ -11,6 +7,11 @@ import {
 } from '../../core/nativeBridge';
 import type { MacroRecordedStep } from '../../core/types';
 import { recordAuditLog } from '../safety/safetyGuardrails';
+import {
+  dispatchNativeCommand,
+  type NativeCommandName,
+} from '../native/nativeCommandLayer';
+import type { VerificationEvidence } from '../nmai/verificationEngine';
 
 export interface SavedMacro {
   id: string;
@@ -31,6 +32,31 @@ export interface MacroRunLog {
   totalSteps: number;
   success: boolean;
   note?: string;
+}
+
+export interface ReplayMacroOptions {
+  signal?: AbortSignal;
+  approved?: boolean;
+}
+
+export interface MacroStepResult {
+  stepIndex: number;
+  type: string;
+  command: NativeCommandName | 'unsupported';
+  ok: boolean;
+  verified: boolean;
+  verificationStatus?: string;
+  verificationEvidence?: VerificationEvidence | null;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface MacroReplayOutcome {
+  success: boolean;
+  executedSteps: number;
+  totalSteps: number;
+  note?: string;
+  stepResults?: MacroStepResult[];
 }
 
 const MACROS_STORAGE_KEY = 'nexus_saved_macros_v1';
@@ -172,8 +198,19 @@ function sleep(ms: number): Promise<void> {
 
 export async function replayMacro(
   macro: SavedMacro,
-  onStepProgress?: (stepIdx: number, total: number) => void
-): Promise<{ success: boolean; executedSteps: number; note?: string }> {
+  onStepProgress?: (stepIdx: number, total: number) => void,
+  options?: ReplayMacroOptions
+): Promise<MacroReplayOutcome> {
+  if (options?.signal?.aborted) {
+    return {
+      success: false,
+      executedSteps: 0,
+      totalSteps: macro.steps.length,
+      note: 'Macro replay was cancelled before starting.',
+      stepResults: [],
+    };
+  }
+
   if (!isNativeAndroidApk() || !isNativeAccessibilityEnabled()) {
     const note = !isNativeAndroidApk()
       ? 'Native Android APK required to replay UI macros.'
@@ -186,34 +223,99 @@ export async function replayMacro(
       success: false,
       note,
     });
-    return { success: false, executedSteps: 0, note };
+    return {
+      success: false,
+      executedSteps: 0,
+      totalSteps: macro.steps.length,
+      note,
+      stepResults: [],
+    };
   }
 
+  const stepResults: MacroStepResult[] = [];
   let count = 0;
+
   for (let i = 0; i < macro.steps.length; i++) {
+    if (options?.signal?.aborted) {
+      break;
+    }
+
     const step = macro.steps[i];
     onStepProgress?.(i + 1, macro.steps.length);
 
-    try {
-      let ok = false;
-      if (step.type === 'click' && step.x != null && step.y != null) {
-        ok = accessibilityClickAtNative(step.x, step.y);
-      } else if (step.type === 'click' && step.text) {
-        ok = accessibilityClickTextNative(step.text);
-      } else if (step.type === 'type' && step.text) {
-        ok = accessibilityTypeTextNative(step.text, true);
-      } else if (step.type === 'scroll' && step.direction) {
-        ok = accessibilityScrollNative(step.direction);
-      }
-      if (ok) count++;
-    } catch {
-      // Step failed
+    let command: NativeCommandName | null = null;
+    let params: Record<string, unknown> = {};
+
+    if (step.type === 'click' && step.x != null && step.y != null) {
+      command = 'accessibility.click_at';
+      params = { x: step.x, y: step.y };
+    } else if (step.type === 'click' && step.viewId) {
+      command = 'accessibility.click_id';
+      params = { viewId: step.viewId };
+    } else if (step.type === 'click' && step.text) {
+      command = 'accessibility.click_text';
+      params = { query: step.text };
+    } else if (step.type === 'type' && step.text) {
+      command = 'accessibility.type_text';
+      params = { text: step.text, clearFirst: true };
+    } else if (step.type === 'scroll' && step.direction) {
+      command = 'accessibility.scroll';
+      params = { direction: step.direction };
     }
 
-    await sleep(650);
+    if (!command) {
+      stepResults.push({
+        stepIndex: i + 1,
+        type: step.type,
+        command: 'unsupported',
+        ok: false,
+        verified: false,
+        errorCode: 'INVALID_PARAMS',
+        errorMessage: `Unrecognized macro step structure at index ${i + 1}`,
+      });
+      continue;
+    }
+
+    try {
+      const resp = await dispatchNativeCommand({
+        command,
+        params,
+        approved: options?.approved ?? true,
+        signal: options?.signal,
+      });
+
+      const stepOk = resp.ok && resp.verified;
+      if (stepOk) {
+        count++;
+      }
+
+      stepResults.push({
+        stepIndex: i + 1,
+        type: step.type,
+        command,
+        ok: resp.ok,
+        verified: resp.verified,
+        verificationStatus: resp.verificationStatus,
+        verificationEvidence: resp.verificationEvidence,
+        errorCode: resp.errorCode,
+        errorMessage: resp.errorMessage ?? resp.verificationReason,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      stepResults.push({
+        stepIndex: i + 1,
+        type: step.type,
+        command,
+        ok: false,
+        verified: false,
+        errorMessage: msg,
+      });
+    }
+
+    await sleep(400);
   }
 
-  const success = count > 0;
+  const success = count > 0 && count === macro.steps.length;
 
   // Update last run timestamp
   const all = loadSavedMacros();
@@ -227,16 +329,24 @@ export async function replayMacro(
     executedSteps: count,
     totalSteps: macro.steps.length,
     success,
-    note: success ? `Completed ${count}/${macro.steps.length} steps` : 'No steps executed',
+    note: success
+      ? `Completed and verified ${count}/${macro.steps.length} steps.`
+      : `Executed ${count}/${macro.steps.length} verified steps.`,
   });
 
   recordAuditLog({
     actionType: 'macro-replay',
     title: `Replayed Macro: ${macro.name}`,
-    target: `${count}/${macro.steps.length} steps executed`,
-    status: success ? 'executed' : 'failed',
+    target: `${count}/${macro.steps.length} steps verified`,
+    status: success ? 'executed' : count > 0 ? 'executed' : 'failed',
     executedBy: 'user',
   });
 
-  return { success, executedSteps: count };
+  return {
+    success,
+    executedSteps: count,
+    totalSteps: macro.steps.length,
+    note: `Completed ${count}/${macro.steps.length} verified steps`,
+    stepResults,
+  };
 }

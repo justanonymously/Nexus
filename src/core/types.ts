@@ -50,6 +50,9 @@ export interface NexusCustomPreset {
 }
 
 export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+export type LocalModelId = 'gemma-4-e2b-it';
+export type NexusModelId = GeminiModelId | LocalModelId;
+export type HybridRoutingMode = 'local-only' | 'cloud-only' | 'intelligent' | 'manual';
 export type ThinkingLevelPreset = 'low' | 'medium' | 'high';
 export type VoiceProfilePreset = 'jarvis-male' | 'synthetic-robotic' | 'custom';
 export type TtsEngineMode = 'gemini-male' | 'device-tts';
@@ -88,7 +91,11 @@ export interface NexusSettings {
   quietHoursStart: string;
   quietHoursEnd: string;
   dashboardWidgets: DashboardWidgetConfig[];
-  selectedModel: GeminiModelId;
+  selectedModel: NexusModelId;
+  routingMode: HybridRoutingMode;
+  privateConversationMode: boolean;
+  allowCloudHistoryUpload: boolean;
+  requireCloudConsentOnFallback: boolean;
   thinkingLevel: ThinkingLevelPreset;
   ttsEngine: TtsEngineMode;
   geminiVoice: GeminiMaleVoice;

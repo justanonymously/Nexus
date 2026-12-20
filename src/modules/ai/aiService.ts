@@ -3,7 +3,11 @@ import { apiUrl } from '../../core/nativeBridge.ts';
 import type { GeminiModelId, ThinkingLevelPreset } from '../../core/types.ts';
 import { filterSensitiveMemoryContent } from '../memory/memoryPrivacy.ts';
 import { recordModelCall } from './modelManager.ts';
+import { LocalGemmaProvider } from './providers/localGemmaProvider.ts';
+import { isLocalGemmaModelId, LOCAL_GEMMA_MODEL_ID } from './providers/localGemmaTypes.ts';
 import type { RoutedChatMeta, UserRoutingPreferences } from './router/routingTypes.ts';
+
+export { isLocalGemmaModelId };
 
 export interface AiTurnContext {
   role: 'user' | 'nexus';
@@ -368,4 +372,99 @@ export async function streamGeminiChat(params: StreamChatParams): Promise<{
     model: resolvedModel,
     routing: routingMeta,
   };
+}
+
+export interface StreamLocalGemmaParams {
+  message: string;
+  recentHistory?: AiTurnContext[];
+  memoryContext?: string[];
+  personaContext?: string;
+  assistantName?: string;
+  personalityTone?: string;
+  responseVerbosity?: string;
+  customInstructions?: string;
+  signal: AbortSignal;
+  onDelta: (chunk: string) => void;
+  onMeta?: (meta: { interactionId: string; model: string; provider: string }) => void;
+  provider?: LocalGemmaProvider;
+}
+
+/**
+ * Strictly on-device offline inference using Android LiteRT-LM Gemma 4 E2B.
+ * NEVER checks navigator.onLine, NEVER calls /api/ai/chat, and NEVER falls
+ * back to Gemini or any cloud endpoint on failure.
+ */
+export async function streamLocalGemmaChat(params: StreamLocalGemmaParams): Promise<{
+  interactionId: string;
+  fullText: string;
+  provider: string;
+  model: string;
+}> {
+  const startedAt = Date.now();
+  const provider = params.provider ?? new LocalGemmaProvider();
+
+  const systemParts: string[] = [];
+  if (params.assistantName?.trim()) {
+    systemParts.push(`You are ${params.assistantName.trim()}, an on-device offline assistant.`);
+  }
+  if (params.personalityTone?.trim()) {
+    systemParts.push(`Tone: ${params.personalityTone.trim()}.`);
+  }
+  if (params.responseVerbosity?.trim()) {
+    systemParts.push(`Verbosity: ${params.responseVerbosity.trim()}.`);
+  }
+  if (params.personaContext?.trim()) {
+    systemParts.push(params.personaContext.trim().slice(0, 600));
+  }
+  if (params.customInstructions?.trim()) {
+    systemParts.push(params.customInstructions.trim().slice(0, 600));
+  }
+  if (Array.isArray(params.memoryContext) && params.memoryContext.length > 0) {
+    systemParts.push(`Relevant local notes:\n${params.memoryContext.slice(0, 5).join('\n')}`);
+  }
+
+  const history = Array.isArray(params.recentHistory)
+    ? params.recentHistory.slice(-6).map((turn) => ({
+        role: (turn.role === 'nexus' ? 'assistant' : 'user') as 'user' | 'assistant',
+        text: turn.text,
+      }))
+    : undefined;
+
+  try {
+    const result = await provider.streamChat(
+      {
+        modelId: LOCAL_GEMMA_MODEL_ID,
+        message: params.message,
+        systemInstruction: systemParts.join('\n') || undefined,
+        history,
+        signal: params.signal,
+        stream: true,
+      },
+      (event) => {
+        if (event.type === 'meta') {
+          params.onMeta?.({
+            interactionId: event.interactionId ?? '',
+            model: event.modelId ?? LOCAL_GEMMA_MODEL_ID,
+            provider: 'local-gemma',
+          });
+        } else if (event.type === 'delta' && event.text) {
+          params.onDelta(event.text);
+        }
+      }
+    );
+    recordModelCall(LOCAL_GEMMA_MODEL_ID, Date.now() - startedAt, false);
+    return {
+      interactionId: result.interactionId,
+      fullText: result.text,
+      provider: 'local-gemma',
+      model: result.modelId || LOCAL_GEMMA_MODEL_ID,
+    };
+  } catch (err) {
+    const normalized = provider.normalizeError(err);
+    if (normalized.code === 'CANCELLED') {
+      throw new DOMException(normalized.message, 'AbortError');
+    }
+    recordModelCall(LOCAL_GEMMA_MODEL_ID, Date.now() - startedAt, true);
+    throw new AiServiceError(normalized.code, normalized.message);
+  }
 }

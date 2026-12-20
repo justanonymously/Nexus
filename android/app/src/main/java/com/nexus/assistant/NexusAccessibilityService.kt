@@ -352,13 +352,25 @@ class NexusAccessibilityService : AccessibilityService() {
             ?: nodes.firstOrNull { it.isEditable }
     }
 
-    private fun applyTextAndSubmit(target: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
+    private fun applyTextAndSubmitDetailed(target: AccessibilityNodeInfo, text: String, submit: Boolean): JSONObject {
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        if (!setOk) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", true)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "EXECUTION_FAILED")
+                put("reason", "ACTION_SET_TEXT returned false.")
+            }
+        }
 
         if (submit) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -397,15 +409,77 @@ class NexusAccessibilityService : AccessibilityService() {
                 }
             }, 420L)
         }
-        return setOk
+
+        // Strict privacy rule: never read back, log, or expose password field text.
+        if (target.isPassword) {
+            return JSONObject().apply {
+                put("ok", true)
+                put("dispatched", true)
+                put("executed", true)
+                put("verified", false)
+                put("status", "unconfirmed")
+                put("reason", "Password field readback redacted; ACTION_SET_TEXT executed without exposing value.")
+                put("evidence", JSONObject().apply {
+                    put("predicateKind", "editable_text_readback")
+                    put("source", "accessibility-service")
+                    put("observedValue", JSONObject.NULL)
+                    put("expectedValue", "[REDACTED_PASSWORD]")
+                })
+            }
+        }
+
+        val refreshedOk = try {
+            target.refresh()
+        } catch (_: Exception) {
+            false
+        }
+        if (!refreshedOk) {
+            return JSONObject().apply {
+                put("ok", true)
+                put("dispatched", true)
+                put("executed", true)
+                put("verified", false)
+                put("status", "unconfirmed")
+                put("reason", "ACTION_SET_TEXT returned true, but node refresh/readback was unavailable.")
+            }
+        }
+
+        val observed = target.text?.toString().orEmpty()
+        val matched = observed == text
+        return JSONObject().apply {
+            put("ok", matched)
+            put("dispatched", true)
+            put("executed", true)
+            put("verified", matched)
+            put("status", if (matched) "verified" else "failed")
+            if (!matched) {
+                put("errorCode", "VERIFICATION_FAILED")
+            }
+            put(
+                "reason",
+                if (matched) "Editable text readback matched expected value."
+                else "Editable text readback mismatch after ACTION_SET_TEXT."
+            )
+            put("evidence", JSONObject().apply {
+                put("predicateKind", "editable_text_readback")
+                put("source", "accessibility-service")
+                put("observedValue", observed.take(120))
+                put("expectedValue", text.take(120))
+            })
+        }
     }
 
-    private fun findAndTypeText(text: String, submit: Boolean): Boolean {
+    private fun applyTextAndSubmit(target: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
+        val outcome = applyTextAndSubmitDetailed(target, text, submit)
+        return outcome.optBoolean("verified", false)
+    }
+
+    private fun findAndTypeTextDetailed(text: String, submit: Boolean): JSONObject {
         val nodes = collectAllNodes()
         val target = findEditableTarget(nodes)
 
         if (target != null) {
-            return applyTextAndSubmit(target, text, submit)
+            return applyTextAndSubmitDetailed(target, text, submit)
         }
 
         // Try clicking a search icon, YouTube search bar, or browser URL bar first so the field activates
@@ -419,22 +493,62 @@ class NexusAccessibilityService : AccessibilityService() {
                 (node.isClickable || node.parent?.isClickable == true)
         }
         if (searchTrigger != null) {
-            clickSelfOrParent(searchTrigger)
+            val triggerClicked = clickSelfOrParent(searchTrigger)
+            if (!triggerClicked) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("dispatched", false)
+                    put("executed", false)
+                    put("verified", false)
+                    put("status", "failed")
+                    put("errorCode", "EXECUTION_FAILED")
+                    put("reason", "Search trigger was found but could not be clicked.")
+                }
+            }
             mainHandler.postDelayed({
                 val refreshed = collectAllNodes()
                 val newTarget = findEditableTarget(refreshed)
                 if (newTarget != null) {
-                    applyTextAndSubmit(newTarget, text, submit)
+                    applyTextAndSubmitDetailed(newTarget, text, submit)
                 }
             }, 520L)
-            return true
+            return JSONObject().apply {
+                put("ok", true)
+                put("dispatched", true)
+                put("executed", false)
+                put("verified", false)
+                put("status", "dispatched")
+                put("reason", "Search trigger clicked; delayed text entry has not completed or been verified.")
+            }
         }
-        return false
+        return JSONObject().apply {
+            put("ok", false)
+            put("dispatched", false)
+            put("executed", false)
+            put("verified", false)
+            put("status", "failed")
+            put("errorCode", "EXECUTION_FAILED")
+            put("reason", "No editable field or search trigger found on active screen.")
+        }
     }
 
-    private fun tryClearRecentsInternal(): Boolean {
+    private fun findAndTypeText(text: String, submit: Boolean): Boolean {
+        return findAndTypeTextDetailed(text, submit).optBoolean("verified", false)
+    }
+
+    private fun tryClearRecentsDetailed(): JSONObject {
         val opened = performGlobalAction(GLOBAL_ACTION_RECENTS)
-        if (!opened) return false
+        if (!opened) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", false)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "EXECUTION_FAILED")
+                put("reason", "GLOBAL_ACTION_RECENTS returned false.")
+            }
+        }
 
         val delays = longArrayOf(650L, 1250L)
         var cleared = false
@@ -472,7 +586,19 @@ class NexusAccessibilityService : AccessibilityService() {
                 }
             }, delay)
         }
-        return true
+        return JSONObject().apply {
+            put("ok", true)
+            put("dispatched", true)
+            put("executed", false)
+            put("verified", false)
+            put("status", "dispatched")
+            put("reason", "Recents opened and delayed Clear All attempt scheduled; completion is unconfirmed.")
+        }
+    }
+
+    private fun tryClearRecentsInternal(): Boolean {
+        // Never report background tasks cleared before verifying Clear All ran.
+        return tryClearRecentsDetailed().optBoolean("verified", false)
     }
 
     private fun tryAutoClickFirstYouTubeResult(): Boolean {
@@ -624,8 +750,16 @@ class NexusAccessibilityService : AccessibilityService() {
             return svc.clickSelfOrParent(target)
         }
 
-        fun setTextByElement(viewId: String, text: String, submit: Boolean): Boolean {
-            val svc = instance ?: return false
+        fun setTextByElementDetailed(viewId: String, text: String, submit: Boolean): JSONObject {
+            val svc = instance ?: return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", false)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "PERMISSION_DENIED")
+                put("reason", "Accessibility service is not active.")
+            }
             val q = viewId.trim().lowercase()
             val nodes = svc.collectAllNodes(preferForeign = true)
             val target = if (q.isEmpty()) {
@@ -635,8 +769,20 @@ class NexusAccessibilityService : AccessibilityService() {
                     val vid = node.viewIdResourceName?.lowercase().orEmpty()
                     node.isEditable && (vid == q || vid.endsWith("/$q"))
                 }
-            } ?: return false
-            return svc.applyTextAndSubmit(target, text, submit)
+            } ?: return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", false)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "EXECUTION_FAILED")
+                put("reason", if (q.isEmpty()) "No editable field found." else "Editable viewId \"$viewId\" not found.")
+            }
+            return svc.applyTextAndSubmitDetailed(target, text, submit)
+        }
+
+        fun setTextByElement(viewId: String, text: String, submit: Boolean): Boolean {
+            return setTextByElementDetailed(viewId, text, submit).optBoolean("verified", false)
         }
 
         fun setLiveMonitorActive(enabled: Boolean): Boolean {
@@ -740,15 +886,50 @@ class NexusAccessibilityService : AccessibilityService() {
             return service.findAndClickText(query)
         }
 
-        fun typeText(text: String, submit: Boolean): Boolean {
-            val service = instance ?: return false
-            val typed = service.findAndTypeText(text, submit)
-            if (!typed) {
-                mainHandler.postDelayed({
-                    instance?.findAndTypeText(text, submit)
-                }, 650L)
+        fun clearBackgroundTasksDetailed(): JSONObject {
+            val service = instance ?: return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", false)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "PERMISSION_DENIED")
+                put("reason", "Accessibility service is not active.")
             }
-            return true
+            return service.tryClearRecentsDetailed()
+        }
+
+        fun typeTextDetailed(text: String, submit: Boolean): JSONObject {
+            val service = instance ?: return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", false)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "PERMISSION_DENIED")
+                put("reason", "Accessibility service is not active.")
+            }
+            val result = service.findAndTypeTextDetailed(text, submit)
+            if (!result.optBoolean("verified", false) && result.optString("status") == "failed") {
+                mainHandler.postDelayed({
+                    instance?.findAndTypeTextDetailed(text, submit)
+                }, 650L)
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("dispatched", true)
+                    put("executed", false)
+                    put("verified", false)
+                    put("status", "dispatched")
+                    put("reason", "No editable target ready immediately; delayed retry scheduled and unverified.")
+                }
+            }
+            return result
+        }
+
+        fun typeText(text: String, submit: Boolean): Boolean {
+            // Honest boolean return: true only when text readback actually verified.
+            val service = instance ?: return false
+            return service.findAndTypeTextDetailed(text, submit).optBoolean("verified", false)
         }
 
         fun scheduleYouTubeAutoPlay() {

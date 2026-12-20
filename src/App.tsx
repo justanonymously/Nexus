@@ -26,6 +26,7 @@ import { HeaderBar } from './components/HeaderBar';
 import { HomeView } from './components/HomeView';
 import { MacrosView } from './components/MacrosView';
 import { MemoryView } from './components/MemoryView';
+import { RoutingConsentModal } from './components/RoutingConsentModal';
 import { SafetyConfirmModal } from './components/SafetyConfirmModal';
 import { SchedulesView } from './components/SchedulesView';
 import { SettingsView } from './components/SettingsView';
@@ -90,6 +91,8 @@ import type {
   ChargingTelemetry,
   DeviceTelemetry,
   DiagnosticLogEntry,
+  GeminiModelId,
+  HybridRoutingMode,
   LiveMonitorConfig,
   LiveMonitorLogEntry,
   MemoryCategory,
@@ -105,9 +108,20 @@ import type {
   SentryBreachEventData,
   SystemStatusResponse,
 } from './core/types';
-import { streamGeminiChat } from './modules/ai/aiService';
+import {
+  isLocalGemmaModelId,
+  streamGeminiChat,
+  streamLocalGemmaChat,
+} from './modules/ai/aiService';
 import { analyzeMultimodalWithNexus } from './modules/vision/visionService';
 import { loadUserRoutingPreferences } from './modules/ai/router/routingPreferencesStore';
+import { defaultLocalGemmaBridge } from './modules/ai/providers/localGemmaBridge';
+import type { LocalGemmaStatus } from './modules/ai/providers/localGemmaTypes';
+import {
+  evaluateHybridRoute,
+  type HybridProviderId,
+  type HybridRoutingDecision,
+} from './modules/ai/router/hybridRouter';
 import {
   buildProfileContextString,
   executeMonitorDecision,
@@ -343,6 +357,17 @@ export default function App() {
     return activePlan ? recovered.find((r) => r.planId === activePlan.id) ?? null : null;
   });
 
+  // Phase 5.3: Hybrid Local/Cloud Model Routing state
+  const [localGemmaStatus, setLocalGemmaStatus] = useState<LocalGemmaStatus>(() =>
+    defaultLocalGemmaBridge.getStatus()
+  );
+  const [lastRoutingDecision, setLastRoutingDecision] = useState<HybridRoutingDecision | null>(null);
+  const [pendingRoutingPrompt, setPendingRoutingPrompt] = useState<{
+    cmd: string;
+    decision: HybridRoutingDecision;
+    opts?: { source?: 'text' | 'voice'; clientRequestId?: string; skipUserLog?: boolean };
+  } | null>(null);
+
   useEffect(() => {
     recoverInterruptedAutonomousTasks();
     const unsubLifecycle = registerBackgroundLifecycleHandlers({
@@ -361,6 +386,7 @@ export default function App() {
     });
     void refreshBackendAuthStatus();
     const unsubBackendAuth = subscribeBackendAuth(setBackendAuth);
+    const unsubLocalGemma = defaultLocalGemmaBridge.subscribeState(setLocalGemmaStatus);
     const handleAppLockUpdated = () => {
       setLockSettings(loadAppLockSettings());
     };
@@ -391,6 +417,7 @@ export default function App() {
       unsubLifecycle();
       unsubNativeTimeline();
       unsubBackendAuth();
+      unsubLocalGemma();
       window.removeEventListener('nexus-applock-updated', handleAppLockUpdated);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubNativeLockLifecycle();
@@ -1361,9 +1388,12 @@ export default function App() {
       }
       setCoreState('executing');
       recordActivityEvent('interaction');
+      const cloudModel: GeminiModelId = isLocalGemmaModelId(settings.selectedModel)
+        ? 'gemini-3.5-flash-lite'
+        : settings.selectedModel;
       void runScreenAgentLoop({
         goal,
-        model: settings.selectedModel,
+        model: cloudModel,
         maxSteps: 25,
       }).then((res) => {
         setCoreState(res.completed ? 'success' : 'error');
@@ -1377,7 +1407,15 @@ export default function App() {
   const executeQuickCommandCore = useCallback(
     async (
       raw: string,
-      opts?: { source?: 'text' | 'voice'; clientRequestId?: string; skipUserLog?: boolean }
+      opts?: {
+        source?: 'text' | 'voice';
+        clientRequestId?: string;
+        skipUserLog?: boolean;
+        userApprovedCloudForRequest?: boolean;
+        userApprovedLocalHistoryUpload?: boolean;
+        userApprovedMemoryUpload?: boolean;
+        manualChoice?: HybridProviderId;
+      }
     ) => {
       const cmd = raw.trim();
       if (!cmd) return;
@@ -1592,11 +1630,75 @@ export default function App() {
         return;
       }
 
-      // Online AI chat fallback (ALWAYS passes multi-turn history + progressive SSE streaming!)
-      if (serverHealth.status === 'offline') {
-        const msg =
-          'Backend server is offline. Local commands like "flashlight on", "play <song> on YouTube", "open Roblox", and "volume up" still work.';
-        setCoreState('offline');
+      const activeCloudModel: GeminiModelId = isLocalGemmaModelId(settings.selectedModel)
+        ? 'gemini-3.5-flash-lite'
+        : settings.selectedModel;
+
+      // Phase 5.3: Evaluate intelligent local/cloud route BEFORE sending any data.
+      const historyTextLength = convMessagesRef.current
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
+        .slice(-8)
+        .reduce((acc, m) => acc + m.text.length, 0);
+      const lastProviderRaw = [...convMessagesRef.current]
+        .reverse()
+        .find((m) => m.role === 'assistant' && typeof m.metadata?.provider === 'string')
+        ?.metadata?.provider;
+      const lastSessionProvider: HybridProviderId | null =
+        lastProviderRaw === 'local-gemma'
+          ? 'local-gemma'
+          : lastProviderRaw === 'gemini'
+            ? 'gemini'
+            : null;
+      const isPrivateConversation = Boolean(
+        activeSession.isPrivate || settings.privateConversationMode
+      );
+      const cloudConfigured = serverStatus?.geminiKeyConfigured !== false;
+
+      const routingDecision = evaluateHybridRoute({
+        message: cmd,
+        historyTextLength,
+        extraContextTokens: settings.shareMemoryWithAI
+          ? Math.ceil(memoryContext.join(' ').length / 4)
+          : 0,
+        mode: settings.routingMode,
+        preferredModel: settings.selectedModel,
+        lastSessionProvider,
+        availability: {
+          local: localGemmaStatus,
+          internetOnline: isOnline,
+          cloudConfigured,
+          cloudReachable: serverHealth.status !== 'offline',
+        },
+        privacy: {
+          isPrivateConversation,
+          shareMemoryWithAI: settings.shareMemoryWithAI,
+          allowCloudHistoryUpload: settings.allowCloudHistoryUpload,
+          requireCloudConsentOnFallback: settings.requireCloudConsentOnFallback,
+          userApprovedCloudForRequest: opts?.userApprovedCloudForRequest,
+          userApprovedLocalHistoryUpload: opts?.userApprovedLocalHistoryUpload,
+          userApprovedMemoryUpload: opts?.userApprovedMemoryUpload,
+        },
+        manualChoice: opts?.manualChoice ?? null,
+      });
+      setLastRoutingDecision(routingDecision);
+
+      // Pause and ask the user explicitly when permission or manual choice is required.
+      if (
+        routingDecision.action === 'request_consent' ||
+        routingDecision.action === 'manual_choice'
+      ) {
+        setPendingRoutingPrompt({ cmd, decision: routingDecision, opts });
+        setCoreState('idle');
+        appendLog('info', 'HybridRouter', `Awaiting user choice: ${routingDecision.reason}`);
+        return;
+      }
+
+      // Blocked: explain limitation honestly — zero silent fallback, zero retry loops.
+      if (routingDecision.action === 'blocked') {
+        const msg = routingDecision.limitationNote
+          ? `${routingDecision.reason} ${routingDecision.limitationNote}`
+          : routingDecision.reason;
+        setCoreState(routingDecision.cloudAvailable ? 'error' : 'offline');
         setLastAssistantReply(msg);
         await recordTranscriptEvent({
           role: 'assistant',
@@ -1604,13 +1706,19 @@ export default function App() {
           text: msg,
           status: 'error',
           source: 'system',
-          errorCode: 'OFFLINE',
-          errorMessage: 'Backend server offline',
+          errorCode: 'ROUTING_BLOCKED',
+          errorMessage: routingDecision.reason,
           retryPrompt: cmd,
+          metadata: {
+            routingMode: routingDecision.mode,
+            fallbackUsed: false,
+          },
         });
-        appendLog('warn', 'OfflineFallback', msg);
+        appendLog('warn', 'HybridRouter', msg);
         return;
       }
+
+      const executeLocally = routingDecision.action === 'execute_local';
 
       // Prevent overlapping duplicate streams on the same session
       if (convInFlightRef.current) {
@@ -1623,23 +1731,25 @@ export default function App() {
       const controller = new AbortController();
       convAbortRef.current = controller;
 
-      const routed = resolveModelForTask('chat', settings.selectedModel);
-      let usedModel: string = routed.model;
-      let usedProvider = 'gemini';
+      const routed = resolveModelForTask('chat', activeCloudModel);
+      let usedModel: string = executeLocally
+        ? routingDecision.targetModelId || 'gemma-4-e2b-it'
+        : routed.model;
+      let usedProvider: string = executeLocally ? 'local-gemma' : 'gemini';
       let usedFallback = false;
-      let routingCategory = 'general-conversation';
-      let routingMode = 'auto';
+      let routingCategory: string = routingDecision.classification.category;
+      let routingMode: string = routingDecision.mode;
 
       const routingPrefs = loadUserRoutingPreferences();
 
-      // Create ONE assistant placeholder message that receives progressive SSE deltas
+      // Create ONE assistant placeholder message that receives progressive SSE/local deltas
       const assistantPlaceholder = await recordTranscriptEvent({
         role: 'assistant',
         kind: 'chat',
         text: '',
         status: 'streaming',
         source: 'ai',
-        model: routed.model,
+        model: usedModel,
         retryPrompt: cmd,
       });
       const replyMsgId = assistantPlaceholder?.id ?? `ai-${Date.now()}`;
@@ -1714,10 +1824,12 @@ export default function App() {
             message: chatParams.message,
             model: chatParams.model,
             thinkingLevel: settings.thinkingLevel,
-            previousInteractionId: chatParams.previousInteractionId,
-            recentHistory: chatParams.history,
-            memoryContext: chatParams.memoryContext,
-            memorySignal: chatParams.memorySignal,
+            previousInteractionId: routingDecision.stripHistoryForCloud
+              ? undefined
+              : chatParams.previousInteractionId,
+            recentHistory: routingDecision.stripHistoryForCloud ? undefined : chatParams.history,
+            memoryContext: routingDecision.stripMemoriesForCloud ? undefined : chatParams.memoryContext,
+            memorySignal: routingDecision.stripMemoriesForCloud ? undefined : chatParams.memorySignal,
             personaContext: buildProfileContextString(nexusProfile),
             assistantName: settings.assistantName,
             personalityTone: settings.personalityTone,
@@ -1742,8 +1854,8 @@ export default function App() {
             mode: mmParams.mode,
             ocrLanguage: mmParams.ocrLanguage,
             model: mmParams.model,
-            recentHistory: mmParams.history,
-            memoryContext: mmParams.memoryContext,
+            recentHistory: routingDecision.stripHistoryForCloud ? undefined : mmParams.history,
+            memoryContext: routingDecision.stripMemoriesForCloud ? undefined : mmParams.memoryContext,
             routingPreferences: mmParams.routingPreferences,
             clientRequestId: mmParams.clientRequestId,
             signal: mmParams.signal,
@@ -1760,41 +1872,88 @@ export default function App() {
       };
 
       try {
-        const orchResult = await intelligenceCore.orchestrate({
-          userInput: cmd,
-          conversationId: activeSession.id,
-          messages: convMessagesRef.current,
-          pendingState: activeSession.pendingState,
-          pendingExecutionApproval: pendingExecApproval,
-          pendingSafetyAction: pendingSafetyAction
-            ? { id: pendingSafetyAction.id, title: pendingSafetyAction.title }
-            : null,
-          previousInteractionId: activeSession.interactionId,
-          memories,
-          shareMemoryWithAI: settings.shareMemoryWithAI,
-          selectedModel: routed.model,
-          routingPreferences: routingPrefs,
-          plannerContext: getDefaultPlannerContext({
-            serverOnline: serverHealth.status === 'online',
-          }),
-          allowExecution: false,
-          clientRequestId: opts?.clientRequestId,
-          signal: controller.signal,
-          modelPort,
-          onDelta: applyDelta,
-        });
+        let reply = '';
+        let nextInteractionId = activeSession.interactionId;
+        let orchWorkflow = 'local-gemma';
+        let orchVerificationStatus = 'not-applicable';
+        let orchConfidence = 1;
+        let orchMatchCount = 0;
 
-        if (orchResult.plan) {
-          setActiveTaskPlan(orchResult.plan);
+        if (executeLocally) {
+          // Phase 5.2 / 5.3: Strictly on-device offline inference — zero cloud calls, zero silent fallback.
+          const recentHistory = convMessagesRef.current
+            .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
+            .slice(-6)
+            .map((m) => ({
+              role: (m.role === 'assistant' ? 'nexus' : 'user') as 'user' | 'nexus',
+              text: m.text,
+            }));
+          const includeLocalMemories = settings.shareMemoryWithAI && !isPrivateConversation;
+          const localRes = await streamLocalGemmaChat({
+            message: cmd,
+            recentHistory,
+            memoryContext: includeLocalMemories ? memoryContext : undefined,
+            personaContext: buildProfileContextString(nexusProfile),
+            assistantName: settings.assistantName,
+            personalityTone: settings.personalityTone,
+            responseVerbosity: settings.responseVerbosity,
+            customInstructions: settings.customInstructions,
+            signal: controller.signal,
+            onDelta: applyDelta,
+          });
+          usedModel = localRes.model;
+          usedProvider = 'local-gemma';
+          usedFallback = false;
+          routingCategory = routingDecision.classification.category;
+          routingMode = routingDecision.mode;
+          nextInteractionId = localRes.interactionId || nextInteractionId;
+          reply = localRes.fullText.trim() || accumulatedText.trim() || 'Done.';
+          orchMatchCount = includeLocalMemories ? memoryContext.length : 0;
+        } else {
+          const allowCloudMemories = !routingDecision.stripMemoriesForCloud;
+          const orchResult = await intelligenceCore.orchestrate({
+            userInput: cmd,
+            conversationId: activeSession.id,
+            messages: routingDecision.stripHistoryForCloud ? [] : convMessagesRef.current,
+            pendingState: activeSession.pendingState,
+            pendingExecutionApproval: pendingExecApproval,
+            pendingSafetyAction: pendingSafetyAction
+              ? { id: pendingSafetyAction.id, title: pendingSafetyAction.title }
+              : null,
+            previousInteractionId: routingDecision.stripHistoryForCloud
+              ? undefined
+              : activeSession.interactionId,
+            memories: allowCloudMemories ? memories : [],
+            shareMemoryWithAI: allowCloudMemories,
+            selectedModel: routed.model,
+            routingPreferences: routingPrefs,
+            plannerContext: getDefaultPlannerContext({
+              serverOnline: serverHealth.status === 'online',
+            }),
+            allowExecution: false,
+            clientRequestId: opts?.clientRequestId,
+            signal: controller.signal,
+            modelPort,
+            onDelta: applyDelta,
+          });
+
+          if (orchResult.plan) {
+            setActiveTaskPlan(orchResult.plan);
+          }
+
+          if (orchResult.decision.modelId) usedModel = orchResult.decision.modelId;
+          if (orchResult.decision.provider) usedProvider = orchResult.decision.provider;
+          usedFallback = Boolean(orchResult.decision.fallbackUsed);
+          routingCategory = orchResult.decision.intentCategory || routingCategory;
+          routingMode = orchResult.decision.routingMode || routingMode;
+          nextInteractionId = orchResult.interactionId || nextInteractionId;
+          orchWorkflow = orchResult.decision.workflow;
+          orchVerificationStatus = orchResult.state.verification.status;
+          orchConfidence = orchResult.state.verification.confidence;
+          orchMatchCount = orchResult.state.retrievalSummary.matchCount;
+
+          reply = orchResult.finalText.trim() || accumulatedText.trim() || 'Done.';
         }
-
-        if (orchResult.decision.modelId) usedModel = orchResult.decision.modelId;
-        if (orchResult.decision.provider) usedProvider = orchResult.decision.provider;
-        usedFallback = Boolean(orchResult.decision.fallbackUsed);
-        routingCategory = orchResult.decision.intentCategory || routingCategory;
-        routingMode = orchResult.decision.routingMode || routingMode;
-
-        const reply = orchResult.finalText.trim() || accumulatedText.trim() || 'Done.';
         const pendingNext = detectAssistantPendingQuestion(reply);
 
         // Update EXISTING assistant message (never create a duplicate!)
@@ -1832,7 +1991,7 @@ export default function App() {
           )
         );
         const updatedSession = await updateSessionMeta(activeSession.id, {
-          interactionId: orchResult.interactionId || activeSession.interactionId,
+          interactionId: nextInteractionId,
           pendingState: pendingNext,
         });
         if (updatedSession) setConvSession(updatedSession);
@@ -1847,31 +2006,36 @@ export default function App() {
             ? `AI response (${usedProvider}:${usedModel}, fallback)`
             : `AI response (${usedProvider}:${usedModel})`,
           summary: reply.slice(0, 240),
-          source: 'IntelligenceCore',
+          source: executeLocally ? 'LocalGemma' : 'IntelligenceCore',
           durationMs: Date.now() - cmdStart,
           metadata: {
             provider: usedProvider,
             model: usedModel,
             category: routingCategory,
             routingMode,
-            workflow: orchResult.decision.workflow,
-            verificationStatus: orchResult.state.verification.status,
-            confidence: orchResult.state.verification.confidence,
+            workflow: orchWorkflow,
+            verificationStatus: orchVerificationStatus,
+            confidence: orchConfidence,
             usedFallback,
-            memoryContextCount: orchResult.state.retrievalSummary.matchCount,
+            memoryContextCount: orchMatchCount,
             conversationId: activeSession.id,
           },
         });
         setLastAssistantReply(reply);
         setCommandHistory((prev) => [...prev.slice(-19), { role: 'nexus', text: reply }]);
-        appendLog('info', 'AI', reply.slice(0, 140));
+        appendLog('info', executeLocally ? 'LocalGemma' : 'AI', reply.slice(0, 140));
         speakConfirmation(reply);
 
-        if (settings.autoLearnMemories) {
+        if (
+          settings.autoLearnMemories &&
+          !executeLocally &&
+          !isPrivateConversation &&
+          !routingDecision.privateGuardActive
+        ) {
           void extractMemoriesFromTurn({
             userMessage: cmd,
             assistantReply: reply,
-            model: settings.selectedModel,
+            model: activeCloudModel,
             conversationId: activeSession.id,
           }).then((learned) => {
             if (learned.length === 0) return;
@@ -1962,6 +2126,8 @@ export default function App() {
       activeExecutionRun,
       appendLog,
       handleRunAutonomousGoal,
+      isOnline,
+      localGemmaStatus,
       memories,
       memoryContext,
       nexusProfile,
@@ -1969,11 +2135,16 @@ export default function App() {
       recordTranscriptEvent,
       refreshConversationSessions,
       serverHealth.status,
+      serverStatus?.geminiKeyConfigured,
+      settings.allowCloudHistoryUpload,
       settings.assistantName,
       settings.autoLearnMemories,
       settings.customInstructions,
       settings.personalityTone,
+      settings.privateConversationMode,
+      settings.requireCloudConsentOnFallback,
       settings.responseVerbosity,
+      settings.routingMode,
       settings.selectedModel,
       settings.shareMemoryWithAI,
       settings.thinkingLevel,
@@ -2361,7 +2532,9 @@ export default function App() {
           messages: convMessagesRef.current,
           memories,
           shareMemoryWithAI: settings.shareMemoryWithAI,
-          selectedModel: settings.selectedModel,
+          selectedModel: isLocalGemmaModelId(settings.selectedModel)
+            ? 'gemini-3.5-flash-lite'
+            : settings.selectedModel,
           plannerContext: getDefaultPlannerContext({
             serverOnline: serverHealth.status === 'online',
           }),
@@ -2418,7 +2591,9 @@ export default function App() {
           ? retrieveMemoriesForTask(memories, { query: plan.summary, limit: 6 }).promptLines
           : [];
         const result = await startPlanExecution(plan, {
-          model: settings.selectedModel,
+          model: isLocalGemmaModelId(settings.selectedModel)
+            ? 'gemini-3.5-flash-lite'
+            : settings.selectedModel,
           memories,
           context: {
             serverOnline: serverHealth.status === 'online',
@@ -2768,7 +2943,11 @@ export default function App() {
 
             {secondaryView === 'vision' && (
               <VisionView
-                selectedModel={settings.selectedModel}
+                selectedModel={
+                  isLocalGemmaModelId(settings.selectedModel)
+                    ? 'gemini-3.5-flash-lite'
+                    : settings.selectedModel
+                }
                 thinkingLevel={settings.thinkingLevel}
                 allowVisionUploads={settings.allowVisionUploads}
                 ttsEngine={settings.ttsEngine}
@@ -2841,7 +3020,11 @@ export default function App() {
 
             {secondaryView === 'hub' && (
               <ControlHubView
-                selectedModel={settings.selectedModel}
+                selectedModel={
+                  isLocalGemmaModelId(settings.selectedModel)
+                    ? 'gemini-3.5-flash-lite'
+                    : settings.selectedModel
+                }
                 serverOnline={serverHealth.status === 'online'}
                 memoryContext={memoryContext}
                 memories={memories}
@@ -2935,6 +3118,40 @@ export default function App() {
                 }}
                 onClearVoiceHistory={() => voiceSessionManager.clearHistory()}
                 onUpdateSettings={handleUpdateSettings}
+                localGemmaStatus={localGemmaStatus}
+                cloudAvailable={
+                  isOnline &&
+                  serverHealth.status !== 'offline' &&
+                  serverStatus?.geminiKeyConfigured !== false
+                }
+                internetOnline={isOnline}
+                lastRoutingDecision={lastRoutingDecision}
+                onChangeRoutingMode={(mode: HybridRoutingMode) =>
+                  handleUpdateSettings({ routingMode: mode })
+                }
+                onTogglePrivateConversation={() => {
+                  const s = convSessionRef.current;
+                  if (s) {
+                    const nextPrivate = !s.isPrivate;
+                    void updateSessionMeta(s.id, { isPrivate: nextPrivate }).then((updated) => {
+                      if (updated) {
+                        setConvSession(updated);
+                        convSessionRef.current = updated;
+                      }
+                    });
+                    appendLog(
+                      'info',
+                      'Privacy',
+                      nextPrivate
+                        ? 'Private conversation enabled (Local Gemma by default).'
+                        : 'Private conversation disabled.'
+                    );
+                  } else {
+                    handleUpdateSettings({
+                      privateConversationMode: !settings.privateConversationMode,
+                    });
+                  }
+                }}
               />
             )}
 
@@ -2968,7 +3185,11 @@ export default function App() {
                 storageBackend={memoryBackend}
                 shareMemoryWithAI={settings.shareMemoryWithAI}
                 nexusProfile={nexusProfile}
-                selectedModel={settings.selectedModel}
+                selectedModel={
+                  isLocalGemmaModelId(settings.selectedModel)
+                    ? 'gemini-3.5-flash-lite'
+                    : settings.selectedModel
+                }
                 recentHistoryText={commandHistory.slice(-10).map((c) => `${c.role}: ${c.text}`)}
                 onToggleShareMemory={(enabled) =>
                   handleUpdateSettings({ shareMemoryWithAI: enabled })
@@ -3073,6 +3294,47 @@ export default function App() {
         }}
       />
 
+      {/* Phase 5.3: Hybrid Routing Consent / Manual Selection Modal */}
+      <RoutingConsentModal
+        decision={pendingRoutingPrompt?.decision ?? null}
+        hasLocalHistory={convMessages.some((m) => m.role === 'user' || m.role === 'assistant')}
+        onChooseLocal={() => {
+          const pending = pendingRoutingPrompt;
+          setPendingRoutingPrompt(null);
+          if (!pending) return;
+          void executeQuickCommandCore(pending.cmd, {
+            ...pending.opts,
+            skipUserLog: true,
+            manualChoice: 'local-gemma',
+          });
+        }}
+        onApproveCloud={({ includeLocalHistory, includeMemories }) => {
+          const pending = pendingRoutingPrompt;
+          setPendingRoutingPrompt(null);
+          if (!pending) return;
+          void executeQuickCommandCore(pending.cmd, {
+            ...pending.opts,
+            skipUserLog: true,
+            userApprovedCloudForRequest: true,
+            userApprovedLocalHistoryUpload: includeLocalHistory,
+            userApprovedMemoryUpload: includeMemories,
+          });
+        }}
+        onCancel={() => {
+          const pending = pendingRoutingPrompt;
+          setPendingRoutingPrompt(null);
+          if (!pending) return;
+          void recordTranscriptEvent({
+            role: 'system',
+            kind: 'status',
+            text: 'Request cancelled — no prompt was sent to Cloud Gemini.',
+            status: 'cancelled',
+            source: 'system',
+          });
+          appendLog('info', 'HybridRouter', 'User cancelled pending routing choice.');
+        }}
+      />
+
       {/* App Lock Modal */}
       {!isUnlocked && isAppLockConfigured(lockSettings) && (
         <AppLockModal
@@ -3093,7 +3355,11 @@ export default function App() {
       <BrainDumpModal
         open={brainDumpOpen}
         initialText={brainDumpInitialText}
-        selectedModel={settings.selectedModel}
+        selectedModel={
+          isLocalGemmaModelId(settings.selectedModel)
+            ? 'gemini-3.5-flash-lite'
+            : settings.selectedModel
+        }
         speechLanguage={settings.speechLanguage}
         onClose={() => setBrainDumpOpen(false)}
         onSaveMemory={(title, content, category) =>

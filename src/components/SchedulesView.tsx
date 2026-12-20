@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   CalendarClock,
@@ -6,11 +6,23 @@ import {
   CheckCircle2,
   Clock,
   Info,
+  Play,
   Plus,
+  StopCircle,
+  Timer,
   Trash2,
 } from 'lucide-react';
 import type { RepeatRule, ScheduleReminder } from '../core/types';
 import { formatDueLabel } from '../modules/schedules/scheduleService';
+import {
+  cancelScheduledTask,
+  deleteScheduledTask,
+  initSchedulerService,
+  loadScheduledTasks,
+  scheduleTaskFromPrompt,
+  subscribeScheduler,
+} from '../modules/scheduler/schedulerService';
+import type { ScheduledTask } from '../modules/scheduler/schedulerTypes';
 
 interface SchedulesViewProps {
   reminders: ScheduleReminder[];
@@ -46,6 +58,22 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
   const [repeat, setRepeat] = useState<RepeatRule>('once');
   const [note, setNote] = useState('');
 
+  // Phase 5.1 Scheduler state
+  const [scheduledPrompt, setScheduledPrompt] = useState('');
+  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([]);
+  const [schedulerError, setSchedulerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    initSchedulerService();
+    setScheduledTasks(loadScheduledTasks());
+    const unsubscribe = subscribeScheduler((tasks) => {
+      setScheduledTasks([...tasks]);
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
   const activeReminders = useMemo(
     () => reminders.filter((r) => !r.completed),
     [reminders]
@@ -67,6 +95,18 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
     setDueLocal(defaultDatetimeLocal());
   };
 
+  const handleSchedulePromptSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!scheduledPrompt.trim()) return;
+    setSchedulerError(null);
+    const res = scheduleTaskFromPrompt(scheduledPrompt.trim());
+    if ('success' in res && !res.success) {
+      setSchedulerError(res.error);
+    } else {
+      setScheduledPrompt('');
+    }
+  };
+
   return (
     <section aria-label="Schedules and Reminders" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -75,7 +115,7 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
             Schedules & Reminders
           </h2>
           <p className="text-xs text-slate-400">
-            Stage 6 · Local reminders, repeating schedules, and notification alerts
+            Phase 5.1 & Stage 6 · Delayed automation tasks, live countdowns, and reminders
           </p>
         </div>
 
@@ -94,6 +134,107 @@ export const SchedulesView: React.FC<SchedulesViewProps> = ({
                 : 'Enable Alerts'}
           </span>
         </button>
+      </div>
+
+      {/* Phase 5.1 Delayed Automation Scheduler Panel */}
+      <div className="nexus-panel rounded-2xl p-4 sm:p-5 space-y-3 border border-teal-500/30">
+        <div className="flex items-center gap-2">
+          <Timer className="h-4 w-4 text-teal-400" aria-hidden="true" />
+          <h3 className="font-display text-sm font-semibold text-slate-100">
+            Delayed Automation Task Scheduler (Phase 5.1)
+          </h3>
+        </div>
+        <p className="text-xs text-slate-400">
+          Schedule natural-language tasks with precise delays (e.g. &quot;Open YouTube after 10 seconds&quot;).
+        </p>
+
+        <form onSubmit={handleSchedulePromptSubmit} className="flex flex-col sm:flex-row gap-2.5">
+          <input
+            type="text"
+            placeholder="e.g. Open YouTube after 10 seconds or Instagram in 2 minutes"
+            value={scheduledPrompt}
+            onChange={(e) => setScheduledPrompt(e.target.value)}
+            className="h-11 flex-1 rounded-xl border border-white/12 bg-[#141A22] px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-teal-300/60 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-teal-500 px-4 text-xs font-semibold text-slate-950 hover:bg-teal-400 shrink-0"
+          >
+            <Play className="h-4 w-4" aria-hidden="true" />
+            <span>Schedule Task</span>
+          </button>
+        </form>
+
+        {schedulerError && (
+          <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2">
+            {schedulerError}
+          </p>
+        )}
+
+        {/* Scheduled Tasks List */}
+        {scheduledTasks.length > 0 && (
+          <div className="mt-3 space-y-2.5">
+            <h4 className="text-xs font-semibold text-slate-300">
+              Active & Recent Scheduled Tasks ({scheduledTasks.length})
+            </h4>
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              {scheduledTasks.map((t) => {
+                const isActive = t.status === 'scheduled' || t.status === 'countdown' || t.status === 'waiting' || t.status === 'executing';
+                return (
+                  <div
+                    key={t.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-white/[0.08] bg-black/30 p-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-display font-medium text-slate-100">
+                          {t.actionTitle}
+                        </span>
+                        <span className="rounded bg-teal-500/15 px-2 py-0.5 text-[10px] font-mono font-medium text-teal-300 uppercase">
+                          {t.status}
+                        </span>
+                        {isActive && (
+                          <span className="font-mono font-semibold text-amber-300">
+                            ⏱️ {t.remainingSeconds}s remaining
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400 truncate">
+                        Prompt: &quot;{t.rawPrompt}&quot;
+                      </p>
+                      {t.executionResult && (
+                        <p className="mt-1 text-[11px] text-sky-300">
+                          Result: {t.executionResult.note || (t.executionResult.ok ? 'Verified Success' : 'Execution completed')}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isActive && (
+                        <button
+                          type="button"
+                          onClick={() => cancelScheduledTask(t.id)}
+                          className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200 hover:bg-amber-500/20"
+                        >
+                          <StopCircle className="h-3.5 w-3.5" />
+                          <span>Cancel</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => deleteScheduledTask(t.id)}
+                        className="flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-red-300"
+                        aria-label="Delete scheduled task record"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Create Reminder Form */}

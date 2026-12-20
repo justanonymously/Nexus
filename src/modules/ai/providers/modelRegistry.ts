@@ -161,10 +161,41 @@ export const DEFAULT_GEMINI_MODELS: ModelMetadata[] = [
   },
 ];
 
-export function createDefaultModelRegistry(): ModelRegistry {
+export const DEFAULT_LOCAL_GEMMA_MODELS: ModelMetadata[] = [
+  {
+    id: 'gemma-4-e2b-it',
+    provider: 'local-gemma',
+    modelId: 'gemma-4-e2b-it',
+    displayName: 'Gemma 4 E2B Instruct (On-Device)',
+    description:
+      'On-device offline model running via Android LiteRT-LM 0.21.0 (.litertlm weights stored outside APK).',
+    capabilities: ['chat', 'streaming', 'reasoning'],
+    contextWindowTokens: 4096,
+    specsVerified: true,
+    supportsStreaming: true,
+    supportsVision: false,
+    supportsJson: false,
+    available: false,
+    configRequirements: [
+      {
+        envVar: 'ANDROID_LITERTLM_MODEL_FILE',
+        required: true,
+        description: 'User-downloaded or imported gemma-4-E2B-it.litertlm file in noBackupFilesDir.',
+        secret: false,
+      },
+    ],
+  },
+];
+
+export function createDefaultModelRegistry(options?: { includeLocal?: boolean }): ModelRegistry {
   const registry = new ModelRegistry();
   for (const model of DEFAULT_GEMINI_MODELS) {
     registry.register(model);
+  }
+  if (options?.includeLocal) {
+    for (const model of DEFAULT_LOCAL_GEMMA_MODELS) {
+      registry.register(model);
+    }
   }
   return registry;
 }

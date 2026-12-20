@@ -69,4 +69,6 @@ export interface ConversationSession {
   pendingState?: PendingInteractionState | null;
   messageCount: number;
   lastMessagePreview: string;
+  /** When true, prompts in this conversation stay on Local Gemma unless the user explicitly approves cloud usage. */
+  isPrivate?: boolean;
 }

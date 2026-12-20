@@ -103,6 +103,14 @@
         android:theme="@style/Theme.Nexus"
         android:usesCleartextTraffic="false">
 
+        <!-- Optional OpenCL native libraries for LiteRT-LM GPU acceleration; CPU fallback preserved when absent -->
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"

@@ -38,8 +38,12 @@ import type {
 import { TaskPlanPanel } from './TaskPlanPanel';
 import { ConversationTranscript } from './ConversationTranscript';
 import { VoiceConsolePanel } from './VoiceConsolePanel';
+import { ModelRoutingBar } from './ModelRoutingBar';
 import type { VoicePlaybackSnapshot } from '../modules/voice/voiceService';
 import type { VoiceSessionSnapshot } from '../modules/voice/voiceSessionManager';
+import type { HybridRoutingMode } from '../core/types';
+import type { LocalGemmaStatus } from '../modules/ai/providers/localGemmaTypes';
+import type { HybridRoutingDecision } from '../modules/ai/router/hybridRouter';
 
 interface HomeViewProps {
   coreState: AssistantState;
@@ -97,6 +101,12 @@ interface HomeViewProps {
   onAcceptVoiceConsent?: () => void;
   onClearVoiceHistory?: () => void;
   onUpdateSettings?: (patch: Partial<NexusSettings>) => void;
+  localGemmaStatus?: LocalGemmaStatus;
+  cloudAvailable?: boolean;
+  internetOnline?: boolean;
+  lastRoutingDecision?: HybridRoutingDecision | null;
+  onChangeRoutingMode?: (mode: HybridRoutingMode) => void;
+  onTogglePrivateConversation?: () => void;
 }
 
 const CARD_LABELS = ['Live Agent', 'Quick Skills', 'Activity', 'Permissions'];
@@ -157,6 +167,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onAcceptVoiceConsent,
   onClearVoiceHistory,
   onUpdateSettings,
+  localGemmaStatus,
+  cloudAvailable = false,
+  internetOnline = true,
+  lastRoutingDecision = null,
+  onChangeRoutingMode,
+  onTogglePrivateConversation,
 }) => {
   const [commandText, setCommandText] = useState('');
   const [logExpanded, setLogExpanded] = useState(false);
@@ -485,6 +501,23 @@ export const HomeView: React.FC<HomeViewProps> = ({
           />
         );
       })}
+
+      {/* INTELLIGENT LOCAL/CLOUD ROUTING BAR (Phase 5.3) */}
+      {localGemmaStatus && onChangeRoutingMode && onTogglePrivateConversation && (
+        <ModelRoutingBar
+          routingMode={settings.routingMode}
+          privateConversation={Boolean(conversationSession?.isPrivate || settings.privateConversationMode)}
+          shareMemoryWithAI={settings.shareMemoryWithAI}
+          allowCloudHistoryUpload={settings.allowCloudHistoryUpload}
+          localStatus={localGemmaStatus}
+          cloudAvailable={cloudAvailable}
+          internetOnline={internetOnline}
+          lastDecision={lastRoutingDecision}
+          onChangeMode={onChangeRoutingMode}
+          onTogglePrivate={onTogglePrivateConversation}
+          onOpenSettings={() => onNavigate('settings')}
+        />
+      )}
 
       {/* PERSISTENT LIVE CONVERSATION TRANSCRIPT (Phase 4.2.1) */}
       {onNewConversation &&

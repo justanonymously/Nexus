@@ -27,6 +27,7 @@ import type {
   MemoryCategory,
   ModuleId,
   NavSection,
+  NexusModelId,
   NexusProfile,
   RepeatRule,
   ThinkingLevelPreset,
@@ -90,7 +91,14 @@ import {
   toggleNativeTorch,
   vibrateNativeDevice,
 } from '../core/nativeBridge';
-import { AiServiceError, streamGeminiChat } from '../modules/ai/aiService';
+import {
+  AiServiceError,
+  isLocalGemmaModelId,
+  streamGeminiChat,
+  streamLocalGemmaChat,
+} from '../modules/ai/aiService';
+import { defaultLocalGemmaBridge } from '../modules/ai/providers/localGemmaBridge';
+import { evaluateHybridRoute } from '../modules/ai/router/hybridRouter';
 import {
   buildProfileContextString,
   evolveNexusProfile,
@@ -140,7 +148,7 @@ export interface CommandEntry {
 
 interface CommandDockProps {
   coreState: AssistantState;
-  selectedModel: GeminiModelId;
+  selectedModel: NexusModelId;
   thinkingLevel: ThinkingLevelPreset;
   ttsEngine: TtsEngineMode;
   geminiVoice: GeminiMaleVoice;
@@ -805,11 +813,14 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         setIsStreaming(true);
         onSetCoreState('thinking');
         try {
+          const cloudModel: GeminiModelId = isLocalGemmaModelId(selectedModel)
+            ? 'gemini-3.5-flash-lite'
+            : selectedModel;
           const evolved = await evolveNexusProfile({
             currentProfile: nexusProfile,
             memories: memoryContext,
             recentHistory: history.slice(-10).map((h) => `${h.role}: ${h.text}`),
-            model: selectedModel,
+            model: cloudModel,
           });
           onUpdateNexusProfile({
             ...nexusProfile,
@@ -897,9 +908,12 @@ export const CommandDock: React.FC<CommandDockProps> = ({
           },
         ]);
         try {
+          const cloudModel: GeminiModelId = isLocalGemmaModelId(selectedModel)
+            ? 'gemini-3.5-flash-lite'
+            : selectedModel;
           const outcome = await runAutonomousScreenAgent({
             goal: matchedPhoneCmd.goal,
-            model: selectedModel,
+            model: cloudModel,
             maxSteps: 16,
             signal: controller.signal,
             onStep: (st) => {
@@ -1595,25 +1609,74 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         : null;
 
     try {
-      const result = await streamGeminiChat({
+      const explicitLocal = isLocalGemmaModelId(selectedModel);
+      const routeDecision = evaluateHybridRoute({
         message: trimmed,
-        model: selectedModel,
-        thinkingLevel,
-        recentHistory: recentContext,
-        memoryContext: shareMemoryWithAI && memoryContext.length > 0 ? memoryContext : undefined,
-        personaContext: buildProfileContextString(nexusProfile),
-        signal: controller.signal,
-        onDelta: (chunk) => {
-          streamSpeech?.pushDelta(chunk);
-          onSetHistory((prev) =>
-            prev.map((entry) =>
-              entry.id === replyId
-                ? { ...entry, text: stripMarkdownArtifacts(entry.text + chunk) }
-                : entry
-            )
-          );
+        historyTextLength: recentContext.reduce((acc, m) => acc + m.text.length, 0),
+        mode: explicitLocal ? 'local-only' : 'intelligent',
+        preferredModel: selectedModel,
+        availability: {
+          local: defaultLocalGemmaBridge.getStatus(),
+          internetOnline: typeof navigator === 'undefined' ? true : navigator.onLine,
+          cloudConfigured: geminiReady !== false,
+        },
+        privacy: {
+          isPrivateConversation: explicitLocal,
+          shareMemoryWithAI,
+          allowCloudHistoryUpload: false,
+          requireCloudConsentOnFallback: false,
         },
       });
+      if (routeDecision.action === 'blocked' || routeDecision.action === 'request_consent' || routeDecision.action === 'manual_choice') {
+        throw new AiServiceError(
+          routeDecision.reason,
+          routeDecision.action === 'blocked' ? 'ROUTING_BLOCKED' : 'CONSENT_REQUIRED'
+        );
+      }
+      const useLocalGemma = routeDecision.action === 'execute_local';
+      const result = useLocalGemma
+        ? await streamLocalGemmaChat({
+            message: trimmed,
+            recentHistory: recentContext,
+            memoryContext: shareMemoryWithAI && memoryContext.length > 0 ? memoryContext : undefined,
+            personaContext: buildProfileContextString(nexusProfile),
+            signal: controller.signal,
+            onDelta: (chunk) => {
+              streamSpeech?.pushDelta(chunk);
+              onSetHistory((prev) =>
+                prev.map((entry) =>
+                  entry.id === replyId
+                    ? { ...entry, text: stripMarkdownArtifacts(entry.text + chunk) }
+                    : entry
+                )
+              );
+            },
+          })
+        : await streamGeminiChat({
+            message: trimmed,
+            model:
+              routeDecision.targetModelId === 'gemini-4-hydrogen'
+                ? 'gemini-4-hydrogen'
+                : 'gemini-3.5-flash-lite',
+            thinkingLevel,
+            recentHistory: routeDecision.stripHistoryForCloud ? undefined : recentContext,
+            memoryContext:
+              !routeDecision.stripMemoriesForCloud && memoryContext.length > 0
+                ? memoryContext
+                : undefined,
+            personaContext: buildProfileContextString(nexusProfile),
+            signal: controller.signal,
+            onDelta: (chunk) => {
+              streamSpeech?.pushDelta(chunk);
+              onSetHistory((prev) =>
+                prev.map((entry) =>
+                  entry.id === replyId
+                    ? { ...entry, text: stripMarkdownArtifacts(entry.text + chunk) }
+                    : entry
+                )
+              );
+            },
+          });
 
       const finalReply = stripMarkdownArtifacts(result.fullText.trim());
       if (!finalReply) {
@@ -1623,7 +1686,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             entry.id === replyId
               ? {
                   ...entry,
-                  text: 'Gemini completed without returning text output.',
+                  text: useLocalGemma
+                    ? 'Local Gemma completed without returning text output.'
+                    : 'Gemini completed without returning text output.',
                 }
               : entry
           )
@@ -1642,7 +1707,11 @@ export const CommandDock: React.FC<CommandDockProps> = ({
         }
       }
 
-      onLogEvent('info', 'GeminiAI', `Completed response using ${selectedModel}.`);
+      onLogEvent(
+        'info',
+        useLocalGemma ? 'LocalGemma' : 'GeminiAI',
+        `Completed response using ${selectedModel}.`
+      );
     } catch (err) {
       streamSpeech?.cancel();
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1776,8 +1845,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
 
         <div className="flex items-center gap-2">
           <span className="hidden sm:inline font-mono-tabular text-xs text-slate-400">
-            {selectedModel === 'gemini-3.5-flash-lite' ? 'Fast Mode' : 'Hydrogen'} ·{' '}
-            {geminiReady === false ? 'Key missing' : 'Ready'}
+            {selectedModel === 'gemma-4-e2b-it'
+              ? 'Gemma 4 E2B · Offline'
+              : `${selectedModel === 'gemini-3.5-flash-lite' ? 'Fast Mode' : 'Hydrogen'} · ${geminiReady === false ? 'Key missing' : 'Ready'}`}
             {shareMemoryWithAI && memoryContext.length > 0
               ? ` · ${memoryContext.length} Memory`
               : ''}

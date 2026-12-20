@@ -109,16 +109,121 @@ class NexusNotificationListenerService : NotificationListenerService() {
             }.toString()
         }
 
-        fun dismissNotificationByKey(key: String): Boolean {
-            val svc = activeInstance ?: return false
-            if (!isConnected || key.isBlank()) return false
-            return try {
-                svc.cancelNotification(key)
-                capturedAllNotifications.removeIf { it["key"] == key }
-                true
-            } catch (_: Exception) {
-                false
+        fun dismissNotificationByKeyDetailed(key: String): JSONObject {
+            val svc = activeInstance ?: return JSONObject().apply {
+                put("ok", false)
+                put("dispatched", false)
+                put("executed", false)
+                put("verified", false)
+                put("status", "failed")
+                put("errorCode", "PERMISSION_DENIED")
+                put("reason", "NotificationListenerService is not active.")
             }
+            if (!isConnected || key.isBlank()) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("dispatched", false)
+                    put("executed", false)
+                    put("verified", false)
+                    put("status", "failed")
+                    put("errorCode", if (!isConnected) "PERMISSION_DENIED" else "INVALID_PARAMS")
+                    put("reason", if (!isConnected) "NotificationListenerService is disconnected." else "Notification key is required.")
+                }
+            }
+            return try {
+                val beforeList = svc.activeNotifications
+                if (beforeList != null) {
+                    val target = beforeList.firstOrNull { it.key == key }
+                    if (target == null) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("dispatched", false)
+                            put("executed", false)
+                            put("verified", false)
+                            put("status", "failed")
+                            put("errorCode", "EXECUTION_FAILED")
+                            put("reason", "Notification key is not currently active.")
+                        }
+                    }
+                    if (!target.isClearable) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("dispatched", false)
+                            put("executed", false)
+                            put("verified", false)
+                            put("status", "failed")
+                            put("errorCode", "EXECUTION_FAILED")
+                            put("reason", "Notification is ongoing or non-clearable.")
+                        }
+                    }
+                }
+
+                svc.cancelNotification(key)
+
+                val afterList = try {
+                    svc.activeNotifications
+                } catch (_: Exception) {
+                    null
+                }
+                if (afterList == null) {
+                    return JSONObject().apply {
+                        put("ok", true)
+                        put("dispatched", true)
+                        put("executed", true)
+                        put("verified", false)
+                        put("status", "unconfirmed")
+                        put("reason", "cancelNotification dispatched; activeNotifications readback unavailable.")
+                    }
+                }
+
+                val stillPresent = afterList.any { it.key == key }
+                if (!stillPresent) {
+                    capturedAllNotifications.removeIf { it["key"] == key }
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("dispatched", true)
+                        put("executed", true)
+                        put("verified", true)
+                        put("status", "verified")
+                        put("reason", "Notification confirmed removed from activeNotifications.")
+                        put("evidence", JSONObject().apply {
+                            put("predicateKind", "notification_removed")
+                            put("source", "notification-listener")
+                            put("observedValue", false)
+                            put("expectedValue", false)
+                        })
+                    }
+                } else {
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("dispatched", true)
+                        put("executed", true)
+                        put("verified", false)
+                        put("status", "dispatched")
+                        put("reason", "cancelNotification dispatched; notification is still active pending asynchronous removal.")
+                        put("evidence", JSONObject().apply {
+                            put("predicateKind", "notification_removed")
+                            put("source", "notification-listener")
+                            put("observedValue", true)
+                            put("expectedValue", false)
+                        })
+                    }
+                }
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("dispatched", false)
+                    put("executed", false)
+                    put("verified", false)
+                    put("status", "failed")
+                    put("errorCode", "EXECUTION_FAILED")
+                    put("reason", e.message ?: "cancelNotification threw an exception.")
+                }
+            }
+        }
+
+        fun dismissNotificationByKey(key: String): Boolean {
+            return dismissNotificationByKeyDetailed(key).optBoolean("verified", false)
         }
 
         fun triggerActionByKey(key: String, actionIndex: Int): Boolean {

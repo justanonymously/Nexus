@@ -171,15 +171,22 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
       params: enabled === undefined ? {} : { enabled },
       signal: ctx.signal,
     });
+    const ok = res.ok && res.verified;
     return {
-      ok: res.ok && res.verified,
-      verified: res.verified,
-      retryable: false,
-      outputSummary: res.ok
+      ok,
+      verified: ok,
+      verificationStatus: res.verificationStatus ?? (ok ? 'verified' : 'failed'),
+      verificationReason: res.verificationReason,
+      verificationEvidence: res.verificationEvidence ?? null,
+      canonicalActionId: res.canonicalActionId,
+      requestId: res.requestId,
+      structuredError: res.structuredError,
+      retryable: res.structuredError?.retryable ?? false,
+      outputSummary: ok
         ? `Flashlight verified ${res.data?.torchOn ? 'ON' : 'OFF'}.`
-        : res.errorMessage ?? 'Flashlight control unavailable.',
-      errorCode: res.ok ? undefined : res.errorCode ?? 'TORCH_FAILED',
-      errorMessage: res.ok ? undefined : res.errorMessage,
+        : res.verificationReason ?? res.errorMessage ?? 'Flashlight control unavailable.',
+      errorCode: ok ? undefined : res.structuredError?.errorCode ?? res.errorCode ?? 'EXECUTION_FAILED',
+      errorMessage: ok ? undefined : res.errorMessage ?? res.verificationReason,
     };
   },
 
@@ -192,13 +199,24 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
         params: { muted },
         signal: ctx.signal,
       });
+      const ok = res.ok && res.verified;
       return {
-        ok: res.ok && res.verified,
-        verified: res.verified,
-        retryable: false,
-        outputSummary: res.ok ? (muted ? 'Device muted.' : 'Device unmuted.') : res.errorMessage ?? 'Volume mute failed.',
-        errorCode: res.ok ? undefined : res.errorCode ?? 'VOLUME_FAILED',
-        errorMessage: res.ok ? undefined : res.errorMessage,
+        ok,
+        verified: ok,
+        verificationStatus: res.verificationStatus ?? (ok ? 'verified' : 'failed'),
+        verificationReason: res.verificationReason,
+        verificationEvidence: res.verificationEvidence ?? null,
+        canonicalActionId: res.canonicalActionId,
+        requestId: res.requestId,
+        structuredError: res.structuredError,
+        retryable: res.structuredError?.retryable ?? false,
+        outputSummary: ok
+          ? muted
+            ? 'Device muted.'
+            : 'Device unmuted.'
+          : res.verificationReason ?? res.errorMessage ?? 'Volume mute failed.',
+        errorCode: ok ? undefined : res.structuredError?.errorCode ?? res.errorCode ?? 'EXECUTION_FAILED',
+        errorMessage: ok ? undefined : res.errorMessage ?? res.verificationReason,
       };
     }
     const delta = /\bdown\b|\blower\b/.test(lower) ? -1 : 1;
@@ -207,35 +225,50 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
       params: { stream: 'media', delta },
       signal: ctx.signal,
     });
+    const ok = res.ok && res.verified;
     return {
-      ok: res.ok && res.verified,
-      verified: res.verified,
-      retryable: false,
-      outputSummary: res.ok
+      ok,
+      verified: ok,
+      verificationStatus: res.verificationStatus ?? (ok ? 'verified' : 'failed'),
+      verificationReason: res.verificationReason,
+      verificationEvidence: res.verificationEvidence ?? null,
+      canonicalActionId: res.canonicalActionId,
+      requestId: res.requestId,
+      structuredError: res.structuredError,
+      retryable: res.structuredError?.retryable ?? false,
+      outputSummary: ok
         ? `Media volume verified at ${res.data?.percent ?? '?'}%.`
-        : res.errorMessage ?? 'Volume adjustment failed.',
-      errorCode: res.ok ? undefined : res.errorCode ?? 'VOLUME_FAILED',
-      errorMessage: res.ok ? undefined : res.errorMessage,
+        : res.verificationReason ?? res.errorMessage ?? 'Volume adjustment failed.',
+      errorCode: ok ? undefined : res.structuredError?.errorCode ?? res.errorCode ?? 'EXECUTION_FAILED',
+      errorMessage: ok ? undefined : res.errorMessage ?? res.verificationReason,
     };
   },
 
   'device.brightness': async (ctx) => {
     const match = ctx.step.objective.match(/(\d{1,3})\s*%/);
     const pct = match ? Math.min(100, Math.max(1, Number(match[1]))) : 50;
-    const res = await dispatchNativeCommand<{ actualPercent?: number }>({
+    const res = await dispatchNativeCommand<{ actualPercent?: number; percent?: number }>({
       command: 'device.set_brightness',
       params: { percent: pct },
       signal: ctx.signal,
     });
+    const ok = res.ok && res.verified;
+    const observedPct = res.data?.actualPercent ?? res.data?.percent ?? pct;
     return {
-      ok: res.ok && res.verified,
-      verified: res.verified,
-      retryable: false,
-      outputSummary: res.ok
-        ? `Brightness verified at ${res.data?.actualPercent ?? pct}%.`
-        : res.errorMessage ?? 'Brightness adjustment failed.',
-      errorCode: res.ok ? undefined : res.errorCode ?? 'BRIGHTNESS_FAILED',
-      errorMessage: res.ok ? undefined : res.errorMessage,
+      ok,
+      verified: ok,
+      verificationStatus: res.verificationStatus ?? (ok ? 'verified' : 'failed'),
+      verificationReason: res.verificationReason,
+      verificationEvidence: res.verificationEvidence ?? null,
+      canonicalActionId: res.canonicalActionId,
+      requestId: res.requestId,
+      structuredError: res.structuredError,
+      retryable: res.structuredError?.retryable ?? false,
+      outputSummary: ok
+        ? `Brightness verified at ${observedPct}%.`
+        : res.verificationReason ?? res.errorMessage ?? 'Brightness adjustment failed.',
+      errorCode: ok ? undefined : res.structuredError?.errorCode ?? res.errorCode ?? 'EXECUTION_FAILED',
+      errorMessage: ok ? undefined : res.errorMessage ?? res.verificationReason,
     };
   },
 
@@ -247,13 +280,22 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
       params: { screen },
       signal: ctx.signal,
     });
+    const ok = res.ok && res.verified;
     return {
-      ok: res.ok && res.verified,
-      verified: res.verified,
-      retryable: false,
-      outputSummary: res.ok ? `Opened Android ${screen} settings.` : res.errorMessage ?? 'Settings open failed.',
-      errorCode: res.ok ? undefined : res.errorCode ?? 'SETTINGS_FAILED',
-      errorMessage: res.ok ? undefined : res.errorMessage,
+      ok,
+      verified: ok,
+      verificationStatus: res.verificationStatus ?? (ok ? 'verified' : 'failed'),
+      verificationReason: res.verificationReason,
+      verificationEvidence: res.verificationEvidence ?? null,
+      canonicalActionId: res.canonicalActionId,
+      requestId: res.requestId,
+      structuredError: res.structuredError,
+      retryable: res.structuredError?.retryable ?? false,
+      outputSummary: ok
+        ? `Opened Android ${screen} settings.`
+        : res.verificationReason ?? res.errorMessage ?? 'Settings open failed.',
+      errorCode: ok ? undefined : res.structuredError?.errorCode ?? res.errorCode ?? 'EXECUTION_FAILED',
+      errorMessage: ok ? undefined : res.errorMessage ?? res.verificationReason,
     };
   },
 
@@ -262,8 +304,9 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
       return {
         ok: false,
         verified: false,
+        verificationStatus: 'failed',
         retryable: false,
-        errorCode: 'NATIVE_REQUIRED',
+        errorCode: 'NATIVE_BRIDGE_UNAVAILABLE',
         errorMessage: 'App launching requires the installed Android APK (com.nexus.assistant).',
         outputSummary: 'Unavailable in browser mode.',
       };
@@ -282,13 +325,19 @@ export const REAL_TOOL_EXECUTORS: Record<TaskToolId, ToolExecutorFn> = {
     return {
       ok,
       verified: ok,
-      retryable: false,
+      verificationStatus: res.verificationStatus ?? (ok ? 'verified' : 'failed'),
+      verificationReason: res.verificationReason,
+      verificationEvidence: res.verificationEvidence ?? null,
+      canonicalActionId: res.canonicalActionId,
+      requestId: res.requestId,
+      structuredError: res.structuredError,
+      retryable: res.structuredError?.retryable ?? false,
       outputSummary: ok
         ? `Launched native app "${appName}" (${launchedName}).`
-        : res.errorMessage ?? `Could not launch "${appName}".`,
+        : res.verificationReason ?? res.errorMessage ?? `Could not launch "${appName}".`,
       data: ok ? { packageName: launchedName } : undefined,
-      errorCode: ok ? undefined : res.errorCode ?? 'APP_LAUNCH_FAILED',
-      errorMessage: ok ? undefined : res.errorMessage ?? `Android did not launch "${appName}".`,
+      errorCode: ok ? undefined : res.structuredError?.errorCode ?? res.errorCode ?? 'APP_LAUNCH_FAILED',
+      errorMessage: ok ? undefined : res.errorMessage ?? res.verificationReason ?? `Android did not launch "${appName}".`,
     };
   },
 

@@ -9,6 +9,7 @@
  */
 
 import {
+  accessibilityClickAtNative,
   canWriteNativeSettings,
   cancelRawTypedCommand,
   consumePendingNativeCommandResults,
@@ -44,6 +45,20 @@ import {
 } from '../../core/nativeBridge';
 import { recordAuditLog } from '../safety/safetyGuardrails';
 import { recordTimelineEvent } from '../timeline/timelineStore';
+import {
+  classifyNativeVerificationStatus,
+  type VerificationEvidence,
+  type VerificationOutcomeState,
+} from '../nmai/verificationEngine';
+import {
+  classifyNativeError,
+  type NmaiStructuredError,
+} from '../nmai/errorRecovery';
+import {
+  requiresActionApproval,
+  resolveUnifiedAction,
+  validateActionArguments,
+} from '../nmai/unifiedActionRegistry';
 
 export const NATIVE_BRIDGE_MIN_VERSION = 2;
 
@@ -53,6 +68,8 @@ export type NativeErrorCode =
   | 'UNSUPPORTED_BY_OS'
   | 'UNSUPPORTED_COMMAND'
   | 'VERIFICATION_FAILED'
+  | 'VERIFICATION_UNCONFIRMED'
+  | 'VERIFICATION_PENDING'
   | 'TIMEOUT'
   | 'CANCELLED'
   | 'INVALID_PARAMS'
@@ -76,6 +93,7 @@ export type NativeCommandName =
   | 'accessibility.find_elements'
   | 'accessibility.click_text'
   | 'accessibility.click_id'
+  | 'accessibility.click_at'
   | 'accessibility.type_text'
   | 'accessibility.scroll'
   | 'accessibility.global_action'
@@ -122,13 +140,23 @@ export type CancellationOutcome =
 export interface NativeCommandResponse<T = Record<string, unknown>> {
   ok: boolean;
   verified: boolean;
+  /** Explicit 5-state NMAI verification outcome (backward-compatible optional). */
+  verificationStatus?: VerificationOutcomeState;
+  dispatched?: boolean;
+  executed?: boolean;
+  verificationReason?: string;
+  verificationEvidence?: VerificationEvidence | null;
   requestId: string;
   command: NativeCommandName;
+  /** Canonical NMAI Stage 3 action ID resolved from the unified registry. */
+  canonicalActionId?: string;
   platform: 'android-apk' | 'web-pwa';
   bridgeVersion: number;
   durationMs: number;
   errorCode?: NativeErrorCode;
   errorMessage?: string;
+  /** Structured NMAI Stage 3 error payload when not verified. */
+  structuredError?: NmaiStructuredError;
   data?: T;
   deduplicated?: boolean;
   cancellationOutcome?: CancellationOutcome;
@@ -214,6 +242,7 @@ export interface NativeEventRecord {
 const COMMANDS_REQUIRING_APPROVAL = new Set<NativeCommandName>([
   'accessibility.click_text',
   'accessibility.click_id',
+  'accessibility.click_at',
   'accessibility.type_text',
   'accessibility.scroll',
   'accessibility.global_action',
@@ -331,6 +360,11 @@ function validateCommandParams(
   command: NativeCommandName,
   params: Record<string, unknown>
 ): string | null {
+  const unified = resolveUnifiedAction(command);
+  if (unified) {
+    const check = validateActionArguments(unified, params);
+    if (!check.valid) return check.errorMessage;
+  }
   switch (command) {
     case 'device.set_volume':
       if (params.percent !== undefined) {
@@ -353,6 +387,14 @@ function validateCommandParams(
         return 'accessibility.click_id requires a non-empty viewId.';
       }
       return null;
+    case 'accessibility.click_at': {
+      const x = Number(params.x);
+      const y = Number(params.y);
+      if (typeof params.x !== 'number' || typeof params.y !== 'number' || Number.isNaN(x) || Number.isNaN(y)) {
+        return 'accessibility.click_at requires numeric x and y coordinates.';
+      }
+      return null;
+    }
     case 'accessibility.type_text':
       if (typeof params.text !== 'string') {
         return 'accessibility.type_text requires string text.';
@@ -401,16 +443,35 @@ function tryLegacyFallback<T>(
   switch (command) {
     case 'device.diagnostics': {
       const report = getNativeDeviceIntelligenceReport();
+      const ok = Boolean(report);
       return {
-        ok: Boolean(report),
-        verified: Boolean(report),
+        ok,
+        verified: ok,
+        verificationStatus: ok ? 'verified' : 'failed',
+        dispatched: true,
+        executed: ok,
+        verificationReason: ok
+          ? 'Live device diagnostics report returned by native bridge.'
+          : 'Device intelligence report unavailable.',
+        verificationEvidence: ok
+          ? {
+              predicateKind: 'none',
+              source: 'hardware-readback',
+              observedValue: 'report-present',
+              expectedValue: 'report-present',
+              capturedAt: new Date().toISOString(),
+              attempts: 1,
+              elapsedMs: Date.now() - startedMs,
+              note: 'Live device diagnostics report readback snapshot.',
+            }
+          : null,
         requestId,
         command,
         platform: 'android-apk',
         bridgeVersion: 1,
         durationMs: Date.now() - startedMs,
-        errorCode: report ? undefined : 'EXECUTION_FAILED',
-        errorMessage: report ? undefined : 'Device intelligence report unavailable.',
+        errorCode: ok ? undefined : 'EXECUTION_FAILED',
+        errorMessage: ok ? undefined : 'Device intelligence report unavailable.',
         data: (report ?? undefined) as T | undefined,
       };
     }
@@ -431,32 +492,65 @@ function tryLegacyFallback<T>(
       const target =
         typeof params.enabled === 'boolean' ? params.enabled : !isNativeTorchOn();
       const ok = setNativeTorch(target);
+      const actualTorch = isNativeTorchOn();
+      const matched = ok && actualTorch === target;
       return {
-        ok,
-        verified: ok && isNativeTorchOn() === target,
+        ok: matched,
+        verified: matched,
+        verificationStatus: matched ? 'verified' : 'failed',
+        dispatched: true,
+        executed: ok,
+        verificationReason: matched
+          ? `Torch state readback verified as ${actualTorch ? 'ON' : 'OFF'}.`
+          : `Torch state readback mismatch: expected ${target}, observed ${actualTorch}.`,
+        verificationEvidence: {
+          predicateKind: 'torch_state',
+          source: 'hardware-readback',
+          observedValue: actualTorch,
+          expectedValue: target,
+          capturedAt: new Date().toISOString(),
+          attempts: 1,
+          elapsedMs: Date.now() - startedMs,
+        },
         requestId,
         command,
         platform: 'android-apk',
         bridgeVersion: 1,
         durationMs: Date.now() - startedMs,
-        errorCode: ok ? undefined : 'VERIFICATION_FAILED',
-        data: ({ torchOn: isNativeTorchOn() } as unknown) as T,
+        errorCode: matched ? undefined : 'VERIFICATION_FAILED',
+        data: ({ torchOn: actualTorch } as unknown) as T,
       };
     }
     case 'device.set_volume': {
       const stream = (params.stream as 'media' | 'ring' | 'alarm' | 'notification' | 'call') ?? 'media';
       const pct = Number(params.percent ?? 50);
       const actual = setNativeVolumePercent(stream, pct);
-      const ok = actual >= 0;
+      const validRange = actual >= 0 && actual <= 100;
+      const matched = validRange && Math.abs(actual - pct) <= 8;
       return {
-        ok,
-        verified: ok,
+        ok: matched,
+        verified: matched,
+        verificationStatus: matched ? 'verified' : 'failed',
+        dispatched: true,
+        executed: validRange,
+        verificationReason: matched
+          ? `Volume (${stream}) readback verified at ${actual}% (target ${pct}% ±8%).`
+          : `Volume (${stream}) readback mismatch: observed ${actual}%, expected ${pct}% (±8%).`,
+        verificationEvidence: {
+          predicateKind: 'volume_range',
+          source: 'hardware-readback',
+          observedValue: actual,
+          expectedValue: pct,
+          capturedAt: new Date().toISOString(),
+          attempts: 1,
+          elapsedMs: Date.now() - startedMs,
+        },
         requestId,
         command,
         platform: 'android-apk',
         bridgeVersion: 1,
         durationMs: Date.now() - startedMs,
-        errorCode: ok ? undefined : 'VERIFICATION_FAILED',
+        errorCode: matched ? undefined : 'VERIFICATION_FAILED',
         data: ({ stream, percent: actual } as unknown) as T,
       };
     }
@@ -465,7 +559,13 @@ function tryLegacyFallback<T>(
       const ok = setNativeMute(muted);
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'unconfirmed' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? 'Mute command executed on legacy bridge; no independent mute readback available.'
+          : 'Mute call failed.',
         requestId,
         command,
         platform: 'android-apk',
@@ -479,6 +579,10 @@ function tryLegacyFallback<T>(
         return {
           ok: false,
           verified: false,
+          verificationStatus: 'failed',
+          dispatched: false,
+          executed: false,
+          verificationReason: 'Modify System Settings (WRITE_SETTINGS) is not granted.',
           requestId,
           command,
           platform: 'android-apk',
@@ -492,7 +596,13 @@ function tryLegacyFallback<T>(
       const ok = setNativeBrightness(pct);
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'unconfirmed' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? 'Brightness write executed on legacy v1 bridge without readback verification.'
+          : 'Brightness write returned false.',
         requestId,
         command,
         platform: 'android-apk',
@@ -506,7 +616,13 @@ function tryLegacyFallback<T>(
       const ok = openNativeSystemSettings(screen);
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? `Settings intent (${screen}) dispatched; foreground arrival not yet verified.`
+          : `Unable to open settings screen: ${screen}.`,
         requestId,
         command,
         platform: 'android-apk',
@@ -520,6 +636,9 @@ function tryLegacyFallback<T>(
       return {
         ok: true,
         verified: true,
+        verificationStatus: 'verified',
+        dispatched: true,
+        executed: true,
         requestId,
         command,
         platform: 'android-apk',
@@ -533,7 +652,13 @@ function tryLegacyFallback<T>(
       const ok = launchNativePackage(pkg);
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? `Launcher intent dispatched for ${pkg}; foreground arrival not yet verified.`
+          : `Package ${pkg} could not be launched.`,
         requestId,
         command,
         platform: 'android-apk',
@@ -548,7 +673,13 @@ function tryLegacyFallback<T>(
       const ok = Boolean(launchedName);
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? `Launcher intent dispatched for "${launchedName}"; foreground arrival not yet verified.`
+          : `No matching launchable app for "${q}".`,
         requestId,
         command,
         platform: 'android-apk',
@@ -563,7 +694,13 @@ function tryLegacyFallback<T>(
       const ok = openNativeUrl(url);
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? 'Deep-link intent dispatched; handler UI arrival not yet verified.'
+          : 'No handler found for deep link.',
         requestId,
         command,
         platform: 'android-apk',
@@ -574,9 +711,28 @@ function tryLegacyFallback<T>(
     }
     case 'vision.capabilities': {
       const caps = getNativeVisionCapabilities();
+      const ok = Boolean(caps);
       return {
-        ok: true,
-        verified: true,
+        ok,
+        verified: ok,
+        verificationStatus: ok ? 'verified' : 'unconfirmed',
+        dispatched: true,
+        executed: ok,
+        verificationReason: ok
+          ? 'Native vision capabilities descriptor read successfully.'
+          : 'Vision capabilities descriptor was empty.',
+        verificationEvidence: ok
+          ? {
+              predicateKind: 'none',
+              source: 'hardware-readback',
+              observedValue: 'capabilities-present',
+              expectedValue: 'capabilities-present',
+              capturedAt: new Date().toISOString(),
+              attempts: 1,
+              elapsedMs: Date.now() - startedMs,
+              note: 'Native vision capabilities readback snapshot.',
+            }
+          : null,
         requestId,
         command,
         platform: 'android-apk',
@@ -589,7 +745,13 @@ function tryLegacyFallback<T>(
       const ok = pickNativeImage();
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? 'Image picker activity dispatched; user file selection is not yet confirmed.'
+          : 'Image picker could not be launched.',
         requestId,
         command,
         platform: 'android-apk',
@@ -602,7 +764,13 @@ function tryLegacyFallback<T>(
       const ok = pickNativeDocument();
       return {
         ok,
-        verified: ok,
+        verified: false,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? 'Document picker activity dispatched; user file selection is not yet confirmed.'
+          : 'Document picker could not be launched.',
         requestId,
         command,
         platform: 'android-apk',
@@ -617,6 +785,24 @@ function tryLegacyFallback<T>(
       return {
         ok,
         verified: ok,
+        verificationStatus: ok ? 'verified' : 'failed',
+        dispatched: true,
+        executed: ok,
+        verificationReason: ok
+          ? 'Protected screen context snapshot retrieved.'
+          : 'Protected screen context unavailable or permission denied.',
+        verificationEvidence: ok
+          ? {
+              predicateKind: 'none',
+              source: 'accessibility-service',
+              observedValue: 'screen-context-present',
+              expectedValue: 'screen-context-present',
+              capturedAt: new Date().toISOString(),
+              attempts: 1,
+              elapsedMs: Date.now() - startedMs,
+              note: 'Protected screen context snapshot retrieved.',
+            }
+          : null,
         requestId,
         command,
         platform: 'android-apk',
@@ -626,19 +812,74 @@ function tryLegacyFallback<T>(
         data: (screenCtx as unknown) as T,
       };
     }
-    case 'camera.flash': {
-      const nextState = typeof params.enabled === 'boolean' ? params.enabled : !isNativeTorchOn();
-      const ok = setNativeTorch(nextState);
+    case 'accessibility.click_at': {
+      const x = Number(params.x ?? 0);
+      const y = Number(params.y ?? 0);
+      const ok = accessibilityClickAtNative(x, y);
       return {
         ok,
         verified: ok,
+        verificationStatus: ok ? 'dispatched' : 'failed',
+        dispatched: ok,
+        executed: ok,
+        verificationReason: ok
+          ? `Click at coordinates (${x}, ${y}) dispatched.`
+          : 'Click at coordinates failed or requires Accessibility Service.',
         requestId,
         command,
         platform: 'android-apk',
         bridgeVersion: 1,
         durationMs: Date.now() - startedMs,
-        errorCode: ok ? undefined : 'UNSUPPORTED_BY_OS',
-        data: ({ torchEnabled: isNativeTorchOn() } as unknown) as T,
+        errorCode: ok ? undefined : 'EXECUTION_FAILED',
+      };
+    }
+    case 'camera.flash': {
+      if (!hasNativeTorch()) {
+        return {
+          ok: false,
+          verified: false,
+          verificationStatus: 'failed',
+          dispatched: false,
+          executed: false,
+          verificationReason: 'Camera flash hardware unavailable.',
+          requestId,
+          command,
+          platform: 'android-apk',
+          bridgeVersion: 1,
+          durationMs: Date.now() - startedMs,
+          errorCode: 'UNSUPPORTED_BY_OS',
+          errorMessage: 'Camera flash hardware unavailable.',
+        };
+      }
+      const nextState = typeof params.enabled === 'boolean' ? params.enabled : !isNativeTorchOn();
+      const ok = setNativeTorch(nextState);
+      const actualTorch = isNativeTorchOn();
+      const matched = ok && actualTorch === nextState;
+      return {
+        ok: matched,
+        verified: matched,
+        verificationStatus: matched ? 'verified' : 'failed',
+        dispatched: true,
+        executed: ok,
+        verificationReason: matched
+          ? `Torch state readback verified as ${actualTorch ? 'ON' : 'OFF'} (alias camera.flash -> device.torch.set).`
+          : `Torch state readback mismatch: expected ${nextState}, observed ${actualTorch}.`,
+        verificationEvidence: {
+          predicateKind: 'torch_state',
+          source: 'hardware-readback',
+          observedValue: actualTorch,
+          expectedValue: nextState,
+          capturedAt: new Date().toISOString(),
+          attempts: 1,
+          elapsedMs: Date.now() - startedMs,
+        },
+        requestId,
+        command,
+        platform: 'android-apk',
+        bridgeVersion: 1,
+        durationMs: Date.now() - startedMs,
+        errorCode: matched ? undefined : 'VERIFICATION_FAILED',
+        data: ({ torchEnabled: actualTorch, torchOn: actualTorch } as unknown) as T,
       };
     }
     default:
@@ -680,15 +921,45 @@ function normalizeNativeResultPayload<T = Record<string, unknown>>(
     typeof raw.cancellationOutcome === 'string'
       ? (raw.cancellationOutcome as CancellationOutcome)
       : undefined;
+  const ok = Boolean(raw.ok);
+  const verified = Boolean(raw.verified);
+  const dispatched = typeof raw.dispatched === 'boolean' ? raw.dispatched : undefined;
+  const executed = typeof raw.executed === 'boolean' ? raw.executed : undefined;
+  const errorCode =
+    typeof raw.errorCode === 'string' ? (raw.errorCode as NativeErrorCode) : undefined;
+  const rawStatus =
+    typeof raw.verificationStatus === 'string'
+      ? (raw.verificationStatus as VerificationOutcomeState)
+      : undefined;
+  const verificationStatus = classifyNativeVerificationStatus({
+    ok,
+    verified,
+    dispatched,
+    executed,
+    verificationStatus: rawStatus,
+    errorCode,
+  });
+  const verificationReason =
+    typeof raw.verificationReason === 'string' ? raw.verificationReason : undefined;
+  const verificationEvidence =
+    raw.verificationEvidence && typeof raw.verificationEvidence === 'object'
+      ? (raw.verificationEvidence as VerificationEvidence)
+      : null;
+
   return {
-    ok: Boolean(raw.ok),
-    verified: Boolean(raw.verified),
+    ok,
+    verified: verificationStatus === 'verified',
+    verificationStatus,
+    dispatched,
+    executed,
+    verificationReason,
+    verificationEvidence,
     requestId,
     command: (typeof raw.command === 'string' && raw.command ? raw.command : command) as NativeCommandName,
     platform: 'android-apk',
     bridgeVersion: typeof raw.bridgeVersion === 'number' ? raw.bridgeVersion : defaultVersion,
     durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : Date.now() - startedMs,
-    errorCode: typeof raw.errorCode === 'string' ? (raw.errorCode as NativeErrorCode) : undefined,
+    errorCode,
     errorMessage: typeof raw.errorMessage === 'string' ? raw.errorMessage : undefined,
     data: raw.data as T | undefined,
     cancellationOutcome: outcome,
@@ -808,10 +1079,39 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
   const requestId = explicitRequestId || generateUniqueRequestId();
   const params = request.params ?? {};
 
+  const unifiedDef = resolveUnifiedAction(request.command);
+  const canonicalActionId = unifiedDef?.canonicalActionId;
+  const attachError = (resp: NativeCommandResponse<T>): NativeCommandResponse<T> => {
+    const withCanonical: NativeCommandResponse<T> = {
+      ...resp,
+      canonicalActionId,
+    };
+    if (!withCanonical.ok || !withCanonical.verified) {
+      withCanonical.structuredError = classifyNativeError({
+        legacyErrorCode: withCanonical.errorCode,
+        message: withCanonical.errorMessage ?? withCanonical.verificationReason,
+        verificationStatus: withCanonical.verificationStatus,
+        requestId,
+        actionId: canonicalActionId ?? request.command,
+        safety: unifiedDef
+          ? {
+              actionId: unifiedDef.canonicalActionId,
+              retryable: unifiedDef.retryable,
+              destructive: unifiedDef.destructive,
+              requiresApproval: unifiedDef.requiresApproval,
+              cancellable: unifiedDef.cancellable,
+            }
+          : undefined,
+      });
+    }
+    return withCanonical;
+  };
+
   if (request.signal?.aborted) {
-    return {
+    return attachError({
       ok: false,
       verified: false,
+      verificationStatus: 'failed',
       requestId,
       command: request.command,
       platform: isNativeAndroidApk() ? 'android-apk' : 'web-pwa',
@@ -820,14 +1120,15 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
       errorCode: 'CANCELLED',
       errorMessage: 'Native command aborted prior to execution.',
       cancellationOutcome: 'cancelled_before_start',
-    };
+    });
   }
 
   const paramError = validateCommandParams(request.command, params);
   if (paramError) {
-    return {
+    return attachError({
       ok: false,
       verified: false,
+      verificationStatus: 'failed',
       requestId,
       command: request.command,
       platform: isNativeAndroidApk() ? 'android-apk' : 'web-pwa',
@@ -835,10 +1136,13 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
       durationMs: Date.now() - startedMs,
       errorCode: 'INVALID_PARAMS',
       errorMessage: paramError,
-    };
+    });
   }
 
-  if (COMMANDS_REQUIRING_APPROVAL.has(request.command) && request.approved !== true) {
+  if (
+    (COMMANDS_REQUIRING_APPROVAL.has(request.command) || requiresActionApproval(request.command)) &&
+    request.approved !== true
+  ) {
     recordAuditLog({
       actionType: request.command,
       title: `Blocked unapproved native command: ${request.command}`,
@@ -846,9 +1150,10 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
       status: 'rejected',
       executedBy: 'agent',
     });
-    return {
+    return attachError({
       ok: false,
       verified: false,
+      verificationStatus: 'failed',
       requestId,
       command: request.command,
       platform: isNativeAndroidApk() ? 'android-apk' : 'web-pwa',
@@ -856,13 +1161,14 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
       durationMs: Date.now() - startedMs,
       errorCode: 'APPROVAL_REQUIRED',
       errorMessage: `Command "${request.command}" modifies device/app UI or notifications and requires explicit user approval.`,
-    };
+    });
   }
 
   if (!isNativeAndroidApk()) {
-    return {
+    return attachError({
       ok: false,
       verified: false,
+      verificationStatus: 'failed',
       requestId,
       command: request.command,
       platform: 'web-pwa',
@@ -870,7 +1176,7 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
       durationMs: Date.now() - startedMs,
       errorCode: 'NATIVE_UNAVAILABLE',
       errorMessage: `Native Android command "${request.command}" is unavailable in Web/PWA mode (requires APK com.nexus.assistant).`,
-    };
+    });
   }
 
   // Protect against concurrent duplicate execution for the same explicit requestId
@@ -1092,14 +1398,15 @@ export async function dispatchNativeCommand<T = Record<string, unknown>>(
       }
     }
 
+    const enrichedResult = attachError(result);
     recordAuditLog({
       actionType: request.command,
       title: `Native command: ${request.command}`,
       target: requestId,
-      status: result.ok && result.verified ? 'executed' : 'failed',
+      status: enrichedResult.ok && enrichedResult.verified ? 'executed' : 'failed',
       executedBy: 'agent',
     });
-    return result;
+    return enrichedResult;
   })();
 
   inFlightCommandPromises.set(requestId, runPromise as Promise<NativeCommandResponse<unknown>>);

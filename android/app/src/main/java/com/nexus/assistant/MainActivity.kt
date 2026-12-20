@@ -76,6 +76,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val localModelPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (::nativeBridge.isInitialized) {
+            if (uri != null) {
+                nativeBridge.handleLocalModelPicked(uri)
+            } else {
+                nativeBridge.handleLocalModelPickCancelled()
+            }
+        }
+    }
+
     private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
@@ -271,6 +283,28 @@ class MainActivity : AppCompatActivity() {
             jsBridgeReadyFlusher = {
                 runOnUiThread {
                     flushPendingEventsToWeb()
+                }
+            },
+            localModelPickerRequester = {
+                runOnUiThread {
+                    try {
+                        // Android SAF does not define a standard MIME type for .litertlm; allow octet-stream/all and enforce .litertlm check natively.
+                        localModelPickerLauncher.launch(arrayOf("*/*"))
+                    } catch (e: Exception) {
+                        emitEventToWeb(
+                            "local_llm_download_progress",
+                            JSONObject()
+                                .put("modelId", NexusLocalGemmaManager.MODEL_ID)
+                                .put("phase", "error")
+                                .put("downloadedBytes", 0)
+                                .put("totalBytes", NexusLocalGemmaManager.EXPECTED_SIZE_BYTES)
+                                .put("percent", 0)
+                                .put("message", e.message ?: "Failed to open Android file picker.")
+                                .put("error", e.message ?: "Failed to open Android file picker.")
+                                .put("timestamp", System.currentTimeMillis())
+                                .toString()
+                        )
+                    }
                 }
             }
         )

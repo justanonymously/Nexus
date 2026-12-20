@@ -565,6 +565,7 @@ export async function updateSessionMeta(
     title?: string;
     interactionId?: string;
     pendingState?: PendingInteractionState | null;
+    isPrivate?: boolean;
   }
 ): Promise<ConversationSession | null> {
   const driver = await getDriver();

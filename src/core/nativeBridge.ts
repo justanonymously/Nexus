@@ -256,6 +256,15 @@ interface NexusNativeInterface {
   pickImageFromPhotoPicker?: () => boolean;
   pickDocumentFromStorage?: () => boolean;
   getProtectedScreenContext?: () => string;
+  getLocalLlmStatus?: () => string;
+  startLocalModelDownload?: (modelId: string, customUrlJson: string) => string;
+  cancelLocalModelDownload?: () => string;
+  pickLocalModelFile?: () => boolean;
+  deleteLocalModel?: (modelId: string) => string;
+  loadLocalModel?: (modelId: string, preferGpu: boolean) => string;
+  unloadLocalModel?: () => string;
+  startLocalInference?: (requestJson: string) => string;
+  cancelLocalInference?: (requestId: string) => string;
 }
 
 const SERVER_URL_STORAGE_KEY = 'nexus_apk_server_url_v1';
@@ -1368,7 +1377,10 @@ export type NativeEventType =
   | 'tts_state'
   | 'vision_media_picked'
   | 'vision_media_cancelled'
-  | 'vision_error';
+  | 'vision_error'
+  | 'local_llm_state'
+  | 'local_llm_download_progress'
+  | 'local_llm_stream';
 
 export function getNativeBridgeMetadataRaw(): Record<string, unknown> | null {
   const bridge = getBridge();
@@ -1757,4 +1769,8 @@ export function getNativeProtectedScreenContext(): Record<string, unknown> | nul
     reportBridgeError('getProtectedScreenContext', err);
     return null;
   }
+}
+
+export function getRawNexusNativeBridge(): NexusNativeInterface | null {
+  return getBridge();
 }

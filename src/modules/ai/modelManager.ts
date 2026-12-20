@@ -1,7 +1,7 @@
-import type { GeminiModelId } from '../../core/types.ts';
+import type { GeminiModelId, NexusModelId } from '../../core/types.ts';
 
 export interface ModelMetricRecord {
-  model: GeminiModelId;
+  model: NexusModelId;
   requests: number;
   errors: number;
   totalLatencyMs: number;
@@ -29,25 +29,27 @@ export const DEFAULT_ROUTING_RULES: ModelRoutingRule[] = [
   { taskType: 'evolution', label: 'Self-Evolution Code Planning', model: 'gemini-4-hydrogen', fallback: 'gemini-3.5-flash-lite', supportsVision: false, supportsJson: true },
 ];
 
-export function loadModelMetrics(): Record<GeminiModelId, ModelMetricRecord> {
-  const defaults: Record<GeminiModelId, ModelMetricRecord> = {
+export function loadModelMetrics(): Record<NexusModelId, ModelMetricRecord> {
+  const defaults: Record<NexusModelId, ModelMetricRecord> = {
     'gemini-3.5-flash-lite': { model: 'gemini-3.5-flash-lite', requests: 0, errors: 0, totalLatencyMs: 0, lastLatencyMs: 0 },
     'gemini-4-hydrogen': { model: 'gemini-4-hydrogen', requests: 0, errors: 0, totalLatencyMs: 0, lastLatencyMs: 0 },
+    'gemma-4-e2b-it': { model: 'gemma-4-e2b-it', requests: 0, errors: 0, totalLatencyMs: 0, lastLatencyMs: 0 },
   };
   try {
     const raw = window.localStorage.getItem(METRICS_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<Record<GeminiModelId, ModelMetricRecord>>;
+    const parsed = JSON.parse(raw) as Partial<Record<NexusModelId, ModelMetricRecord>>;
     return {
       'gemini-3.5-flash-lite': { ...defaults['gemini-3.5-flash-lite'], ...parsed['gemini-3.5-flash-lite'] },
       'gemini-4-hydrogen': { ...defaults['gemini-4-hydrogen'], ...parsed['gemini-4-hydrogen'] },
+      'gemma-4-e2b-it': { ...defaults['gemma-4-e2b-it'], ...parsed['gemma-4-e2b-it'] },
     };
   } catch {
     return defaults;
   }
 }
 
-export function recordModelCall(model: GeminiModelId, latencyMs: number, failed: boolean): void {
+export function recordModelCall(model: NexusModelId, latencyMs: number, failed: boolean): void {
   try {
     const all = loadModelMetrics();
     const cur = all[model];

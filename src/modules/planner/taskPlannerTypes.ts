@@ -98,6 +98,7 @@ export interface PlanStep {
   parallelGroup: number; // 0-based execution wave computed from DAG dependencies
   requiresApproval: boolean;
   status: PlanStepStatus;
+  canonicalActionId?: string;
   toolAvailability?: ToolAvailability;
   note?: string;
 }

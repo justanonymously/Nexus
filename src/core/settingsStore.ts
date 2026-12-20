@@ -105,6 +105,10 @@ export const DEFAULT_SETTINGS: NexusSettings = {
   quietHoursEnd: '07:00',
   dashboardWidgets: DEFAULT_DASHBOARD_WIDGETS,
   selectedModel: 'gemini-3.5-flash-lite',
+  routingMode: 'intelligent',
+  privateConversationMode: false,
+  allowCloudHistoryUpload: false,
+  requireCloudConsentOnFallback: true,
   thinkingLevel: 'low',
   ttsEngine: 'device-tts',
   geminiVoice: 'Charon',
@@ -271,14 +275,29 @@ export function loadSettings(): NexusSettings {
     const parsed = JSON.parse(raw) as Partial<NexusSettings>;
     const validModel =
       parsed.selectedModel === 'gemini-4-hydrogen' ||
-      parsed.selectedModel === 'gemini-3.5-flash-lite'
+      parsed.selectedModel === 'gemini-3.5-flash-lite' ||
+      parsed.selectedModel === 'gemma-4-e2b-it'
         ? parsed.selectedModel
         : DEFAULT_SETTINGS.selectedModel;
+    const validRoutingMode =
+      parsed.routingMode === 'local-only' ||
+      parsed.routingMode === 'cloud-only' ||
+      parsed.routingMode === 'intelligent' ||
+      parsed.routingMode === 'manual'
+        ? parsed.routingMode
+        : DEFAULT_SETTINGS.routingMode;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       schemaVersion: 6,
       selectedModel: validModel,
+      routingMode: validRoutingMode,
+      privateConversationMode: Boolean(parsed.privateConversationMode ?? DEFAULT_SETTINGS.privateConversationMode),
+      allowCloudHistoryUpload: Boolean(parsed.allowCloudHistoryUpload ?? DEFAULT_SETTINGS.allowCloudHistoryUpload),
+      requireCloudConsentOnFallback:
+        parsed.requireCloudConsentOnFallback === undefined
+          ? DEFAULT_SETTINGS.requireCloudConsentOnFallback
+          : Boolean(parsed.requireCloudConsentOnFallback),
       dashboardWidgets: mergeWidgets(parsed.dashboardWidgets),
       glassBlurPx: Number.isFinite(parsed.glassBlurPx) ? Math.min(40, Math.max(0, Number(parsed.glassBlurPx))) : DEFAULT_SETTINGS.glassBlurPx,
       borderOpacity: Number.isFinite(parsed.borderOpacity) ? Math.min(0.35, Math.max(0.04, Number(parsed.borderOpacity))) : DEFAULT_SETTINGS.borderOpacity,

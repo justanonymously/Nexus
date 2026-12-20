@@ -46,12 +46,14 @@ import type {
   AccentPresetId,
   AnimationIntensity,
   GeminiMaleVoice,
-  GeminiModelId,
+  HybridRoutingMode,
+  NexusModelId,
   NexusSettings,
   PermissionSnapshot,
   SystemStatusResponse,
   VoiceProfilePreset,
 } from '../core/types';
+import { LocalGemmaPanel } from './LocalGemmaPanel';
 import {
   clearAuditLogs,
   hasStoredAppLockPin,
@@ -95,9 +97,10 @@ interface SettingsViewProps {
   onRefreshPermissions?: () => void;
 }
 
-const MODELS: { id: GeminiModelId; label: string }[] = [
-  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Fast Default)' },
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Deep Reasoning)' },
+const MODELS: { id: NexusModelId; label: string }[] = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Fast Cloud Default)' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Deep Cloud Reasoning)' },
+  { id: 'gemma-4-e2b-it', label: 'Gemma 4 E2B Instruct (On-Device Offline · LiteRT-LM)' },
 ];
 
 function mapPermissionToSettingsScreen(id: PermissionSnapshot['id']): SystemSettingsScreen {
@@ -709,12 +712,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div>
           <label htmlFor="nexus-model-select" className="mb-1.5 block text-xs text-[#8995A3]">
-            Active Gemini Model
+            Active AI Model
           </label>
           <select
             id="nexus-model-select"
             value={settings.selectedModel}
-            onChange={(e) => onUpdateSettings({ selectedModel: e.target.value as GeminiModelId })}
+            onChange={(e) => onUpdateSettings({ selectedModel: e.target.value as NexusModelId })}
             className="w-full rounded-2xl border border-white/10 bg-[#0B0F14] px-3.5 py-2.5 text-xs text-white"
           >
             {MODELS.map((m) => (
@@ -725,8 +728,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </select>
         </div>
 
+        <LocalGemmaPanel />
+
+        {/* Phase 5.3: Hybrid Local/Cloud Routing & Privacy Guards */}
+        <div className="space-y-3 rounded-2xl border border-white/[0.08] bg-[#0B0F14] p-3.5">
+          <div>
+            <label htmlFor="nexus-settings-routing-mode" className="mb-1.5 block text-xs font-medium text-white">
+              Local / Cloud Routing Mode
+            </label>
+            <select
+              id="nexus-settings-routing-mode"
+              value={settings.routingMode}
+              onChange={(e) => onUpdateSettings({ routingMode: e.target.value as HybridRoutingMode })}
+              className="w-full rounded-xl border border-white/10 bg-[#05080D] px-3 py-2 text-xs text-white"
+            >
+              <option value="intelligent">Intelligent (Privacy-first, asks before escalating to cloud)</option>
+              <option value="local-only">Local Only (Strictly on-device Gemma 4 E2B, never uses cloud)</option>
+              <option value="cloud-only">Cloud Only (Always Gemini; still guards private chats)</option>
+              <option value="manual">Manual (Ask me to pick Local or Cloud on every prompt)</option>
+            </select>
+          </div>
+
+          <label className="flex cursor-pointer items-start gap-2.5 text-[11px] text-slate-300">
+            <input
+              type="checkbox"
+              checked={settings.privateConversationMode}
+              onChange={(e) => onUpdateSettings({ privateConversationMode: e.target.checked })}
+              className="mt-0.5 rounded border-white/25 bg-black/50 accent-[#19E6D4]"
+            />
+            <span>
+              <strong className="font-medium text-white">Private Conversations by Default</strong> — keeps prompts on Local Gemma unless you explicitly approve Cloud Gemini.
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-2.5 text-[11px] text-slate-300">
+            <input
+              type="checkbox"
+              checked={settings.allowCloudHistoryUpload}
+              onChange={(e) => onUpdateSettings({ allowCloudHistoryUpload: e.target.checked })}
+              className="mt-0.5 rounded border-white/25 bg-black/50 accent-[#19E6D4]"
+            />
+            <span>
+              <strong className="font-medium text-white">Allow Uploading Local History to Gemini</strong> — off by default so prior local turns never auto-upload.
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-2.5 text-[11px] text-slate-300">
+            <input
+              type="checkbox"
+              checked={settings.requireCloudConsentOnFallback}
+              onChange={(e) => onUpdateSettings({ requireCloudConsentOnFallback: e.target.checked })}
+              className="mt-0.5 rounded border-white/25 bg-black/50 accent-[#19E6D4]"
+            />
+            <span>
+              <strong className="font-medium text-white">Ask Before Using Cloud Gemini</strong> — never silently switch providers when a prompt exceeds Local Gemma limits.
+            </span>
+          </label>
+        </div>
+
         <p className="rounded-2xl border border-white/[0.06] bg-[#0B0F14] p-3 text-[11px] leading-relaxed text-[#8995A3]">
-          API keys stay strictly server-side ({serverStatus?.geminiKeyConfigured ? 'GEMINI_API_KEY configured' : 'awaiting GEMINI_API_KEY on backend'}). AI chat, multimodal analysis, and Gemini TTS send requests to the authenticated backend; device skills run on-device.
+          API keys stay strictly server-side ({serverStatus?.geminiKeyConfigured ? 'GEMINI_API_KEY configured' : 'awaiting GEMINI_API_KEY on backend'}). Cloud chat, multimodal analysis, and Gemini TTS send requests to the authenticated backend; Local Only mode runs strictly on-device with no silent cloud fallback.
         </p>
 
         {/* Backend API Session Protection */}

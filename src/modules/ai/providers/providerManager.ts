@@ -12,6 +12,7 @@
  */
 
 import { GeminiProvider } from './geminiProvider.ts';
+import { LocalGemmaProvider } from './localGemmaProvider.ts';
 import { createDefaultModelRegistry, ModelRegistry } from './modelRegistry.ts';
 import { OpenAICompatibleProvider } from './openAICompatibleProvider.ts';
 import { ProviderHealthService } from './providerHealthService.ts';
@@ -219,4 +220,14 @@ export function createDefaultProviderManager(): ProviderManager {
   manager.registerProvider(new GeminiProvider());
   manager.registerProvider(new OpenAICompatibleProvider());
   return manager;
+}
+
+/**
+ * Explicit client-side helper for Phase 5.2 on-device inference.
+ * Kept separate from createDefaultProviderManager() so server.ts and
+ * the Phase 4.4 cloud ModelRouter never route cloud prompts locally or
+ * silently send local prompts to cloud providers.
+ */
+export function createClientLocalGemmaProvider(): LocalGemmaProvider {
+  return new LocalGemmaProvider();
 }

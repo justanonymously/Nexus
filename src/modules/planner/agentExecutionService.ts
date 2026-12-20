@@ -24,6 +24,11 @@ import {
   runWithTimeout,
   validateToolExecutionResult,
 } from './toolExecutors';
+import { executeWithControlledRecovery } from '../nmai/errorRecovery';
+import {
+  acquireNativeExecutionLock,
+  resolvePlannerToolToCanonicalAction,
+} from '../nmai/unifiedActionRegistry';
 import type {
   ExecutionLogEntry,
   ExecutionRunSnapshot,
@@ -344,11 +349,17 @@ export async function startPlanExecution(
     const sig = stepSignature(step.id, step.requiredTool);
     const alreadyDone = priorCompleted.has(sig);
 
+    const canonicalActionId =
+      step.canonicalActionId ||
+      resolvePlannerToolToCanonicalAction(step.requiredTool, step.objective) ||
+      undefined;
+
     stepStates[step.id] = {
       stepId: step.id,
       order: step.order,
       objective: step.objective,
       requiredTool: step.requiredTool,
+      canonicalActionId,
       dependencies: [...step.dependencies],
       state: alreadyDone ? 'SUCCESS' : 'PLANNED',
       attempts: 0,
@@ -528,124 +539,171 @@ export async function startPlanExecution(
     appendRunLog(snapshot, 'info', `Running [${step.requiredTool}] ${step.objective}`, stepId);
     notify();
 
-    for (let attempt = 1; attempt <= rec.maxAttempts; attempt++) {
-      if (ctrl.cancelled) {
-        rec.state = 'CANCELLED';
-        rec.finishedAt = nowIso();
-        rec.durationMs = Date.now() - runStartMs;
-        appendRunLog(snapshot, 'warn', 'Step cancelled.', stepId);
-        notify();
-        return;
-      }
+    const canonicalActionId =
+      rec.canonicalActionId ||
+      resolvePlannerToolToCanonicalAction(step.requiredTool, step.objective) ||
+      undefined;
+    rec.canonicalActionId = canonicalActionId;
 
-      rec.attempts = attempt;
-      let result;
-      try {
-        result = await runWithTimeout(
-          executor,
-          {
-            planId: plan.id,
-            runId,
-            step,
-            priorResults: { ...snapshot.stepStates },
-            plannerContext,
-            memories,
-            model,
-            signal: ctrl.abortController.signal,
-          },
-          stepTimeoutMs
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unexpected tool error.';
-        result = {
-          ok: false,
-          verified: false,
-          retryable: /\b(timeout|network|502|503|429)\b/i.test(msg),
-          errorCode: 'TOOL_EXCEPTION',
-          errorMessage: msg,
-          outputSummary: msg,
-        };
-      }
+    const isNativeStep =
+      isRegisteredTool(step.requiredTool) &&
+      (getToolDescriptor(step.requiredTool).requiresNativeAndroid ||
+        step.requiredTool.startsWith('device.') ||
+        step.requiredTool.startsWith('app.') ||
+        step.requiredTool === 'screen.agent');
 
-      if (ctrl.cancelled) {
-        rec.state = 'CANCELLED';
-        rec.finishedAt = nowIso();
-        rec.durationMs = Date.now() - runStartMs;
-        appendRunLog(snapshot, 'warn', 'Step cancelled during execution.', stepId);
-        notify();
-        return;
-      }
-
-      const check = validateToolExecutionResult(result);
-      if (check.valid) {
-        rec.state = 'SUCCESS';
-        rec.verified = true;
-        rec.outputSummary = result.outputSummary;
-        rec.errorCode = undefined;
-        rec.errorMessage = undefined;
-        rec.finishedAt = nowIso();
-        rec.durationMs = Date.now() - runStartMs;
-        if (!snapshot.completedSignatures.includes(rec.signature)) {
-          snapshot.completedSignatures.push(rec.signature);
+    const recoveryResult = await executeWithControlledRecovery<import('./executionTypes').ToolExecutionResult>({
+      safety: {
+        actionId: canonicalActionId || step.requiredTool,
+        retryable: isRegisteredTool(step.requiredTool) ? getToolDescriptor(step.requiredTool).reversible : true,
+        destructive: isRegisteredTool(step.requiredTool) ? !getToolDescriptor(step.requiredTool).reversible : false,
+        requiresApproval: rec.requiresApproval,
+        cancellable: true,
+      },
+      requestId: `${runId}-${stepId}`,
+      maxRetries,
+      baseDelayMs: retryDelayMs,
+      backoffMode: 'linear',
+      signal: ctrl.abortController.signal,
+      execute: async (attempt) => {
+        if (ctrl.cancelled) {
+          return {
+            ok: false,
+            verificationStatus: 'failed',
+            legacyErrorCode: 'CANCELLED',
+            errorMessage: 'Step cancelled.',
+          };
         }
-        appendRunLog(snapshot, 'success', `Succeeded: ${result.outputSummary}`, stepId);
-        recordTimelineEvent({
-          category: 'tool',
-          status: 'success',
-          title: `Step succeeded: ${step.requiredTool}`,
-          summary: result.outputSummary,
-          source: 'ExecutionEngine',
-          durationMs: rec.durationMs,
-          metadata: { runId, stepId, attempts: rec.attempts, verified: true },
-        });
-        notify();
-        return;
-      }
+        rec.attempts = attempt;
+        if (attempt > 1) {
+          appendRunLog(
+            snapshot,
+            'warn',
+            `Attempt ${attempt}/${rec.maxAttempts} [${step.requiredTool}] — executing retry...`,
+            stepId
+          );
+          recordTimelineEvent({
+            category: 'tool',
+            status: 'pending',
+            title: `Retrying step (${attempt}/${rec.maxAttempts})`,
+            summary: `Retrying [${step.requiredTool}]`,
+            source: 'ExecutionEngine',
+            metadata: { runId, stepId, requiredTool: step.requiredTool, attempt },
+          });
+          notify();
+        }
 
-      const canRetry = Boolean(result.retryable) && attempt < rec.maxAttempts && !ctrl.cancelled;
-      if (canRetry) {
-        const errMsg = result.errorMessage || check.reason || 'Transient failure';
-        appendRunLog(
-          snapshot,
-          'warn',
-          `Attempt ${attempt}/${rec.maxAttempts} failed (${errMsg}) — retrying...`,
-          stepId
-        );
-        recordTimelineEvent({
-          category: 'tool',
-          status: 'pending',
-          title: `Retrying step (${attempt}/${rec.maxAttempts - 1})`,
-          summary: errMsg,
-          source: 'ExecutionEngine',
-          metadata: { runId, stepId, requiredTool: step.requiredTool, attempt },
-        });
-        notify();
-        await sleepAbortable(retryDelayMs * attempt, ctrl.abortController.signal);
-        continue;
-      }
+        let releaseNativeLock: (() => void) | null = null;
+        if (isNativeStep) {
+          releaseNativeLock = await acquireNativeExecutionLock(canonicalActionId || step.requiredTool);
+        }
 
-      // Final failure for this step
-      rec.state = 'FAILED';
+        try {
+          const result = await runWithTimeout(
+            executor,
+            {
+              planId: plan.id,
+              runId,
+              step,
+              priorResults: { ...snapshot.stepStates },
+              plannerContext,
+              memories,
+              model,
+              signal: ctrl.abortController.signal,
+            },
+            stepTimeoutMs
+          );
+
+          const check = validateToolExecutionResult(result);
+          const isVerified = check.valid && result.ok && result.verified;
+          const vStatus =
+            result.verificationStatus ??
+            (isVerified ? 'verified' : result.ok ? 'executed' : 'failed');
+
+          return {
+            ok: isVerified,
+            verificationStatus: vStatus,
+            value: result,
+            legacyErrorCode: result.errorCode,
+            errorMessage: result.errorMessage || check.reason,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unexpected tool error.';
+          return {
+            ok: false,
+            verificationStatus: 'failed',
+            legacyErrorCode: 'TOOL_EXCEPTION',
+            errorMessage: msg,
+          };
+        } finally {
+          releaseNativeLock?.();
+        }
+      },
+    });
+
+    rec.retryInfo = recoveryResult.retryInfo;
+    rec.attempts = Math.max(rec.attempts, recoveryResult.retryInfo.attempts || 1);
+    rec.durationMs = Date.now() - runStartMs;
+    rec.finishedAt = nowIso();
+
+    if (ctrl.cancelled || recoveryResult.error?.errorCode === 'CANCELLED') {
+      rec.state = 'CANCELLED';
       rec.verified = false;
-      rec.outputSummary = result.outputSummary;
-      rec.errorCode = result.errorCode || (result.ok && !result.verified ? 'UNVERIFIED_OUTPUT' : 'STEP_FAILED');
-      rec.errorMessage = check.reason || result.errorMessage || 'Step failed without details.';
-      rec.finishedAt = nowIso();
-      rec.durationMs = Date.now() - runStartMs;
-      appendRunLog(snapshot, 'error', `Failed (${rec.errorCode}): ${rec.errorMessage}`, stepId);
+      appendRunLog(snapshot, 'warn', 'Step cancelled.', stepId);
+      notify();
+      return;
+    }
+
+    if (recoveryResult.ok && recoveryResult.verificationStatus === 'verified') {
+      rec.state = 'SUCCESS';
+      rec.verified = true;
+      rec.verificationStatus = 'verified';
+      rec.outputSummary = recoveryResult.value?.outputSummary || 'Step completed and verified.';
+      rec.verificationEvidence = (recoveryResult.value?.verificationEvidence as Record<string, unknown>) ?? null;
+      rec.errorCode = undefined;
+      rec.errorMessage = undefined;
+      if (!snapshot.completedSignatures.includes(rec.signature)) {
+        snapshot.completedSignatures.push(rec.signature);
+      }
+      appendRunLog(snapshot, 'success', `Succeeded: ${rec.outputSummary}`, stepId);
       recordTimelineEvent({
         category: 'tool',
-        status: 'failure',
-        title: `Step failed: ${step.requiredTool}`,
-        summary: rec.errorMessage,
+        status: 'success',
+        title: `Step succeeded: ${step.requiredTool}`,
+        summary: rec.outputSummary,
         source: 'ExecutionEngine',
         durationMs: rec.durationMs,
-        errorMessage: rec.errorMessage,
-        metadata: { runId, stepId, attempts: rec.attempts, errorCode: rec.errorCode },
+        metadata: { runId, stepId, attempts: rec.attempts, verified: true },
       });
       notify();
       return;
     }
+
+    // Final failure for this step
+    rec.state = 'FAILED';
+    rec.verified = false;
+    rec.verificationStatus = recoveryResult.verificationStatus;
+    rec.outputSummary = recoveryResult.value?.outputSummary || recoveryResult.error?.message || 'Step failed.';
+    rec.verificationEvidence = (recoveryResult.value?.verificationEvidence as Record<string, unknown>) ?? null;
+    rec.errorCode =
+      (recoveryResult.value?.ok && !recoveryResult.value?.verified
+        ? 'UNVERIFIED_OUTPUT'
+        : recoveryResult.value?.errorCode || recoveryResult.error?.errorCode || 'STEP_FAILED');
+    rec.errorMessage = recoveryResult.error?.message || recoveryResult.value?.errorMessage || 'Step failed.';
+    rec.structuredError = recoveryResult.error ?? undefined;
+    appendRunLog(snapshot, 'error', `Failed (${rec.errorCode}): ${rec.errorMessage}`, stepId);
+    recordTimelineEvent({
+      category: 'tool',
+      status: 'failure',
+      title: `Step failed: ${step.requiredTool}`,
+      summary: rec.errorMessage,
+      source: 'ExecutionEngine',
+      durationMs: rec.durationMs,
+      errorMessage: rec.errorMessage,
+      metadata: { runId, stepId, attempts: rec.attempts, errorCode: rec.errorCode },
+    });
+    notify();
+    return;
   };
 
   try {

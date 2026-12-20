@@ -22,6 +22,10 @@ import type {
   ToolAvailability,
 } from './taskPlannerTypes';
 import { evaluateToolAvailability, getToolDescriptor, isRegisteredTool } from './toolCatalog';
+import {
+  resolvePlannerToolToCanonicalAction,
+  validatePlannerStepAgainstRegistry,
+} from '../nmai/unifiedActionRegistry';
 
 const IMPOSSIBLE_ACTION_PATTERNS: { pattern: RegExp; reason: string }[] = [
   {
@@ -364,7 +368,29 @@ export function validateTaskPlan(params: {
       });
     }
 
-    if (isRegisteredTool(step.requiredTool) && getToolDescriptor(step.requiredTool).requiresUserApproval) {
+    // NMAI Unified Action Registry resolution & validation
+    const canonicalActionId = resolvePlannerToolToCanonicalAction(step.requiredTool, step.objective);
+    if (canonicalActionId) {
+      step.canonicalActionId = canonicalActionId;
+    }
+    const regCheck = validatePlannerStepAgainstRegistry(step, ctx);
+    if (regCheck.requiresApproval) {
+      step.requiresApproval = true;
+    }
+    if (!regCheck.valid && regCheck.reason) {
+      pushIssue({
+        code: 'UNAVAILABLE_TOOL',
+        severity: 'error',
+        message: regCheck.reason,
+        stepIds: [step.id],
+        suggestion: 'Ensure action is registered and supported in the NMAI Unified Action Registry.',
+      });
+    }
+
+    if (
+      (isRegisteredTool(step.requiredTool) && getToolDescriptor(step.requiredTool).requiresUserApproval) ||
+      regCheck.requiresApproval
+    ) {
       pushIssue({
         code: 'REQUIRES_USER_APPROVAL',
         severity: 'info',

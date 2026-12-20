@@ -7,6 +7,7 @@
 
 import type { GeminiModelId, MemoryEntry } from '../../core/types';
 import type { PlannerContext, PlanStep, TaskToolId } from './taskPlannerTypes';
+import type { NmaiStructuredError, RetryInfo } from '../nmai/errorRecovery';
 
 export type ExecutionStepState =
   | 'PLANNED'
@@ -32,12 +33,35 @@ export interface ToolExecutionResult {
   ok: boolean;
   /** Must be explicitly true AND outputSummary non-empty before marking SUCCESS. */
   verified: boolean;
+  /** Explicit 5-state NMAI verification outcome (dispatched/executed/verified/failed/unconfirmed). */
+  verificationStatus?: 'dispatched' | 'executed' | 'verified' | 'failed' | 'unconfirmed';
+  verificationReason?: string;
+  verificationEvidence?: {
+    predicateKind: string;
+    source: string;
+    observedValue: string | number | boolean | null;
+    expectedValue: string | number | boolean | null;
+    capturedAt?: string;
+    attempts?: number;
+    elapsedMs?: number;
+    note?: string;
+  } | null;
   /** Eligible for bounded retry (transient network, timeout, rate limit, 5xx). */
   retryable?: boolean;
   outputSummary: string;
   data?: Record<string, string | number | boolean | null>;
   errorCode?: string;
   errorMessage?: string;
+  /** Optional NMAI Stage 3 unified action contract fields. */
+  canonicalActionId?: string;
+  requestId?: string;
+  retryInfo?: RetryInfo;
+  structuredError?: NmaiStructuredError;
+  timestamps?: {
+    startedAt: string;
+    finishedAt: string;
+    durationMs: number;
+  };
 }
 
 export interface StepExecutionRecord {
@@ -60,6 +84,11 @@ export interface StepExecutionRecord {
   approvedAt?: string;
   verified: boolean;
   signature: string;
+  canonicalActionId?: string;
+  verificationStatus?: 'dispatched' | 'executed' | 'verified' | 'failed' | 'unconfirmed';
+  verificationEvidence?: Record<string, unknown> | null;
+  structuredError?: NmaiStructuredError;
+  retryInfo?: RetryInfo;
 }
 
 export interface ExecutionLogEntry {

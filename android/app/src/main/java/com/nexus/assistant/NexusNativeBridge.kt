@@ -87,7 +87,8 @@ class NexusNativeBridge(
     private val permissionRequester: ((Array<String>) -> Unit)? = null,
     private val eventEmitter: ((String, String) -> Unit)? = null,
     private val mediaPickerRequester: ((isDocument: Boolean, mimeTypes: Array<String>) -> Unit)? = null,
-    private val jsBridgeReadyFlusher: (() -> Unit)? = null
+    private val jsBridgeReadyFlusher: (() -> Unit)? = null,
+    private val localModelPickerRequester: (() -> Unit)? = null
 ) {
 
     private val cameraManager: CameraManager? =
@@ -162,6 +163,9 @@ class NexusNativeBridge(
 
     // Permission snapshot cache for change detection
     private var lastPermissionMap: Map<String, String> = emptyMap()
+
+    // Phase 5.2 — On-device LiteRT-LM Gemma 4 E2B Manager
+    private val localGemmaManager = NexusLocalGemmaManager(context, eventEmitter)
 
     // Phase 4.9 — Native SpeechRecognizer & AudioFocus state
     private var speechRecognizer: SpeechRecognizer? = null
@@ -598,6 +602,11 @@ class NexusNativeBridge(
             ttsReady = false
         } catch (_: Exception) {
             // Ignore cleanup errors
+        }
+        try {
+            localGemmaManager.shutdown()
+        } catch (_: Exception) {
+            // Ignore local Gemma cleanup errors
         }
     }
 
@@ -2867,7 +2876,10 @@ class NexusNativeBridge(
                     "tts_state",
                     "vision_media_picked",
                     "vision_media_cancelled",
-                    "vision_error"
+                    "vision_error",
+                    "local_llm_state",
+                    "local_llm_download_progress",
+                    "local_llm_stream"
                 )))
             }.toString()
         } catch (_: Exception) {
@@ -3038,6 +3050,17 @@ class NexusNativeBridge(
             if (!hasBackCam) "No camera hardware detected on device."
             else if (!camGranted) "Camera permission not granted; Scoped Photo Picker still available."
             else "Camera hardware, Scoped Photo Picker, and Accessibility Screen Context ready."
+        )
+        val hasArm64 = Build.SUPPORTED_ABIS.any { it.equals("arm64-v8a", ignoreCase = true) }
+        addCap(
+            "local_llm.gemma4",
+            "ai",
+            "On-Device Gemma 4 E2B (LiteRT-LM)",
+            hasArm64,
+            hasArm64,
+            false,
+            if (hasArm64) "LiteRT-LM 0.21.0 arm64-v8a runtime ready (weights stored outside APK)."
+            else "Requires arm64-v8a Android hardware."
         )
         return items.toString()
     }
@@ -3702,11 +3725,28 @@ class NexusNativeBridge(
             verified: Boolean,
             errorCode: String? = null,
             errorMessage: String? = null,
-            data: Any? = null
+            data: Any? = null,
+            verificationStatus: String? = null,
+            dispatched: Boolean? = null,
+            executed: Boolean? = null,
+            verificationReason: String? = null,
+            verificationEvidence: JSONObject? = null
         ): JSONObject {
+            val resolvedStatus = verificationStatus ?: when {
+                ok && verified -> "verified"
+                !ok -> "failed"
+                executed == true -> "executed"
+                dispatched == true -> "dispatched"
+                else -> "unconfirmed"
+            }
             return JSONObject().apply {
                 put("ok", ok)
                 put("verified", verified)
+                put("verificationStatus", resolvedStatus)
+                if (dispatched != null) put("dispatched", dispatched)
+                if (executed != null) put("executed", executed)
+                if (verificationReason != null) put("verificationReason", verificationReason)
+                if (verificationEvidence != null) put("verificationEvidence", verificationEvidence)
                 put("requestId", requestId)
                 put("command", command)
                 put("bridgeVersion", bridgeVersion)
@@ -3757,24 +3797,47 @@ class NexusNativeBridge(
                 "device.set_volume" -> {
                     val stream = params.optString("stream", "media")
                     val hasPct = params.has("percent")
+                    val requestedPct = if (hasPct) params.optInt("percent", 50).coerceIn(0, 100) else null
                     val actual = if (hasPct) {
-                        setVolumePercent(stream, params.optInt("percent", 50))
+                        setVolumePercent(stream, requestedPct!!)
                     } else {
                         adjustVolume(stream, params.optInt("delta", 1))
                     }
-                    val ok = actual in 0..100
+                    val validRange = actual in 0..100
+                    val matched = validRange && (requestedPct == null || kotlin.math.abs(actual - requestedPct) <= 8)
+                    val ev = JSONObject().apply {
+                        put("predicateKind", "volume_range")
+                        put("source", "hardware-readback")
+                        put("observedValue", actual)
+                        put("expectedValue", requestedPct ?: JSONObject.NULL)
+                    }
                     reply(
-                        ok,
-                        ok,
-                        if (ok) null else "VERIFICATION_FAILED",
-                        if (ok) null else "AudioManager failed to update $stream volume.",
-                        JSONObject().put("stream", stream).put("percent", actual)
+                        ok = matched,
+                        verified = matched,
+                        errorCode = if (matched) null else "VERIFICATION_FAILED",
+                        errorMessage = if (matched) null else "AudioManager volume readback ($actual%) did not match requested range for $stream.",
+                        data = JSONObject().put("stream", stream).put("percent", actual),
+                        verificationStatus = if (matched) "verified" else "failed",
+                        dispatched = true,
+                        executed = validRange,
+                        verificationReason = if (matched) "Volume readback verified at $actual%." else "Volume readback mismatch ($actual%).",
+                        verificationEvidence = ev
                     )
                 }
                 "device.set_mute" -> {
                     val muted = params.optBoolean("muted", true)
                     val ok = setMute(muted)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", null, JSONObject().put("muted", muted))
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "EXECUTION_FAILED",
+                        errorMessage = if (ok) null else "AudioManager mute call failed.",
+                        data = JSONObject().put("muted", muted),
+                        verificationStatus = if (ok) "unconfirmed" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Mute command executed; no independent stream mute readback confirmed." else "Mute call returned false."
+                    )
                 }
                 "device.set_brightness" -> {
                     if (!Settings.System.canWrite(context)) {
@@ -3783,12 +3846,29 @@ class NexusNativeBridge(
                     val pct = params.optInt("percent", 50).coerceIn(1, 100)
                     val ok = setBrightnessPercent(pct)
                     val actual = getBrightnessPercent()
+                    val readable = actual in 0..100
+                    val matched = ok && readable && kotlin.math.abs(actual - pct) <= 10
+                    val ev = JSONObject().apply {
+                        put("predicateKind", "brightness_range")
+                        put("source", "hardware-readback")
+                        put("observedValue", if (readable) actual else JSONObject.NULL)
+                        put("expectedValue", pct)
+                    }
                     reply(
-                        ok,
-                        ok && actual in 0..100,
-                        if (ok) null else "VERIFICATION_FAILED",
-                        if (ok) null else "Could not verify updated screen brightness.",
-                        JSONObject().put("requestedPercent", pct).put("actualPercent", actual)
+                        ok = matched,
+                        verified = matched,
+                        errorCode = if (matched) null else "VERIFICATION_FAILED",
+                        errorMessage = if (matched) null else "Brightness readback ($actual%) did not match requested $pct%.",
+                        data = JSONObject().put("requestedPercent", pct).put("actualPercent", actual),
+                        verificationStatus = if (matched) "verified" else if (ok && !readable) "unconfirmed" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = when {
+                            matched -> "Brightness readback verified at $actual%."
+                            ok && !readable -> "Brightness write executed; readback value unavailable."
+                            else -> "Brightness readback mismatch: expected $pct%, observed $actual%."
+                        },
+                        verificationEvidence = ev
                     )
                 }
                 "device.open_settings" -> {
@@ -3837,7 +3917,16 @@ class NexusNativeBridge(
                     val query = params.optString("query", "")
                     if (query.isBlank()) return reply(false, false, "INVALID_PARAMS", "query is required.")
                     val ok = NexusAccessibilityService.clickByText(query)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Element \"$query\" could not be clicked.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "EXECUTION_FAILED",
+                        errorMessage = if (ok) null else "Element \"$query\" could not be clicked.",
+                        verificationStatus = if (ok) "executed" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Click dispatched for \"$query\"; post-action screen state not yet verified." else "Element \"$query\" was not found or click failed."
+                    )
                 }
                 "accessibility.click_id" -> {
                     if (!NexusAccessibilityService.isRunning()) {
@@ -3846,7 +3935,16 @@ class NexusNativeBridge(
                     val viewId = params.optString("viewId", "")
                     if (viewId.isBlank()) return reply(false, false, "INVALID_PARAMS", "viewId is required.")
                     val ok = NexusAccessibilityService.clickElementById(viewId)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "ViewId \"$viewId\" not found or not clickable.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "EXECUTION_FAILED",
+                        errorMessage = if (ok) null else "ViewId \"$viewId\" not found or not clickable.",
+                        verificationStatus = if (ok) "executed" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Click dispatched for viewId \"$viewId\"; post-action screen state not yet verified." else "ViewId \"$viewId\" not found or click failed."
+                    )
                 }
                 "accessibility.type_text" -> {
                     if (!NexusAccessibilityService.isRunning()) {
@@ -3855,12 +3953,28 @@ class NexusNativeBridge(
                     val text = params.optString("text", "")
                     val viewId = params.optString("viewId", "")
                     val submit = params.optBoolean("submit", false)
-                    val ok = if (viewId.isNotBlank()) {
-                        NexusAccessibilityService.setTextByElement(viewId, text, submit)
+                    val outcome = if (viewId.isNotBlank()) {
+                        NexusAccessibilityService.setTextByElementDetailed(viewId, text, submit)
                     } else {
-                        NexusAccessibilityService.typeText(text, submit)
+                        NexusAccessibilityService.typeTextDetailed(text, submit)
                     }
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "No editable field found.")
+                    val ok = outcome.optBoolean("ok", false)
+                    val verified = outcome.optBoolean("verified", false)
+                    val status = outcome.optString("status", if (verified) "verified" else if (ok) "unconfirmed" else "failed")
+                    val reason = outcome.optString("reason", "")
+                    val errCode = outcome.optString("errorCode", "").ifEmpty { if (!ok) "EXECUTION_FAILED" else "" }.ifEmpty { null }
+                    reply(
+                        ok = ok,
+                        verified = verified,
+                        errorCode = errCode,
+                        errorMessage = if (ok) null else reason.ifEmpty { "Text entry failed verification." },
+                        data = JSONObject().put("status", status),
+                        verificationStatus = status,
+                        dispatched = outcome.optBoolean("dispatched", false),
+                        executed = outcome.optBoolean("executed", false),
+                        verificationReason = reason.ifEmpty { null },
+                        verificationEvidence = outcome.optJSONObject("evidence")
+                    )
                 }
                 "accessibility.scroll" -> {
                     if (!NexusAccessibilityService.isRunning()) {
@@ -3868,7 +3982,16 @@ class NexusNativeBridge(
                     }
                     val dir = params.optString("direction", "down")
                     val ok = NexusAccessibilityService.scroll(dir)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Scroll $dir failed.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "EXECUTION_FAILED",
+                        errorMessage = if (ok) null else "Scroll $dir failed.",
+                        verificationStatus = if (ok) "dispatched" else "failed",
+                        dispatched = ok,
+                        executed = false,
+                        verificationReason = if (ok) "Scroll gesture ($dir) accepted by Android; screen change not yet verified." else "Scroll gesture ($dir) was rejected."
+                    )
                 }
                 "accessibility.global_action" -> {
                     if (!NexusAccessibilityService.isRunning()) {
@@ -3876,7 +3999,16 @@ class NexusNativeBridge(
                     }
                     val action = params.optString("action", "")
                     val ok = NexusAccessibilityService.performAction(action)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Global action \"$action\" failed.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "EXECUTION_FAILED",
+                        errorMessage = if (ok) null else "Global action \"$action\" failed.",
+                        verificationStatus = if (ok) "dispatched" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Global action \"$action\" dispatched; resulting OS state not yet verified." else "Global action \"$action\" returned false."
+                    )
                 }
                 "notifications.summary" -> {
                     if (!isNotificationListenerEnabled()) {
@@ -3899,8 +4031,24 @@ class NexusNativeBridge(
                         return reply(false, false, "PERMISSION_DENIED", "Notification Listener is not enabled.")
                     }
                     val key = params.optString("key", "")
-                    val ok = NexusNotificationListenerService.dismissNotificationByKey(key)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Could not dismiss notification.")
+                    val outcome = NexusNotificationListenerService.dismissNotificationByKeyDetailed(key)
+                    val ok = outcome.optBoolean("ok", false)
+                    val verified = outcome.optBoolean("verified", false)
+                    val status = outcome.optString("status", if (verified) "verified" else if (ok) "dispatched" else "failed")
+                    val reason = outcome.optString("reason", "")
+                    val errCode = outcome.optString("errorCode", "").ifEmpty { if (!ok) "EXECUTION_FAILED" else "" }.ifEmpty { null }
+                    reply(
+                        ok = ok,
+                        verified = verified,
+                        errorCode = errCode,
+                        errorMessage = if (ok) null else reason.ifEmpty { "Could not dismiss notification." },
+                        data = JSONObject().put("key", key).put("status", status),
+                        verificationStatus = status,
+                        dispatched = outcome.optBoolean("dispatched", false),
+                        executed = outcome.optBoolean("executed", false),
+                        verificationReason = reason.ifEmpty { null },
+                        verificationEvidence = outcome.optJSONObject("evidence")
+                    )
                 }
                 "notifications.trigger_action" -> {
                     if (!isNotificationListenerEnabled()) {
@@ -3909,7 +4057,16 @@ class NexusNativeBridge(
                     val key = params.optString("key", "")
                     val idx = params.optInt("actionIndex", 0)
                     val ok = NexusNotificationListenerService.triggerActionByKey(key, idx)
-                    reply(ok, ok, if (ok) null else "EXECUTION_FAILED", if (ok) null else "Notification action failed.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "EXECUTION_FAILED",
+                        errorMessage = if (ok) null else "Notification action failed.",
+                        verificationStatus = if (ok) "dispatched" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Notification PendingIntent dispatched; downstream app state not verified." else "Notification action dispatch failed."
+                    )
                 }
                 "apps.list" -> {
                     val apps = JSONArray(getInstalledApps())
@@ -3922,14 +4079,36 @@ class NexusNativeBridge(
                     val pkg = params.optString("packageName", "").trim()
                     if (pkg.isEmpty()) return reply(false, false, "INVALID_PARAMS", "packageName is required.")
                     val ok = launchAppByPackage(pkg)
-                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "Package $pkg cannot be launched.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "ACTIVITY_NOT_FOUND",
+                        errorMessage = if (ok) null else "Package $pkg cannot be launched.",
+                        data = JSONObject().put("packageName", pkg).put("dispatched", ok),
+                        verificationStatus = if (ok) "dispatched" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Launcher intent dispatched for $pkg; foreground arrival not yet verified." else "Package $pkg could not be launched."
+                    )
                 }
                 "apps.launch_name" -> {
                     val query = params.optString("query", "").trim()
                     if (query.isEmpty()) return reply(false, false, "INVALID_PARAMS", "query is required.")
-                    val launched = launchAppByName(query)
-                    val ok = launched.isNotEmpty()
-                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "No matching launchable app for \"$query\".", JSONObject().put("launchedName", launched))
+                    val hit = resolveAppPackage(query)
+                    val ok = hit != null && launchAppByPackage(hit.first)
+                    val launched = if (ok) hit!!.second else ""
+                    val pkg = if (ok) hit!!.first else ""
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "ACTIVITY_NOT_FOUND",
+                        errorMessage = if (ok) null else "No matching launchable app for \"$query\".",
+                        data = JSONObject().put("launchedName", launched).put("packageName", pkg).put("dispatched", ok),
+                        verificationStatus = if (ok) "dispatched" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Launcher intent dispatched for $pkg; foreground arrival not yet verified." else "No matching launchable app for \"$query\"."
+                    )
                 }
                 "apps.open_deep_link" -> {
                     val url = params.optString("url", "").trim()
@@ -3940,7 +4119,17 @@ class NexusNativeBridge(
                         return reply(false, false, "INVALID_PARAMS", "Blocked or invalid deep-link scheme: \"$scheme\".")
                     }
                     val ok = openUrl(url)
-                    reply(ok, ok, if (ok) null else "ACTIVITY_NOT_FOUND", if (ok) null else "No handler found for deep link.")
+                    reply(
+                        ok = ok,
+                        verified = false,
+                        errorCode = if (ok) null else "ACTIVITY_NOT_FOUND",
+                        errorMessage = if (ok) null else "No handler found for deep link.",
+                        data = JSONObject().put("scheme", scheme).put("dispatched", ok),
+                        verificationStatus = if (ok) "dispatched" else "failed",
+                        dispatched = ok,
+                        executed = ok,
+                        verificationReason = if (ok) "Deep-link intent ($scheme:) dispatched; handler UI arrival not yet verified." else "No handler resolved for deep link."
+                    )
                 }
                 "background.schedule_work" -> {
                     val record = NexusBackgroundWorker.scheduleOneTime(
@@ -4072,6 +4261,139 @@ class NexusNativeBridge(
             }
         } catch (e: Exception) {
             reply(false, false, "EXECUTION_FAILED", e.message ?: "Native command threw exception.")
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Phase 5.2 — On-Device Local Gemma 4 E2B (LiteRT-LM) Bridge
+    // ---------------------------------------------------------
+
+    fun handleLocalModelPicked(uri: Uri) {
+        localGemmaManager.handlePickedModelUri(uri)
+    }
+
+    fun handleLocalModelPickCancelled() {
+        eventEmitter?.invoke(
+            "local_llm_download_progress",
+            JSONObject()
+                .put("modelId", NexusLocalGemmaManager.MODEL_ID)
+                .put("phase", "cancelled")
+                .put("downloadedBytes", 0)
+                .put("totalBytes", NexusLocalGemmaManager.EXPECTED_SIZE_BYTES)
+                .put("percent", 0)
+                .put("message", "File selection cancelled.")
+                .put("timestamp", System.currentTimeMillis())
+                .toString()
+        )
+    }
+
+    @JavascriptInterface
+    fun getLocalLlmStatus(): String {
+        return try {
+            localGemmaManager.getStatusJson()
+        } catch (e: Exception) {
+            JSONObject()
+                .put("supported", false)
+                .put("state", "error")
+                .put("lastError", e.message ?: "Unable to read local Gemma status.")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun startLocalModelDownload(modelId: String, customUrlJson: String): String {
+        val customUrl = try {
+            if (customUrlJson.isBlank()) {
+                ""
+            } else if (customUrlJson.trim().startsWith("{")) {
+                JSONObject(customUrlJson).optString("url", "")
+            } else {
+                customUrlJson.trim()
+            }
+        } catch (_: Exception) {
+            ""
+        }
+        return try {
+            localGemmaManager.startDownload(modelId, customUrl)
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("errorCode", "EXECUTION_FAILED")
+                .put("message", e.message ?: "Failed to start model download.")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelLocalModelDownload(): String {
+        return try {
+            localGemmaManager.cancelDownload()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("message", e.message ?: "Cancel failed.").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun pickLocalModelFile(): Boolean {
+        return try {
+            val requester = localModelPickerRequester ?: return false
+            requester.invoke()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun deleteLocalModel(modelId: String): String {
+        return try {
+            localGemmaManager.deleteModel(modelId)
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("message", e.message ?: "Delete failed.").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun loadLocalModel(modelId: String, preferGpu: Boolean): String {
+        return try {
+            localGemmaManager.loadModel(modelId, preferGpu)
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("errorCode", "EXECUTION_FAILED")
+                .put("message", e.message ?: "Load failed.")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun unloadLocalModel(): String {
+        return try {
+            localGemmaManager.unloadModel()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("message", e.message ?: "Unload failed.").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun startLocalInference(requestJson: String): String {
+        return try {
+            localGemmaManager.startInference(requestJson)
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("errorCode", "EXECUTION_FAILED")
+                .put("message", e.message ?: "Inference start failed.")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelLocalInference(requestId: String): String {
+        return try {
+            localGemmaManager.cancelInference(requestId)
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("cancelled", false).put("message", e.message ?: "Cancel failed.").toString()
         }
     }
 }
