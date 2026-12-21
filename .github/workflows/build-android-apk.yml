@@ -82,6 +82,7 @@ jobs:
           rm -rf android/app/src/main/assets/public/assets/aistudio
 
       - name: Setup Java 17
+        id: setup-java
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
@@ -143,7 +144,20 @@ jobs:
 
       - name: Build Android Debug APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        env:
+          JAVA_HOME: ${{ steps.setup-java.outputs.path }}
+        run: |
+          export PATH="$JAVA_HOME/bin:$PATH"
+          echo "JAVA_HOME=$JAVA_HOME"
+          java -version
+          gradle --version \
+            -Dorg.gradle.java.home="$JAVA_HOME" \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME
+          gradle assembleDebug --no-daemon --stacktrace \
+            -Dorg.gradle.java.home="$JAVA_HOME" \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
