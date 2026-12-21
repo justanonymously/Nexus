@@ -529,12 +529,39 @@ export async function runWithTimeout(
   ctx: ToolExecutorContext,
   timeoutMs: number
 ): Promise<ToolExecutionResult> {
+  if (ctx.signal?.aborted) {
+    return {
+      ok: false,
+      verified: false,
+      retryable: false,
+      errorCode: 'CANCELLED',
+      errorMessage: 'Step cancelled before execution.',
+      outputSummary: 'Cancelled before execution.',
+    };
+  }
   if (timeoutMs <= 0) {
     return executor(ctx);
   }
+
+  const stepController = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<ToolExecutionResult>((resolve) => {
+  let onParentAbort: (() => void) | undefined;
+
+  const abortPromise = new Promise<ToolExecutionResult>((resolve) => {
+    onParentAbort = () => {
+      stepController.abort(ctx.signal?.reason);
+      resolve({
+        ok: false,
+        verified: false,
+        retryable: false,
+        errorCode: 'CANCELLED',
+        errorMessage: 'Step cancelled.',
+        outputSummary: 'Cancelled.',
+      });
+    };
+    ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
     timer = setTimeout(() => {
+      stepController.abort();
       resolve({
         ok: false,
         verified: false,
@@ -547,8 +574,12 @@ export async function runWithTimeout(
   });
 
   try {
-    return await Promise.race([executor(ctx), timeoutPromise]);
+    return await Promise.race([
+      executor({ ...ctx, signal: stepController.signal }),
+      abortPromise,
+    ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (onParentAbort) ctx.signal?.removeEventListener('abort', onParentAbort);
   }
 }

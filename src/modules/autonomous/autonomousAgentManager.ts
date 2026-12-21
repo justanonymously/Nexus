@@ -42,7 +42,22 @@ import type {
   WorkflowNode,
   WorkflowNodeExecutionRecord,
 } from './autonomousTypes';
-import { getBackgroundCapabilityStatus } from './backgroundAgentBridge';
+import { recordExecutionFeedback } from '../nmai/adaptiveReliabilityEngine';
+import {
+  DEFAULT_STAGE8_LIMITS,
+  findDuplicateByIdempotencyKey,
+  isUncertainNodeOutcome,
+  parseAndValidatePersistedTasks,
+  quarantineCorruptedPayload,
+  recordTaskAuditEvent,
+  resolveBoundedTaskTimeoutMs,
+  validateTaskDependencies,
+  type TaskRecoveryReport,
+} from '../nmai/persistentTaskRecovery';
+import {
+  getBackgroundCapabilityStatus,
+  scheduleNativeCheckpointWork,
+} from './backgroundAgentBridge';
 import {
   findMatchingSkills,
   loadSkills,
@@ -53,8 +68,9 @@ import {
 import { runWorkflowGraph } from './workflowEngine';
 
 const AUTONOMOUS_TASKS_KEY = 'nexus_autonomous_tasks_v1';
-const MAX_STORED_TASKS = 40;
-const MAX_CONCURRENT_TASKS = 3;
+const MAX_STORED_TASKS = DEFAULT_STAGE8_LIMITS.maxStoredTasks;
+const MAX_CONCURRENT_TASKS = DEFAULT_STAGE8_LIMITS.maxConcurrentTasks;
+let lastRecoveryReport: TaskRecoveryReport | null = null;
 
 const PRIORITY_WEIGHT: Record<TaskPriority, number> = {
   critical: 4,
@@ -102,13 +118,35 @@ export function loadAutonomousTasks(): PersistentAutonomousTask[] {
   try {
     const raw = window.localStorage.getItem(AUTONOMOUS_TASKS_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? (parsed as PersistentAutonomousTask[]).slice(0, MAX_STORED_TASKS)
-      : [];
+    const parsed = parseAndValidatePersistedTasks(raw, MAX_STORED_TASKS);
+    if (parsed.corrupted) {
+      const reason = parsed.errorMessage ?? 'Corrupted autonomous task storage.';
+      quarantineCorruptedPayload(raw, reason);
+      lastRecoveryReport = {
+        timestamp: nowIso(),
+        recoveredTaskIds: [],
+        uncertainNodesFlagged: 0,
+        corruptedPayloadDetected: true,
+        corruptedEntriesDropped: parsed.corruptedCount,
+        quarantineReason: reason,
+      };
+      recordTaskAuditEvent({
+        taskId: 'storage',
+        event: 'corruption_quarantined',
+        summary: reason,
+        metadata: { dropped: parsed.corruptedCount },
+      });
+      // Replace corrupt blob safely with validated records so subsequent reads stay clean
+      saveAutonomousTasks(parsed.tasks);
+    }
+    return parsed.tasks;
   } catch {
     return [];
   }
+}
+
+export function getLastTaskRecoveryReport(): TaskRecoveryReport | null {
+  return lastRecoveryReport ? { ...lastRecoveryReport } : null;
 }
 
 export function saveAutonomousTasks(tasks: PersistentAutonomousTask[]): void {
@@ -272,6 +310,8 @@ function computeProgress(nodeRecords: Record<string, WorkflowNodeExecutionRecord
 export function recoverInterruptedAutonomousTasks(): PersistentAutonomousTask[] {
   const tasks = loadAutonomousTasks();
   let changed = false;
+  const recoveredIds: string[] = [];
+  let uncertainNodesFlagged = 0;
 
   const updated = tasks.map((task) => {
     if (
@@ -281,34 +321,90 @@ export function recoverInterruptedAutonomousTasks(): PersistentAutonomousTask[] 
       !activeControls.has(task.id)
     ) {
       changed = true;
+      recoveredIds.push(task.id);
       const copy = cloneTask(task);
+      const uncertainSet = new Set<string>(copy.uncertainNodeIds ?? []);
+
       copy.status = 'interrupted';
+      copy.verificationPassed = false; // NEVER claim an interrupted task completed
+      copy.finishedAt = undefined;
       copy.pendingApprovalNodeId = undefined;
       copy.pendingApprovalReason = undefined;
       copy.backgroundDeferred = true;
+      copy.lastRecoveryAt = nowIso();
       copy.updatedAt = nowIso();
-      copy.errorSummary =
-        'Task interrupted by app restart or background termination. Preserved completed checkpoints for safe resume.';
+
       for (const rec of Object.values(copy.nodeRecords)) {
-        if (rec.status === 'RUNNING' || rec.status === 'READY') {
+        if (rec.status === 'RUNNING') {
+          // CRITICAL SAFETY INVARIANT: mid-flight node outcome is UNCERTAIN — never auto-repeat!
+          rec.status = 'SKIPPED';
+          rec.verified = false;
+          rec.verificationStatus = 'unconfirmed';
+          rec.uncertainOutcome = true;
+          rec.errorCode = 'INTERRUPTED_UNCERTAIN';
+          rec.errorMessage =
+            'Interrupted mid-execution; outcome is uncertain. Owner confirmation required before retry.';
+          uncertainSet.add(rec.nodeId);
+          uncertainNodesFlagged += 1;
+        } else if (rec.status === 'READY') {
+          // READY nodes had not started side-effects yet, safe to reset to PENDING
           rec.status = 'PENDING';
+        } else if (isUncertainNodeOutcome(rec)) {
+          uncertainSet.add(rec.nodeId);
         }
       }
+
+      copy.uncertainNodeIds = Array.from(uncertainSet);
+      copy.unconfirmedCount = copy.uncertainNodeIds.length;
+      copy.errorSummary =
+        copy.uncertainNodeIds.length > 0
+          ? `Task interrupted by restart. ${copy.completedNodeIds.length} checkpointed; ${copy.uncertainNodeIds.length} uncertain node(s) blocked from automatic repeat.`
+          : 'Task interrupted by app restart or background termination. Preserved completed checkpoints for safe resume.';
+
       postAgentMessage(
         copy.blackboard,
         'recovery',
         'all',
         'recover',
-        `Recovered interrupted task (${copy.completedNodeIds.length} checkpointed node(s) preserved).`,
-        { checkpoints: copy.checkpoints.length, completedNodes: copy.completedNodeIds.length }
+        `Recovered interrupted task (${copy.completedNodeIds.length} checkpointed, ${copy.uncertainNodeIds.length} uncertain).`,
+        {
+          checkpoints: copy.checkpoints.length,
+          completedNodes: copy.completedNodeIds.length,
+          uncertainNodes: copy.uncertainNodeIds.length,
+        }
       );
+      recordTaskAuditEvent({
+        taskId: copy.id,
+        event: 'interrupted',
+        summary: copy.errorSummary,
+        verificationStatus: 'unconfirmed',
+        metadata: {
+          completedNodes: copy.completedNodeIds.length,
+          uncertainNodes: copy.uncertainNodeIds.length,
+        },
+      });
+      try {
+        recordExecutionFeedback({
+          requestId: `s8-interrupt-${copy.id}-${copy.recoveryAttempts}`,
+          canonicalActionId: 'workflow.run',
+          sourceKind: 'workflow',
+          workflowId: copy.workflow.id,
+          verificationStatus: 'unconfirmed',
+        });
+      } catch {
+        // Non-fatal feedback write
+      }
       recordTimelineEvent({
         category: 'agent',
         status: 'cancelled',
         title: 'Autonomous task interrupted & recovered',
-        summary: `${copy.completedNodeIds.length} checkpoint(s) preserved for safe resume.`,
+        summary: `${copy.completedNodeIds.length} checkpoint(s) preserved · ${copy.uncertainNodeIds.length} uncertain blocked.`,
         source: 'AutonomousManager',
-        metadata: { taskId: copy.id, completedNodes: copy.completedNodeIds.length },
+        metadata: {
+          taskId: copy.id,
+          completedNodes: copy.completedNodeIds.length,
+          uncertainNodes: copy.uncertainNodeIds.length,
+        },
       });
       return copy;
     }
@@ -319,7 +415,90 @@ export function recoverInterruptedAutonomousTasks(): PersistentAutonomousTask[] 
     saveAutonomousTasks(updated);
     emitSubscribers(updated);
   }
+  lastRecoveryReport = {
+    timestamp: nowIso(),
+    recoveredTaskIds: recoveredIds,
+    uncertainNodesFlagged,
+    corruptedPayloadDetected: lastRecoveryReport?.corruptedPayloadDetected ?? false,
+    corruptedEntriesDropped: lastRecoveryReport?.corruptedEntriesDropped ?? 0,
+    quarantineReason: lastRecoveryReport?.quarantineReason,
+  };
   return updated;
+}
+
+/**
+ * Explicit safe recovery for an interrupted task.
+ * Preserves completed checkpoints and NEVER auto-repeats uncertain nodes unless
+ * the owner explicitly provides `allowRetryUncertainNodeIds`.
+ */
+export function recoverAutonomousTask(
+  taskId: string,
+  options?: { allowRetryUncertainNodeIds?: string[]; nodeHandlers?: EnqueueAutonomousTaskOptions['nodeHandlers'] }
+): { recovered: boolean; reason: string; uncertainBlockedIds: string[] } {
+  const task = loadAutonomousTasks().find((t) => t.id === taskId);
+  if (!task) {
+    return { recovered: false, reason: `Task "${taskId}" not found.`, uncertainBlockedIds: [] };
+  }
+  if (task.status !== 'interrupted' && task.status !== 'paused') {
+    return {
+      recovered: false,
+      reason: `Task "${taskId}" is in status "${task.status}" and cannot be recovered.`,
+      uncertainBlockedIds: task.uncertainNodeIds ?? [],
+    };
+  }
+  const maxRecoveryAttempts = 5;
+  if ((task.recoveryAttempts ?? 0) >= maxRecoveryAttempts) {
+    return {
+      recovered: false,
+      reason: `Task "${taskId}" reached maximum recovery attempts (${maxRecoveryAttempts}).`,
+      uncertainBlockedIds: task.uncertainNodeIds ?? [],
+    };
+  }
+  const actualUncertain = new Set(task.uncertainNodeIds ?? []);
+  const requestedAllow = Array.isArray(options?.allowRetryUncertainNodeIds)
+    ? options.allowRetryUncertainNodeIds.filter(
+        (id): id is string => typeof id === 'string' && actualUncertain.has(id)
+      )
+    : [];
+  const allowed = new Set(requestedAllow);
+  const uncertainBlockedIds = (task.uncertainNodeIds ?? []).filter((id) => !allowed.has(id));
+  const priorOpts = queuedRuntimeOptions.get(taskId) ?? { goal: task.goal };
+  const mergedOpts: EnqueueAutonomousTaskOptions = {
+    ...priorOpts,
+    nodeHandlers: options?.nodeHandlers ?? priorOpts.nodeHandlers,
+    allowRetryUncertainNodeIds: Array.from(allowed),
+  };
+
+  task.recoveryAttempts = (task.recoveryAttempts ?? 0) + 1;
+  task.lastRecoveryAt = nowIso();
+  task.status = 'queued';
+  task.errorSummary =
+    uncertainBlockedIds.length > 0
+      ? `Resuming from checkpoint; ${uncertainBlockedIds.length} uncertain node(s) remain blocked.`
+      : undefined;
+  task.updatedAt = nowIso();
+  upsertTask(task);
+
+  recordTaskAuditEvent({
+    taskId: task.id,
+    event: 'recovered',
+    summary: `Queued safe recovery attempt #${task.recoveryAttempts} (${uncertainBlockedIds.length} uncertain blocked${allowed.size > 0 ? `, ${allowed.size} explicitly authorized for retry` : ''}).`,
+    metadata: {
+      attempt: task.recoveryAttempts,
+      uncertainBlocked: uncertainBlockedIds.length,
+      explicitRetryCount: allowed.size,
+    },
+  });
+  queuedRuntimeOptions.set(taskId, mergedOpts);
+  scheduleQueue();
+  return {
+    recovered: true,
+    reason:
+      uncertainBlockedIds.length > 0
+        ? `Recovery queued; ${uncertainBlockedIds.length} uncertain node(s) will NOT auto-repeat.`
+        : 'Recovery queued from persisted checkpoints.',
+    uncertainBlockedIds,
+  };
 }
 
 export function pauseAutonomousTask(taskId: string): boolean {
@@ -385,6 +564,13 @@ export function cancelAutonomousTask(taskId: string): boolean {
   const target = tasks.find((t) => t.id === taskId);
   if (!target) return false;
   if (
+    target.status === 'completed' ||
+    target.status === 'failed' ||
+    target.status === 'cancelled'
+  ) {
+    return false;
+  }
+  if (
     target.status === 'queued' ||
     target.status === 'interrupted' ||
     target.status === 'paused' ||
@@ -433,10 +619,42 @@ export function suspendActiveTasksForBackground(): number {
   let count = 0;
   for (const [id, ctrl] of activeControls.entries()) {
     if (!ctrl.paused && !ctrl.cancelled) {
-      if (pauseAutonomousTask(id)) count++;
+      if (pauseAutonomousTask(id)) {
+        count++;
+        recordTaskAuditEvent({
+          taskId: id,
+          event: 'background_suspended',
+          summary: 'Suspended safely when app moved to background.',
+        });
+      }
     }
   }
   return count;
+}
+
+/**
+ * Coordinates safe background suspension with native Android WorkManager checkpoint
+ * scheduling when running inside the APK. Honestly reports OS termination limits.
+ */
+export async function coordinateBackgroundSuspend(): Promise<{
+  suspendedCount: number;
+  nativeScheduledCount: number;
+  canContinueWhenTerminated: false;
+}> {
+  const suspendedCount = suspendActiveTasksForBackground();
+  let nativeScheduledCount = 0;
+  if (suspendedCount > 0) {
+    const pausedTasks = loadAutonomousTasks().filter((t) => t.status === 'paused').slice(0, 3);
+    for (const t of pausedTasks) {
+      const res = await scheduleNativeCheckpointWork({
+        taskId: t.id,
+        title: 'NEXUS Task Checkpoint',
+        note: `Resume checkpoint (${t.completedNodeIds.length} completed nodes).`,
+      });
+      if (res.scheduled) nativeScheduledCount += 1;
+    }
+  }
+  return { suspendedCount, nativeScheduledCount, canContinueWhenTerminated: false };
 }
 
 function notifyTaskWaiters(task: PersistentAutonomousTask): void {
@@ -514,6 +732,32 @@ async function executeTaskLifecycle(
     metadata: { taskId: task.id, priority: task.priority, nodeCount: task.workflow.nodes.length },
   });
 
+  const maxTaskTimeoutMs = resolveBoundedTaskTimeoutMs(
+    options.maxTaskTimeoutMs ?? task.maxTaskTimeoutMs
+  );
+  task.maxTaskTimeoutMs = maxTaskTimeoutMs;
+  let timedOut = false;
+  const taskTimeoutTimer = setTimeout(() => {
+    if (!ctrl.cancelled) {
+      timedOut = true;
+      ctrl.cancelled = true;
+      ctrl.abortController.abort();
+      const waiters = ctrl.resumeWaiters.splice(0, ctrl.resumeWaiters.length);
+      for (const w of waiters) w();
+      for (const resolver of ctrl.approvalResolvers.values()) resolver(false);
+      ctrl.approvalResolvers.clear();
+    }
+  }, maxTaskTimeoutMs);
+  if (typeof (taskTimeoutTimer as unknown as { unref?: () => void }).unref === 'function') {
+    (taskTimeoutTimer as unknown as { unref: () => void }).unref();
+  }
+
+  recordTaskAuditEvent({
+    taskId: task.id,
+    event: 'started',
+    summary: `Started workflow "${task.workflow.name}" (priority=${task.priority}, timeout=${maxTaskTimeoutMs}ms).`,
+  });
+
   try {
     const waitIfPaused = async () => {
       if (!ctrl.paused || ctrl.cancelled) return;
@@ -537,6 +781,8 @@ async function executeTaskLifecycle(
       context: options.context,
       preApprovedNodeIds: options.preApprovedNodeIds,
       completedNodeIds: task.completedNodeIds,
+      priorUncertainNodeIds: task.uncertainNodeIds,
+      allowRetryUncertainNodeIds: options.allowRetryUncertainNodeIds,
       signal: ctrl.abortController.signal,
       waitIfPaused,
       isPaused: () => ctrl.paused,
@@ -564,6 +810,9 @@ async function executeTaskLifecycle(
       },
       onCheckpoint: (cp, nodeRecords) => {
         task.checkpoints.push(cp);
+        if (task.checkpoints.length > DEFAULT_STAGE8_LIMITS.maxCheckpointsPerTask) {
+          task.checkpoints = task.checkpoints.slice(-DEFAULT_STAGE8_LIMITS.maxCheckpointsPerTask);
+        }
         task.completedNodeIds = [...cp.completedNodeIds];
         task.nodeRecords = nodeRecords;
         task.progressPct = computeProgress(nodeRecords);
@@ -580,16 +829,34 @@ async function executeTaskLifecycle(
 
     task.nodeRecords = outcome.nodeRecords;
     task.completedNodeIds = outcome.completedNodeIds;
-    task.verificationPassed = outcome.verificationPassed;
+    task.uncertainNodeIds = outcome.unconfirmedNodeIds;
+    task.unconfirmedCount = outcome.unconfirmedNodeIds.length;
+    task.verificationPassed = outcome.verificationPassed && !timedOut;
     task.verificationConfidence = outcome.verificationConfidence;
+    task.timedOut = timedOut;
     task.progressPct =
-      outcome.status === 'completed' ? 100 : computeProgress(outcome.nodeRecords);
+      outcome.status === 'completed' && !timedOut ? 100 : computeProgress(outcome.nodeRecords);
     task.finishedAt = nowIso();
     task.updatedAt = nowIso();
 
-    if (outcome.status === 'cancelled' || ctrl.cancelled) {
+    if (timedOut) {
+      task.status = 'failed';
+      task.verificationPassed = false;
+      task.errorSummary = `Task exceeded maxTaskTimeoutMs (${maxTaskTimeoutMs}ms).`;
+      recordTaskAuditEvent({
+        taskId: task.id,
+        event: 'timed_out',
+        summary: task.errorSummary,
+        verificationStatus: 'unconfirmed',
+      });
+    } else if (outcome.status === 'cancelled' || ctrl.cancelled) {
       task.status = 'cancelled';
       task.errorSummary = outcome.errorSummary ?? 'Cancelled.';
+      recordTaskAuditEvent({
+        taskId: task.id,
+        event: 'cancelled',
+        summary: task.errorSummary,
+      });
     } else if (outcome.status === 'completed' && outcome.verificationPassed) {
       task.status = 'completed';
       postAgentMessage(
@@ -599,6 +866,12 @@ async function executeTaskLifecycle(
         'verify',
         `Workflow verified (${Math.round(outcome.verificationConfidence * 100)}% confidence).`
       );
+      recordTaskAuditEvent({
+        taskId: task.id,
+        event: 'completed_verified',
+        summary: `Verified ${task.completedNodeIds.length}/${task.workflow.nodes.length} nodes.`,
+        verificationStatus: 'verified',
+      });
       if (task.sourceSkillId) {
         recordSkillOutcome(task.sourceSkillId, true, Date.now() - startedMs);
       } else {
@@ -614,9 +887,36 @@ async function executeTaskLifecycle(
       task.status = 'failed';
       task.errorSummary = outcome.errorSummary ?? 'Workflow failed verification.';
       postAgentMessage(task.blackboard, 'recovery', 'orchestrator', 'recover', task.errorSummary);
+      recordTaskAuditEvent({
+        taskId: task.id,
+        event: outcome.unconfirmedNodeIds.length > 0 ? 'completed_unconfirmed' : 'failed',
+        summary: task.errorSummary,
+        verificationStatus: outcome.unconfirmedNodeIds.length > 0 ? 'unconfirmed' : 'failed',
+        metadata: { unconfirmedCount: outcome.unconfirmedNodeIds.length },
+      });
       if (task.sourceSkillId) {
         recordSkillOutcome(task.sourceSkillId, false, Date.now() - startedMs);
       }
+    }
+
+    // Record Stage 5 local feedback once per finalized task (deduplicated by requestId)
+    try {
+      recordExecutionFeedback({
+        requestId: `s8-task-${task.id}-${task.recoveryAttempts}`,
+        canonicalActionId: 'workflow.run',
+        sourceKind: 'workflow',
+        workflowId: task.workflow.id,
+        verificationStatus:
+          task.status === 'completed' && task.verificationPassed
+            ? 'verified'
+            : outcome.unconfirmedNodeIds.length > 0 || timedOut
+              ? 'unconfirmed'
+              : 'failed',
+        durationMs: Date.now() - startedMs,
+        errorCode: timedOut ? 'TIMEOUT' : undefined,
+      });
+    } catch {
+      // Non-fatal feedback write
     }
 
     recordAuditLog({
@@ -651,6 +951,7 @@ async function executeTaskLifecycle(
     upsertTask(task);
     return task;
   } finally {
+    clearTimeout(taskTimeoutTimer);
     activeControls.delete(task.id);
     queuedRuntimeOptions.delete(task.id);
     notifyTaskWaiters(task);
@@ -718,10 +1019,42 @@ export function scheduleQueue(): void {
 export function enqueueAutonomousTask(
   options: EnqueueAutonomousTaskOptions
 ): PersistentAutonomousTask {
+  const existingTasks = loadAutonomousTasks();
+
+  // Stage 8 Duplicate Execution Prevention via idempotencyKey
+  const duplicate = findDuplicateByIdempotencyKey(options.idempotencyKey, existingTasks);
+  if (duplicate) {
+    recordTaskAuditEvent({
+      taskId: duplicate.id,
+      event: 'duplicate_blocked',
+      summary: `Blocked duplicate enqueue for idempotencyKey "${options.idempotencyKey}".`,
+    });
+    return duplicate;
+  }
+
   const cleanGoal = options.goal.trim();
   const taskId = `auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const now = nowIso();
   const plannerContext = getDefaultPlannerContext(options.context);
+
+  // Stage 8 Dependency cycle & self-dependency validation
+  const depCheck = validateTaskDependencies(taskId, options.dependencies ?? [], existingTasks);
+  if (!depCheck.valid) {
+    recordTaskAuditEvent({
+      taskId,
+      event: 'dependency_rejected',
+      summary: depCheck.error ?? 'Invalid task dependency graph.',
+    });
+    throw new Error(depCheck.error ?? 'Invalid task dependency graph.');
+  }
+
+  // Stage 8 Resource limit: bound queue size
+  const queuedCount = existingTasks.filter((t) => t.status === 'queued').length;
+  if (queuedCount >= DEFAULT_STAGE8_LIMITS.maxQueueSize) {
+    const msg = `Task queue limit reached (${DEFAULT_STAGE8_LIMITS.maxQueueSize}).`;
+    recordTaskAuditEvent({ taskId, event: 'limit_rejected', summary: msg });
+    throw new Error(msg);
+  }
 
   const blackboard: SharedTaskBlackboard = {
     taskId,
@@ -850,12 +1183,21 @@ export function enqueueAutonomousTask(
     sourceSkillId,
     optimizationApplied,
     backgroundDeferred: bgCap.canContinueWhenTerminated,
+    idempotencyKey: options.idempotencyKey?.trim() || undefined,
+    uncertainNodeIds: [],
+    maxTaskTimeoutMs: resolveBoundedTaskTimeoutMs(options.maxTaskTimeoutMs),
     createdAt: now,
     updatedAt: now,
   };
 
   queuedRuntimeOptions.set(taskId, options);
   upsertTask(task);
+  recordTaskAuditEvent({
+    taskId,
+    event: 'enqueued',
+    summary: `Enqueued persistent task (priority=${priority}, deps=${task.dependencies.length}).`,
+    metadata: { priority, depCount: task.dependencies.length },
+  });
 
   if (options.autoStart !== false) {
     scheduleQueue();

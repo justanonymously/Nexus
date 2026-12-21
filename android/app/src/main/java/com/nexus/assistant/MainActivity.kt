@@ -467,7 +467,6 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        requestInitialRuntimePermissions()
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
         forwardDeepLinkIntent(intent)
     }
@@ -574,27 +573,6 @@ class MainActivity : AppCompatActivity() {
             WebResourceResponse(mimeType, "UTF-8", stream)
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun requestInitialRuntimePermissions() {
-        val missing = mutableListOf<String>()
-        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            missing.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (!hasPermission(Manifest.permission.CAMERA)) {
-            missing.add(Manifest.permission.CAMERA)
-        }
-        if (!hasPermission(Manifest.permission.CALL_PHONE)) {
-            missing.add(Manifest.permission.CALL_PHONE)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-        ) {
-            missing.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (missing.isNotEmpty()) {
-            runtimePermissionLauncher.launch(missing.toTypedArray())
         }
     }
 

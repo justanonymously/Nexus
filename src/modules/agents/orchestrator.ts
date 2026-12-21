@@ -139,6 +139,9 @@ async function fetchWithModelFallback(
   return lastRes!;
 }
 
+/**
+ * @deprecated Legacy multi-agent planner. Use `nexusOrchestrator.buildIntegratedTaskPlan` or `executeUnifiedGoal`.
+ */
 export async function planMultiAgentGoal(params: {
   goal: string;
   model: GeminiModelId;
@@ -221,6 +224,9 @@ export async function planMultiAgentGoal(params: {
   return { summary: 'Local fallback plan generated (backend unavailable).', steps: fallbackSteps, source: 'local-fallback' };
 }
 
+/**
+ * @deprecated Legacy step executor. Use `nexusOrchestrator.executeUnifiedGoal` for verified NMAI execution.
+ */
 export async function executeOrchestratedStep(params: {
   goal: string;
   step: TaskStepRecord;
@@ -330,30 +336,26 @@ export async function executeOrchestratedStep(params: {
         });
       }
       return finish({
-        status: 'SIMULATED',
+        status: 'FAILED',
         outcome: isNativeAndroidApk()
-          ? `No direct registered skill matched "${step.action}". Use Screen Agent for interactive UI control.`
-          : 'Simulated in browser: native Android hardware/app action requires the installed APK.',
+          ? `No direct registered skill matched "${step.action}". Route through NMAI Orchestrator or Screen Agent for verified UI control.`
+          : 'Unavailable in browser: native Android hardware/app action requires the installed APK.',
       });
     }
 
     if (step.agent === 'verification') {
       const hasFailed = previousSteps.some((s) => s.status === 'FAILED');
-      const hasSimulated = previousSteps.some((s) => s.status === 'SIMULATED');
       const completedCount = previousSteps.filter((s) => s.status === 'COMPLETED').length;
       if (hasFailed) {
         return finish({ status: 'FAILED', outcome: `Verification detected failed step(s). ${completedCount} completed.` });
       }
-      if (hasSimulated) {
-        return finish({ status: 'SIMULATED', outcome: `Partial verification: ${completedCount} executed, others require native Android/user action.` });
-      }
       return finish({ status: 'COMPLETED', outcome: `Verified all ${completedCount} preceding step(s) completed with real outcomes.` });
     }
 
-    // Research / Vision / Voice / Coding / Orchestrator steps that aren't directly wired to hardware
+    // Steps without direct tool bindings cannot be marked verified/completed here
     return finish({
-      status: 'SIMULATED',
-      outcome: `Planned for ${step.agent} agent — run via dedicated ${step.agent === 'vision' ? 'Vision' : step.agent === 'coding' ? 'Evolution Center' : 'Chat/Voice'} tab for full execution.`,
+      status: 'FAILED',
+      outcome: `Agent "${step.agent}" step requires NMAI Orchestrator (executeUnifiedGoal) or its dedicated panel.`,
     });
   } catch (err) {
     return finish({

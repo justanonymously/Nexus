@@ -4,15 +4,13 @@ import {
   accessibilityScrollNative,
   accessibilityTypeTextNative,
   apiUrl,
-  clearBackgroundTasksNative,
-  dumpScreenNative,
-  isNativeAccessibilityEnabled,
-  isNativeAndroidApk,
   launchNativeAppByName,
   openNativeUrl,
   performNativeGlobalAction,
 } from '../../core/nativeBridge';
 import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth';
+import { runScreenAgentLoop, stopActiveAgent } from '../agent/screenAgentEngine';
+import { replayMacro } from '../automation/macroService';
 import type {
   AgentStepDecision,
   DecoupledTask,
@@ -126,10 +124,6 @@ export function saveMacros(macros: NexusMacro[]): void {
   } catch {
     // Ignore storage errors
   }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 export async function decoupleBrainDump(
@@ -335,6 +329,9 @@ export interface AgentStepLog {
   ok: boolean;
 }
 
+/**
+ * @deprecated Consolidated onto canonical `runScreenAgentLoop` in `src/modules/agent/screenAgentEngine.ts`.
+ */
 export async function runAutonomousScreenAgent(params: {
   goal: string;
   model: GeminiModelId;
@@ -342,152 +339,53 @@ export async function runAutonomousScreenAgent(params: {
   signal: AbortSignal;
   onStep: (entry: AgentStepLog) => void;
 }): Promise<{ completed: boolean; finalSummary: string }> {
-  if (!isNativeAndroidApk()) {
-    return {
-      completed: false,
-      finalSummary: 'Autonomous Screen Agent requires the installed Android APK.',
-    };
+  if (params.signal.aborted) {
+    return { completed: false, finalSummary: 'Screen Agent stopped by user.' };
   }
-  if (!isNativeAccessibilityEnabled()) {
-    return {
-      completed: false,
-      finalSummary:
-        'NEXUS Accessibility Service is OFF. Enable "NEXUS Assistant Control" in the Phone tab first.',
-    };
-  }
-
-  const maxSteps = params.maxSteps ?? 16;
-  const history: string[] = [];
-
-  for (let i = 1; i <= maxSteps; i++) {
-    if (params.signal.aborted) {
-      return { completed: false, finalSummary: 'Screen Agent stopped by user.' };
-    }
-
-    const screenDump = dumpScreenNative();
-    if (screenDump.error === 'SERVICE_OFF') {
-      return {
-        completed: false,
-        finalSummary: 'NEXUS Accessibility Service disconnected.',
-      };
-    }
-
-    const decision = await requestAgentNextStep({
+  const onAbort = () => stopActiveAgent('Screen Agent stopped by user.');
+  params.signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const res = await runScreenAgentLoop({
       goal: params.goal,
-      stepIndex: i,
-      history,
-      screenState: screenDump,
       model: params.model,
+      maxSteps: params.maxSteps ?? 16,
+      onStepLogged: (item) => {
+        params.onStep({
+          step: item.stepNumber,
+          thought: item.reason,
+          action: item.action,
+          summary: item.reason,
+          ok: item.status !== 'failed',
+        });
+      },
     });
-
-    if (params.signal.aborted) {
-      return { completed: false, finalSummary: 'Screen Agent stopped by user.' };
-    }
-
-    let ok = true;
-    let waitMs = 1150;
-
-    if (decision.action === 'done') {
-      params.onStep({
-        step: i,
-        thought: decision.thought,
-        action: 'done',
-        summary: decision.summary,
-        ok: true,
-      });
-      return { completed: true, finalSummary: decision.summary || 'Goal completed.' };
-    }
-
-    if (decision.action === 'fail') {
-      params.onStep({
-        step: i,
-        thought: decision.thought,
-        action: 'fail',
-        summary: decision.summary,
-        ok: false,
-      });
-      return { completed: false, finalSummary: decision.summary || 'Goal could not be completed.' };
-    }
-
-    if (decision.action === 'launch_app') {
-      const target = decision.appName || decision.text || '';
-      const launched = target ? launchNativeAppByName(target) : '';
-      ok = Boolean(launched);
-      waitMs = 1750;
-    } else if (decision.action === 'open_url') {
-      ok = decision.url ? openNativeUrl(decision.url) : false;
-      waitMs = 1850;
-    } else if (decision.action === 'clear_recents') {
-      ok = clearBackgroundTasksNative();
-      waitMs = 1600;
-    } else if (decision.action === 'click') {
-      if (typeof decision.x === 'number' && typeof decision.y === 'number' && decision.x > 0 && decision.y > 0) {
-        ok = accessibilityClickAtNative(decision.x, decision.y);
-      } else if (decision.text) {
-        ok = accessibilityClickTextNative(decision.text);
-      } else {
-        ok = false;
-      }
-      waitMs = 1350;
-    } else if (decision.action === 'type') {
-      ok = decision.text
-        ? accessibilityTypeTextNative(decision.text, decision.submit !== false)
-        : false;
-      waitMs = decision.submit !== false ? 1850 : 1000;
-    } else if (decision.action === 'scroll') {
-      ok = accessibilityScrollNative(decision.direction ?? 'down');
-    } else if (decision.action === 'press_key') {
-      ok = performNativeGlobalAction(decision.key ?? 'back');
-    } else if (decision.action === 'wait') {
-      ok = true;
-      waitMs = 1750;
-    }
-
-    history.push(
-      `Step ${i} [${screenDump.packageName || 'unknown'}]: Action=${decision.action} (${decision.summary}) -> ${ok ? 'OK' : 'FAILED'}`
-    );
-    params.onStep({
-      step: i,
-      thought: decision.thought,
-      action: decision.action,
-      summary: decision.summary,
-      ok,
-    });
-
-    await sleep(waitMs);
+    return { completed: res.completed, finalSummary: res.summary };
+  } finally {
+    params.signal.removeEventListener('abort', onAbort);
   }
-
-  return {
-    completed: false,
-    finalSummary: `Reached max step limit (${maxSteps}) without explicit completion.`,
-  };
 }
 
+/**
+ * @deprecated Consolidated onto canonical Stage 2/3/5 `replayMacro` in `src/modules/automation/macroService.ts`.
+ */
 export async function replayNexusMacro(
   macro: NexusMacro,
   onProgress?: (msg: string) => void
 ): Promise<{ executed: number; total: number }> {
-  let executed = 0;
-  for (let i = 0; i < macro.steps.length; i++) {
-    const step = macro.steps[i];
-    let ok = false;
-    if (step.type === 'click') {
-      if (step.label) {
-        ok = accessibilityClickTextNative(step.label);
-      }
-      if (!ok && typeof step.x === 'number' && typeof step.y === 'number' && step.x > 0) {
-        ok = accessibilityClickAtNative(step.x, step.y);
-      }
-      onProgress?.(`Step ${i + 1}: Tap "${step.label || `${step.x},${step.y}`}"`);
-    } else if (step.type === 'type' && step.text) {
-      ok = accessibilityTypeTextNative(step.text, false);
-      onProgress?.(`Step ${i + 1}: Type "${step.text}"`);
-    } else if (step.type === 'scroll') {
-      ok = accessibilityScrollNative(step.direction ?? 'down');
-      onProgress?.(`Step ${i + 1}: Scroll ${step.direction ?? 'down'}`);
+  const outcome = await replayMacro(
+    {
+      id: macro.id,
+      name: macro.name,
+      description: '',
+      steps: macro.steps,
+      createdAt: macro.createdAt,
+    },
+    (stepIdx, total) => {
+      onProgress?.(`Step ${stepIdx}/${total}`);
     }
-    if (ok) executed++;
-    await sleep(750);
-  }
-  return { executed, total: macro.steps.length };
+  );
+  return {
+    executed: outcome.executedSteps,
+    total: outcome.totalSteps,
+  };
 }

@@ -39,6 +39,11 @@ import {
 } from '../src/modules/native/deviceVerificationChecklist';
 import type { PlannerContext } from '../src/modules/planner/taskPlannerTypes';
 import { loadAuditLogs } from '../src/modules/safety/safetyGuardrails';
+import {
+  isNativeOverlayRunning,
+  subscribeNativeEvents,
+  updateNativeOverlayAgentState,
+} from '../src/core/nativeBridge';
 import { executeHardwareSkill } from '../src/modules/skills/skillsRegistry';
 import { loadTimelineEvents } from '../src/modules/timeline/timelineStore';
 
@@ -858,6 +863,62 @@ test('15. WebView pause/resume recovery drains missed command_result without sta
   assert.equal(recovered.data?.recoveredAfterResume, true);
   assert.equal(queuedResults.length, 0);
   assert.equal(getPendingNativeCommandCount(), 0);
+});
+
+test('16. Overlay active-run state broadcasts cleanly & agent_emergency_stop event propagates', async () => {
+  const hudUpdates: Array<{
+    task: string;
+    action: string;
+    step: number;
+    maxSteps: number;
+    running: boolean;
+  }> = [];
+
+  setupMockWindow({
+    isNativeAndroid: () => true,
+    isOverlayRunning: () => true,
+    updateOverlayAgentState: (
+      task: string,
+      action: string,
+      step: number,
+      maxSteps: number,
+      running: boolean
+    ) => {
+      hudUpdates.push({ task, action, step, maxSteps, running });
+      return true;
+    },
+  });
+
+  assert.equal(isNativeOverlayRunning(), true);
+  const updated = updateNativeOverlayAgentState('Check inbox', 'Reading Gmail', 2, 10, true);
+  assert.equal(updated, true);
+  assert.equal(hudUpdates.length, 1);
+  assert.deepEqual(hudUpdates[0], {
+    task: 'Check inbox',
+    action: 'Reading Gmail',
+    step: 2,
+    maxSteps: 10,
+    running: true,
+  });
+
+  const receivedEvents: Array<{ type: string; source?: unknown }> = [];
+  const unsub = subscribeNativeEvents((type, data) => {
+    receivedEvents.push({ type, source: data.source });
+  });
+
+  window.dispatchEvent(
+    new CustomEvent('nexus-native-event', {
+      detail: {
+        type: 'agent_emergency_stop',
+        data: { source: 'floating_overlay', timestamp: Date.now() },
+      },
+    })
+  );
+  unsub();
+
+  assert.equal(receivedEvents.length, 1);
+  assert.equal(receivedEvents[0].type, 'agent_emergency_stop');
+  assert.equal(receivedEvents[0].source, 'floating_overlay');
 });
 
 async function runAll() {

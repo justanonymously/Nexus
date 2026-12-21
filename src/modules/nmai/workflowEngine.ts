@@ -30,6 +30,7 @@ import {
 import {
   classifyNativeError,
   executeWithControlledRecovery,
+  HARD_MAX_RETRIES,
   type NmaiStructuredError,
   type RetryInfo,
 } from './errorRecovery.ts';
@@ -37,6 +38,7 @@ import type {
   VerificationEvidence,
   VerificationOutcomeState,
 } from './verificationEngine.ts';
+import { recordExecutionFeedback } from './adaptiveReliabilityEngine.ts';
 
 export type WorkflowExecutionState =
   | 'idle'
@@ -182,7 +184,11 @@ export function cancelWorkflow(runId: string): boolean {
   const waiters = [...ctrl.resumeWaiters];
   ctrl.resumeWaiters = [];
   waiters.forEach((w) => w());
-  ctrl.approvalResolver?.(false);
+  if (ctrl.approvalResolver) {
+    const resolve = ctrl.approvalResolver;
+    ctrl.approvalResolver = undefined;
+    resolve(false);
+  }
   return true;
 }
 
@@ -266,11 +272,22 @@ export async function executeWorkflowTemplate(
     resumeWaiters: [],
   };
 
+  const onExternalAbort = () => {
+    ctrl.cancelled = true;
+    ctrl.abortController.abort();
+    const waiters = [...ctrl.resumeWaiters];
+    ctrl.resumeWaiters = [];
+    waiters.forEach((w) => w());
+    ctrl.approvalResolver?.(false);
+    ctrl.approvalResolver = undefined;
+  };
+
   if (options.signal) {
-    options.signal.addEventListener('abort', () => {
-      ctrl.cancelled = true;
-      ctrl.abortController.abort();
-    });
+    if (options.signal.aborted) {
+      onExternalAbort();
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
   }
 
   activeControllers.set(runId, ctrl);
@@ -310,6 +327,9 @@ export async function executeWorkflowTemplate(
           actionId: template.id,
         }),
       };
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
       activeControllers.delete(runId);
       persistWorkflowSnapshot(blockedSnapshot);
       return blockedSnapshot;
@@ -361,16 +381,28 @@ export async function executeWorkflowTemplate(
       snapshot.currentStepOrder = step.order;
       snapshot.updatedAt = nowIso();
 
-      // Check approval requirements
-      const requiresApproval =
-        Boolean(step.requiresUserApproval || template.requiresUserApproval) && options.preApproved !== true;
+      // Resolve action definition before approval gate so registry-mandated approvals cannot be bypassed
+      const stepStartMs = Date.now();
+      const stepStartedAt = nowIso();
+      const reqId = `${runId}-s${step.order}`;
+      const unifiedDef = resolveUnifiedAction(step.nativeCommand);
+      const canonicalActionId = unifiedDef?.canonicalActionId ?? null;
+
+      // Check approval requirements (fail closed on concurrent resolver conflict)
+      const actionRequiresApproval = Boolean(
+        step.requiresUserApproval || template.requiresUserApproval || unifiedDef?.requiresApproval
+      );
+      const requiresApproval = actionRequiresApproval && options.preApproved !== true;
+      let approvalGranted = !requiresApproval;
+
       if (requiresApproval) {
         snapshot.state = 'awaiting_approval';
         persistWorkflowSnapshot(snapshot);
 
         let approvalPromise: Promise<boolean>;
         if (ctrl.approvalResolver) {
-          approvalPromise = Promise.resolve(true);
+          // Fail closed rather than auto-approving when an approval slot is already occupied
+          approvalPromise = Promise.resolve(false);
         } else {
           approvalPromise = new Promise<boolean>((resolve) => {
             ctrl.approvalResolver = resolve;
@@ -378,6 +410,8 @@ export async function executeWorkflowTemplate(
         }
 
         const approved = await approvalPromise;
+        ctrl.approvalResolver = undefined;
+        approvalGranted = approved;
         if (ctrl.cancelled || !approved) {
           snapshot.state = ctrl.cancelled ? 'cancelled' : 'blocked';
           snapshot.summary = `Step ${step.order} (${step.label}) was rejected or cancelled.`;
@@ -387,13 +421,6 @@ export async function executeWorkflowTemplate(
         snapshot.state = 'running';
         persistWorkflowSnapshot(snapshot);
       }
-
-      // Step execution via Unified Action Registry & Centralized Recovery
-      const stepStartMs = Date.now();
-      const stepStartedAt = nowIso();
-      const reqId = `${runId}-s${step.order}`;
-      const unifiedDef = resolveUnifiedAction(step.nativeCommand);
-      const canonicalActionId = unifiedDef?.canonicalActionId ?? null;
 
       // Extract and validate params
       const stepParams: Record<string, unknown> = {
@@ -433,6 +460,25 @@ export async function executeWorkflowTemplate(
           snapshot.state = 'failed';
           snapshot.error = structErr;
           snapshot.summary = `Step ${step.order} argument validation failed: ${val.errorMessage}`;
+          try {
+            recordExecutionFeedback({
+              requestId: reqId,
+              canonicalActionId: canonicalActionId ?? step.nativeCommand,
+              rawCommand: step.nativeCommand,
+              sourceKind: 'workflow',
+              workflowId: template.id,
+              stepId: step.id,
+              appPackage: options.appEntry?.packageName,
+              appCapabilityTag: unifiedDef?.category,
+              verificationStatus: 'failed',
+              errorCode: structErr.errorCode,
+              errorCategory: structErr.category,
+              recoveryAttempts: 1,
+              durationMs: stepResult.durationMs,
+            });
+          } catch {
+            // Never disrupt workflow execution on feedback persistence failure
+          }
           break;
         }
       }
@@ -447,14 +493,17 @@ export async function executeWorkflowTemplate(
           cancellable: unifiedDef?.cancellable ?? true,
         },
         requestId: reqId,
-        maxRetries: options.maxRetries ?? (unifiedDef?.retryable ? 2 : 0),
+        maxRetries: (() => {
+          const raw = options.maxRetries ?? (unifiedDef?.retryable ? 2 : 0);
+          return Number.isFinite(raw) ? Math.max(0, Math.min(Math.floor(raw), HARD_MAX_RETRIES)) : 0;
+        })(),
         baseDelayMs: 250,
         signal: ctrl.abortController.signal,
         execute: async () => {
           const res = await dispatchNativeCommand({
             command: step.nativeCommand,
             params: stepParams,
-            approved: true,
+            approved: options.preApproved === true || approvalGranted,
             requestId: reqId,
             signal: ctrl.abortController.signal,
           });
@@ -504,16 +553,49 @@ export async function executeWorkflowTemplate(
         snapshot.failedCount++;
       }
 
-      // Save checkpoint after step
+      // Save bounded checkpoint after step
       snapshot.checkpoints.push({
         stepOrder: step.order,
         stepId: step.id,
         timestamp: finishedAt,
         snapshotState: isVerified ? 'running' : 'failed',
       });
+      if (snapshot.checkpoints.length > 100) {
+        snapshot.checkpoints.splice(0, snapshot.checkpoints.length - 100);
+      }
 
       options.onStepProgress?.(stepResult, snapshot);
       persistWorkflowSnapshot(snapshot);
+
+      try {
+        const strategies = recoveryResult.retryInfo.history
+          .map((h) => h.strategy)
+          .filter((s) => s && s !== 'none');
+        const recoveredErrorCode =
+          recoveryResult.error?.errorCode ??
+          recoveryResult.retryInfo.history.find((h) => h.errorCode)?.errorCode ??
+          undefined;
+        recordExecutionFeedback({
+          requestId: reqId,
+          canonicalActionId: canonicalActionId ?? step.nativeCommand,
+          rawCommand: step.nativeCommand,
+          sourceKind: 'workflow',
+          workflowId: template.id,
+          stepId: step.id,
+          appPackage: options.appEntry?.packageName,
+          appCapabilityTag: unifiedDef?.category,
+          verificationStatus: recoveryResult.verificationStatus,
+          cancelled: ctrl.cancelled || recoveryResult.error?.errorCode === 'CANCELLED',
+          errorCode: recoveredErrorCode,
+          errorCategory: recoveryResult.error?.category,
+          recoveryAttempts: recoveryResult.retryInfo.attempts,
+          recoveryStrategies: strategies,
+          evidence: resp?.verificationEvidence ?? null,
+          durationMs,
+        });
+      } catch {
+        // Never disrupt workflow execution on feedback persistence failure
+      }
 
       // Check if failure condition mandates halting
       if (!isVerified) {
@@ -555,6 +637,9 @@ export async function executeWorkflowTemplate(
       }
     }
   } finally {
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
     activeControllers.delete(runId);
     persistWorkflowSnapshot(snapshot);
   }

@@ -259,6 +259,10 @@ export interface ExecuteApprovedRoutineResult {
   outcomes: RoutineStepOutcome[];
 }
 
+/**
+ * Stage 1 fail-closed guard: routines in `AutomationRoutine` format do not execute directly here
+ * and honestly report `status: 'not-implemented'` until scheduled/executed via `nexusOrchestrator` / `workflowEngine`.
+ */
 export async function executeApprovedRoutine(
   params: ExecuteApprovedRoutineParams
 ): Promise<ExecuteApprovedRoutineResult> {

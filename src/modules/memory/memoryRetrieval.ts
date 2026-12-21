@@ -240,7 +240,32 @@ export function retrieveRelevantMemories(
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const selected = scored.slice(0, limit);
+  // Suppress redundant near-duplicate memories in the returned set (never suppress conflicting entries!)
+  const deduped: ScoredMemoryItem[] = [];
+  const seenSignatures: Array<{ tokens: Set<string>; id: string }> = [];
+  for (const item of scored) {
+    if (deduped.length >= limit) break;
+    const isConflictingWithKept = item.entry.conflictsWithIds?.some((cid) =>
+      seenSignatures.some((s) => s.id === cid)
+    );
+    const eTokens = tokenizeSemantic(`${item.entry.title} ${item.entry.content}`);
+    let isNearDup = false;
+    if (!isConflictingWithKept && eTokens.size > 0) {
+      for (const prev of seenSignatures) {
+        let overlap = 0;
+        for (const t of eTokens) if (prev.tokens.has(t)) overlap += 1;
+        const union = eTokens.size + prev.tokens.size - overlap;
+        if (union > 0 && overlap / union >= 0.88) {
+          isNearDup = true;
+          break;
+        }
+      }
+    }
+    if (isNearDup) continue;
+    deduped.push(item);
+    seenSignatures.push({ tokens: eTokens, id: item.entry.id });
+  }
+  const selected = deduped;
 
   const promptLines: string[] = [];
   for (const w of activeWorking.slice(0, 3)) {

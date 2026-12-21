@@ -89,7 +89,7 @@ class NexusVoiceService : Service() {
         }
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val openPending = PendingIntent.getActivity(
             this,
@@ -109,7 +109,7 @@ class NexusVoiceService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("NEXUS Voice Session Active")
             .setContentText("Hands-free voice mode enabled by user. Tap Stop to end.")
             .setOngoing(true)

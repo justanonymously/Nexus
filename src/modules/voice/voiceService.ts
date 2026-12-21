@@ -2,8 +2,10 @@ import {
   apiUrl,
   cancelNativeVoiceListening,
   getNativeVoiceCapabilities,
+  hasNativeRuntimePermission,
   isNativeAndroidApk,
   isNativeTtsAvailable,
+  requestNativeRuntimePermission,
   speakNativeTtsWithOptions,
   stopNativeForegroundVoiceSession,
   stopNativeTts,
@@ -253,6 +255,18 @@ export function startPushToTalk(
   const caps = getVoiceEngineCapabilities();
 
   if (caps.asrBackend === 'native-android') {
+    if (caps.microphonePermission !== 'granted' && !hasNativeRuntimePermission('microphone')) {
+      const grantedNow = requestNativeRuntimePermission('microphone');
+      if (!grantedNow) {
+        callbacks.onError?.({
+          code: 'PERMISSION_DENIED',
+          message:
+            'Microphone permission requested. Allow Microphone access in the Android prompt and tap the mic again.',
+          isPermissionError: true,
+        });
+        return null;
+      }
+    }
     let settled = false;
     let unsubNative: (() => void) | null = null;
     let silenceTimer: ReturnType<typeof setTimeout> | null = null;

@@ -3,9 +3,12 @@ import {
   Activity,
   ArrowLeft,
   Bot,
+  CheckCircle2,
   Cpu,
+  Pause,
   Play,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -13,19 +16,16 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  executeOrchestratedStep,
   generateEvolutionProposal,
   INITIAL_AGENTS,
   loadEvolutionHistory,
   loadTasks,
-  planMultiAgentGoal,
   saveEvolutionHistory,
   saveTasks,
   type AgentDescriptor,
   type EvolutionRecord,
   type NexusTaskRecord,
   type TaskStatus,
-  type TaskStepRecord,
 } from '../modules/agents/orchestrator';
 import {
   loadModelMetrics,
@@ -50,8 +50,10 @@ import { TaskPlanPanel } from './TaskPlanPanel';
 import {
   applyRevisedPlanToStore,
   clearTaskPlans,
-  createIntelligentTaskPlan,
+  getDefaultPlannerContext,
   loadTaskPlans,
+  saveTaskPlans,
+  setActiveTaskPlanId,
 } from '../modules/planner/taskPlannerService';
 import type { TaskPlan } from '../modules/planner/taskPlannerTypes';
 import {
@@ -65,6 +67,19 @@ import {
   subscribeExecutionRuns,
 } from '../modules/planner/agentExecutionService';
 import type { ExecutionRunSnapshot } from '../modules/planner/executionTypes';
+import {
+  buildIntegratedTaskPlan,
+  buildTaskContextIntelligence,
+  cancelOrchestratedTask,
+  clearOrchestratedTasks,
+  executeUnifiedGoal,
+  listOrchestratedTasks,
+  pauseOrchestratedTask,
+  resumeOrchestratedTask,
+  subscribeOrchestratedTasks,
+  type OrchestratedTaskSnapshot,
+  type OrchestratedTaskStatus,
+} from '../modules/nmai/nexusOrchestrator';
 
 interface ControlHubViewProps {
   selectedModel: GeminiModelId;
@@ -95,7 +110,7 @@ const FEATURE_STATUS_MATRIX: { feature: string; status: string; note: string }[]
   { feature: 'NEXUS 2.1 Phase 2 Interfaces', status: 'MOSTLY IMPLEMENTED', note: 'Device Intelligence, Multi-Model & Knowledge Graph ready; Visual Automation contract prepared.' },
   { feature: 'Trust Policy Enforcement (L1 / L2 / L3)', status: 'IMPLEMENTED AND TESTED', note: 'evaluateTrustDecision() enforced directly in App.tsx command pipeline.' },
   { feature: 'Memory Contradiction & Duplicate Fix', status: 'IMPLEMENTED AND TESTED', note: 'Opposing negations/antonyms checked before merge; separate records preserved.' },
-  { feature: 'Genuine Task Execution & Honest Statuses', status: 'IMPLEMENTED AND TESTED', note: 'Runs real registered tools; non-native/unmatched steps honestly marked SIMULATED.' },
+  { feature: 'Genuine Task Execution & Honest Verification', status: 'IMPLEMENTED AND TESTED', note: 'Unified NMAI Stages 1–10 orchestrator runs real tools with 5-state verification truthfulness (verified, unconfirmed, dispatched, executed, failed) and zero simulated execution.' },
   { feature: 'Dashboard Widget Customization', status: 'IMPLEMENTED AND TESTED', note: 'HomeView reads visibility, order, and sizing live from settings.dashboardWidgets.' },
   { feature: 'Model Routing & Quiet Hours', status: 'IMPLEMENTED AND TESTED', note: 'Routing rules with fallback wired to API calls; quiet hours suppress proactive alerts only.' },
   { feature: 'Repo-Aware Evolution Center', status: 'IMPLEMENTED AND TESTED', note: 'Scans real workspace file tree; separates verified existingFiles vs proposedNewFiles.' },
@@ -120,6 +135,27 @@ function badgeClassForStatus(status: TaskStatus): string {
   }
 }
 
+function badgeClassForOrchestratedStatus(status: OrchestratedTaskStatus): string {
+  switch (status) {
+    case 'completed_verified':
+      return 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300';
+    case 'completed_with_unconfirmed':
+    case 'awaiting_approval':
+    case 'paused':
+    case 'needs_clarification':
+      return 'border-amber-400/40 bg-amber-500/15 text-amber-200';
+    case 'failed':
+    case 'blocked':
+    case 'cancelled':
+      return 'border-rose-400/40 bg-rose-500/15 text-rose-300';
+    case 'running':
+    case 'planning':
+      return 'border-[#19E6D4]/50 bg-[#19E6D4]/15 text-[#19E6D4]';
+    default:
+      return 'border-white/15 bg-white/5 text-slate-300';
+  }
+}
+
 export const ControlHubView: React.FC<ControlHubViewProps> = ({
   selectedModel,
   serverOnline,
@@ -132,14 +168,27 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
   const [tab, setTab] = useState<HubTab>('agents');
   const [agents, setAgents] = useState<AgentDescriptor[]>(INITIAL_AGENTS);
   const [tasks, setTasks] = useState<NexusTaskRecord[]>(() => loadTasks());
+  const [orchestratedTasks, setOrchestratedTasks] = useState<OrchestratedTaskSnapshot[]>(() =>
+    listOrchestratedTasks()
+  );
+  const [pendingStepApproval, setPendingStepApproval] = useState<{
+    label: string;
+    rationale: string;
+    tool: string;
+    resolve: (approved: boolean) => void;
+  } | null>(null);
   const [taskPlans, setTaskPlans] = useState<TaskPlan[]>(() => loadTaskPlans());
   const [executionRuns, setExecutionRuns] = useState<ExecutionRunSnapshot[]>(() => loadExecutionRuns());
   const [goalInput, setGoalInput] = useState('');
   const [isPlanning, setIsPlanning] = useState(false);
-  const cancelledIdsRef = useRef<Set<string>>(new Set());
 
   React.useEffect(() => {
-    return subscribeExecutionRuns((runs) => setExecutionRuns(runs));
+    const unsubRuns = subscribeExecutionRuns((runs) => setExecutionRuns(runs));
+    const unsubOrch = subscribeOrchestratedTasks((list) => setOrchestratedTasks(list));
+    return () => {
+      unsubRuns();
+      unsubOrch();
+    };
   }, []);
 
   const [evoPrompt, setEvoPrompt] = useState('');
@@ -156,19 +205,27 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
     if (!request || isPlanning) return;
     setIsPlanning(true);
     try {
-      const plan = await createIntelligentTaskPlan({
+      const plannerContext = {
+        ...getDefaultPlannerContext({ serverOnline }),
+        memoryHints: memoryContext,
+      };
+      const integrated = buildIntegratedTaskPlan({
         request,
-        model: selectedModel,
-        context: { serverOnline, memoryHints: memoryContext },
+        plannerContext,
+        memories,
+        shareMemoryWithAI: true,
       });
-      const updated = loadTaskPlans();
-      setTaskPlans(updated);
-      onPlanUpdated?.(plan);
+      const existing = loadTaskPlans().filter((p) => p.id !== integrated.taskPlan.id);
+      const nextPlans = [integrated.taskPlan, ...existing];
+      saveTaskPlans(nextPlans);
+      setActiveTaskPlanId(integrated.taskPlan.id);
+      setTaskPlans(loadTaskPlans());
+      onPlanUpdated?.(integrated.taskPlan);
       setGoalInput('');
       onLogEvent(
-        plan.validation.valid ? 'info' : 'warn',
-        'TaskPlanner',
-        `Plan generated (${plan.steps.length} steps, ${plan.validation.status}, plan-only).`
+        integrated.taskPlan.validation.valid ? 'info' : 'warn',
+        'NMAI-Orchestrator',
+        `Plan generated (${integrated.taskPlan.steps.length} steps, ${integrated.matchedVerifiedSkillIds.length} verified skills, ${integrated.taskPlan.validation.status}, plan-only).`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to generate plan.';
@@ -196,10 +253,21 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
   const handleStartPlanRun = async (plan: TaskPlan) => {
     const prior = getLatestRunForPlan(plan.id);
     try {
+      const plannerContext = getDefaultPlannerContext({ serverOnline });
+      const contextPkg = buildTaskContextIntelligence({
+        query: plan.summary,
+        memories,
+        shareMemoryWithAI: true,
+        plannerContext,
+        limit: 6,
+      });
       const result = await startPlanExecution(plan, {
         model: selectedModel,
         memories,
-        context: { serverOnline, memoryHints: memoryContext },
+        context: {
+          ...plannerContext,
+          memoryHints: contextPkg.promptLines.length > 0 ? contextPkg.promptLines : memoryContext,
+        },
         alreadyCompletedSignatures:
           prior?.status === 'interrupted' ? prior.completedSignatures : undefined,
       });
@@ -224,152 +292,102 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
 
     setIsPlanning(true);
     setGoalInput('');
-    const taskId = `task-${Date.now()}`;
-    const initial: NexusTaskRecord = {
-      id: taskId,
-      goal,
-      status: 'PLANNED',
-      priority: 'normal',
-      steps: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    const withNew = [initial, ...tasks];
-    setTasks(withNew);
-    saveTasks(withNew);
+    setAgents((prev) =>
+      prev.map((a) =>
+        a.id === 'orchestrator' || a.id === 'planning'
+          ? { ...a, status: 'working', lastActivity: goal.slice(0, 60) }
+          : a
+      )
+    );
 
     try {
-      const plan = await planMultiAgentGoal({ goal, model: selectedModel, contextHints: memoryContext });
-      const steps: TaskStepRecord[] = plan.steps.map((s, idx) => ({
-        id: `${taskId}-s${idx}`,
-        agent: s.agent,
-        action: s.action,
-        detail: s.detail,
-        status: 'PLANNED' as TaskStatus,
-      }));
-      let currentTask: NexusTaskRecord = {
-        ...initial,
-        status: 'RUNNING',
-        steps,
-        resultSummary: plan.summary,
-        updatedAt: new Date().toISOString(),
+      const plannerContext = {
+        ...getDefaultPlannerContext({ serverOnline }),
+        memoryHints: memoryContext,
       };
-      setTasks((prev) => {
-        const updated = prev.map((t) => (t.id === taskId ? currentTask : t));
-        saveTasks(updated);
-        return updated;
+      const { task } = await executeUnifiedGoal({
+        requestText: goal,
+        source: 'text',
+        plannerContext,
+        memories,
+        shareMemoryWithAI: true,
+        model: selectedModel,
+        approvalHandler: (subTask, decision) =>
+          new Promise<boolean>((resolve) => {
+            setPendingStepApproval({
+              label: subTask.label,
+              rationale:
+                decision.reason ||
+                'Explicit owner confirmation required before invoking this capability.',
+              tool: subTask.requiredTool,
+              resolve: (approved) => {
+                setPendingStepApproval(null);
+                resolve(approved);
+              },
+            });
+          }),
       });
 
-      const executedSteps = [...steps];
-      for (let i = 0; i < executedSteps.length; i++) {
-        if (cancelledIdsRef.current.has(taskId)) {
-          currentTask = {
-            ...currentTask,
-            status: 'CANCELLED',
-            steps: executedSteps,
-            resultSummary: 'Cancelled by owner during execution.',
-            updatedAt: new Date().toISOString(),
-          };
-          setTasks((prev) => {
-            const updated = prev.map((t) => (t.id === taskId ? currentTask : t));
-            saveTasks(updated);
-            return updated;
-          });
-          return;
-        }
-
-        const step = executedSteps[i];
-        setAgents((prev) =>
-          prev.map((a) => (a.id === step.agent ? { ...a, status: 'working', lastActivity: step.action } : a))
-        );
-        executedSteps[i] = { ...step, status: step.agent === 'verification' ? 'VERIFYING' : 'RUNNING', startedAt: new Date().toISOString() };
-        currentTask = { ...currentTask, status: step.agent === 'verification' ? 'VERIFYING' : 'RUNNING', steps: [...executedSteps] };
-        setTasks((prev) => prev.map((t) => (t.id === taskId ? currentTask : t)));
-
-        const result = await executeOrchestratedStep({
-          goal,
-          step,
-          previousSteps: executedSteps.slice(0, i),
-          memories,
-          serverOnline,
-        });
-
-        executedSteps[i] = {
-          ...executedSteps[i],
-          status: result.status,
-          outcome: result.outcome,
-          finishedAt: new Date().toISOString(),
-        };
-        setAgents((prev) =>
-          prev.map((a) =>
-            a.id === step.agent
-              ? {
-                  ...a,
-                  status: result.status === 'FAILED' ? 'error' : 'idle',
-                  completedRuns: a.completedRuns + (result.status === 'COMPLETED' ? 1 : 0),
-                  failedRuns: a.failedRuns + (result.status === 'FAILED' ? 1 : 0),
-                  lastActivity: `${result.status}: ${step.action}`,
-                }
-              : a
-          )
-        );
-        currentTask = { ...currentTask, steps: [...executedSteps], updatedAt: new Date().toISOString() };
-        setTasks((prev) => {
-          const updated = prev.map((t) => (t.id === taskId ? currentTask : t));
-          saveTasks(updated);
-          return updated;
-        });
+      if (task.plan) {
+        onPlanUpdated?.(task.plan);
       }
 
-      const hasFailed = executedSteps.some((s) => s.status === 'FAILED');
-      const hasSimulated = executedSteps.some((s) => s.status === 'SIMULATED');
-      const finalStatus: TaskStatus = hasFailed ? 'FAILED' : hasSimulated ? 'SIMULATED' : 'COMPLETED';
+      const verifiedOk = task.status === 'completed_verified';
+      setAgents((prev) =>
+        prev.map((a) => {
+          if (a.id === 'orchestrator' || a.id === 'planning' || a.id === 'verification') {
+            return {
+              ...a,
+              status: task.status === 'failed' || task.status === 'blocked' ? 'error' : 'idle',
+              completedRuns: a.completedRuns + (verifiedOk ? 1 : 0),
+              failedRuns: a.failedRuns + (task.status === 'failed' ? 1 : 0),
+              lastActivity: `${task.status}: ${task.summary.slice(0, 50)}`,
+            };
+          }
+          return a;
+        })
+      );
 
-      const finalTask: NexusTaskRecord = {
-        ...currentTask,
-        status: finalStatus,
-        resultSummary:
-          finalStatus === 'COMPLETED'
-            ? `${plan.summary} (Verified real outcomes)`
-            : finalStatus === 'SIMULATED'
-              ? `${plan.summary} — some steps are SIMULATED (native APK/user action needed).`
-              : `${plan.summary} — one or more steps failed.`,
-        updatedAt: new Date().toISOString(),
-      };
-      setTasks((prev) => {
-        const updated = prev.map((t) => (t.id === taskId ? finalTask : t));
-        saveTasks(updated);
-        return updated;
+      recordTimelineEvent({
+        category: 'agent',
+        status: verifiedOk ? 'success' : task.status === 'cancelled' ? 'cancelled' : 'failure',
+        title: `NMAI Orchestrator (${task.status})`,
+        summary: `${task.summary} (${task.verifiedCount}/${task.totalSteps} verified, ${task.unconfirmedCount} unconfirmed)`,
+        source: 'ControlHub',
+        metadata: {
+          taskId: task.taskId,
+          verifiedCount: task.verifiedCount,
+          unconfirmedCount: task.unconfirmedCount,
+          failedCount: task.failedCount,
+        },
       });
-      onLogEvent(hasFailed ? 'warn' : 'info', 'Orchestrator', `Task "${goal}" finished with status ${finalStatus}.`);
+      onLogEvent(
+        verifiedOk ? 'info' : 'warn',
+        'NMAI-Orchestrator',
+        `Task "${goal}" finished with status ${task.status} (${task.verifiedCount}/${task.totalSteps} verified).`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Orchestration failed.';
-      setTasks((prev) => {
-        const updated = prev.map((t) =>
-          t.id === taskId ? { ...t, status: 'FAILED' as const, errorMessage: msg, updatedAt: new Date().toISOString() } : t
-        );
-        saveTasks(updated);
-        return updated;
-      });
-      onLogEvent('error', 'Orchestrator', msg);
+      setAgents((prev) =>
+        prev.map((a) =>
+          a.id === 'orchestrator' ? { ...a, status: 'error', failedRuns: a.failedRuns + 1, lastActivity: msg } : a
+        )
+      );
+      onLogEvent('error', 'NMAI-Orchestrator', msg);
     } finally {
       setIsPlanning(false);
     }
   };
 
-  const handleCancelTask = (id: string) => {
-    cancelledIdsRef.current.add(id);
-    const target = tasks.find((t) => t.id === id);
-    const next = tasks.map((t) => (t.id === id ? { ...t, status: 'CANCELLED' as const, updatedAt: new Date().toISOString() } : t));
-    setTasks(next);
-    saveTasks(next);
+  const handleCancelOrchestratedTask = (taskId: string) => {
+    cancelOrchestratedTask(taskId);
     recordTimelineEvent({
       category: 'agent',
       status: 'cancelled',
-      title: 'Agent task cancelled',
-      summary: target ? target.goal : `Cancelled task ${id}`,
+      title: 'Orchestrated task cancelled',
+      summary: `Cancelled NMAI task ${taskId}`,
       source: 'ControlHub',
-      metadata: { taskId: id },
+      metadata: { taskId },
     });
   };
 
@@ -530,13 +548,44 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
             </div>
           )}
 
+          {pendingStepApproval && (
+            <div className="nexus-panel flex flex-col gap-2.5 border border-amber-400/40 bg-amber-500/10 p-4">
+              <div className="flex items-center gap-2 text-amber-200">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <p className="text-xs font-bold">Owner Approval Required: {pendingStepApproval.label}</p>
+              </div>
+              <p className="text-[11px] text-slate-200">{pendingStepApproval.rationale}</p>
+              <p className="font-mono text-[10px] text-amber-300">Tool: {pendingStepApproval.tool}</p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => pendingStepApproval.resolve(true)}
+                  className="flex items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-xs font-bold text-[#0B0F14]"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Approve Step
+                </button>
+                <button
+                  type="button"
+                  onClick={() => pendingStepApproval.resolve(false)}
+                  className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200"
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="nexus-panel flex flex-col gap-2 p-4">
             <div className="flex items-center justify-between">
-              <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">Task Queue ({tasks.length})</p>
-              {tasks.length > 0 && (
+              <p className="font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">
+                NMAI Orchestrated Runs ({orchestratedTasks.length})
+              </p>
+              {(orchestratedTasks.length > 0 || tasks.length > 0) && (
                 <button
                   type="button"
                   onClick={() => {
+                    clearOrchestratedTasks();
                     setTasks([]);
                     saveTasks([]);
                   }}
@@ -546,46 +595,60 @@ export const ControlHubView: React.FC<ControlHubViewProps> = ({
                 </button>
               )}
             </div>
-            {tasks.length === 0 ? (
+            {orchestratedTasks.length === 0 && tasks.length === 0 ? (
               <p className="text-xs text-[#8995A3]">No orchestrated tasks recorded yet.</p>
             ) : (
-              tasks.slice(0, 6).map((t) => (
-                <div key={t.id} className="rounded-xl border border-white/10 bg-black/25 p-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-white truncate">{t.goal}</p>
-                      <p className="text-[10px] text-[#8995A3]">{t.resultSummary || t.errorMessage}</p>
+              <>
+                {orchestratedTasks.slice(0, 6).map((t) => {
+                  const isActive = t.status === 'running' || t.status === 'planning' || t.status === 'paused' || t.status === 'awaiting_approval';
+                  return (
+                    <div key={t.taskId} className="rounded-xl border border-white/10 bg-black/25 p-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">{t.requestText}</p>
+                          <p className="text-[10px] text-[#8995A3]">{t.summary}</p>
+                          <p className="mt-1 font-mono text-[9px] text-slate-400">
+                            Verified: {t.verifiedCount}/{t.totalSteps} · Unconfirmed: {t.unconfirmedCount} · Failed: {t.failedCount}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className={`rounded-lg border px-2 py-0.5 font-mono text-[9px] font-bold ${badgeClassForOrchestratedStatus(t.status)}`}>
+                            {t.status}
+                          </span>
+                          {t.status === 'running' && (
+                            <button type="button" onClick={() => pauseOrchestratedTask(t.taskId)} aria-label="Pause task" className="text-amber-300">
+                              <Pause className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {t.status === 'paused' && (
+                            <button type="button" onClick={() => resumeOrchestratedTask(t.taskId)} aria-label="Resume task" className="text-emerald-300">
+                              <Play className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {isActive && (
+                            <button type="button" onClick={() => handleCancelOrchestratedTask(t.taskId)} aria-label="Cancel task" className="text-rose-300">
+                              <XCircle className="h-4 w-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                  );
+                })}
+                {tasks.slice(0, 4).map((t) => (
+                  <div key={t.id} className="rounded-xl border border-white/10 bg-black/20 p-3 opacity-80">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">{t.goal}</p>
+                        <p className="text-[10px] text-[#8995A3]">{t.resultSummary || t.errorMessage}</p>
+                      </div>
                       <span className={`rounded-lg border px-2 py-0.5 font-mono text-[9px] font-bold ${badgeClassForStatus(t.status)}`}>
                         {t.status}
                       </span>
-                      {(t.status === 'PLANNED' || t.status === 'RUNNING' || t.status === 'VERIFYING') && (
-                        <button type="button" onClick={() => handleCancelTask(t.id)} className="text-rose-300">
-                          <XCircle className="h-4 w-4" />
-                        </button>
-                      )}
                     </div>
                   </div>
-                  {t.steps.length > 0 && (
-                    <div className="mt-2 flex flex-col gap-1.5 border-t border-white/5 pt-2">
-                      {t.steps.map((s) => (
-                        <div key={s.id} className="flex flex-col gap-0.5 text-[10px]">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-300 truncate">
-                              <span className="font-mono uppercase text-[#19E6D4]">[{s.agent}]</span> {s.action}
-                            </span>
-                            <span className={`rounded border px-1.5 py-0.5 font-mono text-[8px] font-bold ${badgeClassForStatus(s.status)}`}>
-                              {s.status}
-                            </span>
-                          </div>
-                          {s.outcome && <p className="text-[9px] text-slate-400">{s.outcome}</p>}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))
+                ))}
+              </>
             )}
           </div>
 

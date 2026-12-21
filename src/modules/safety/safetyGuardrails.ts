@@ -8,7 +8,8 @@ export interface PendingCriticalAction {
     | 'make-payment'
     | 'app-install'
     | 'direct-call'
-    | 'modify-credentials';
+    | 'modify-credentials'
+    | 'device-action';
   title: string;
   description: string;
   target: string;
@@ -677,6 +678,8 @@ export function mapActionTypeToTrustRuleId(type: PendingCriticalAction['type']):
       return 'modify-credentials';
     case 'direct-call':
       return 'send-message';
+    case 'device-action':
+      return 'device-action';
   }
 }
 

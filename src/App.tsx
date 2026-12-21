@@ -47,8 +47,10 @@ import {
 import {
   apiUrl,
   cancelNativeAlarm,
+  hasNativeRuntimePermission,
   isNativeAccessibilityEnabled,
   isNativeAndroidApk,
+  isNativeOverlayRunning,
   launchNativeAppByName,
   openNativeAccessibilitySettings,
   openNotificationListenerSettingsNative,
@@ -62,6 +64,7 @@ import {
   stopSentryModeNative,
   subscribeBridgeErrors,
   subscribeNativeEvents,
+  updateNativeOverlayAgentState,
   type BridgeErrorEvent,
 } from './core/nativeBridge';
 import {
@@ -163,13 +166,25 @@ import {
   applyRevisedPlanToStore,
   getActiveTaskPlan,
   getDefaultPlannerContext,
+  loadTaskPlans,
+  saveTaskPlans,
   setActiveTaskPlanId,
 } from './modules/planner/taskPlannerService';
 import { intelligenceCore } from './modules/intelligence/intelligenceCore';
 import {
-  recoverInterruptedAutonomousTasks,
-  suspendActiveTasksForBackground,
-} from './modules/autonomous/autonomousAgentManager';
+  buildIntegratedTaskPlan,
+  buildTaskContextIntelligence,
+  cancelOrchestratedTask,
+  executeUnifiedGoal,
+  getStage10ReliabilitySummary,
+  listOrchestratedTasks,
+  recoverStage8PersistentTasks,
+  routeUserTurn,
+  speakOrchestratedOutcome,
+  subscribeOrchestratedTasks,
+  suspendStage8TasksForBackground,
+  type OrchestratedTaskSnapshot,
+} from './modules/nmai/nexusOrchestrator';
 import { registerBackgroundLifecycleHandlers } from './modules/autonomous/backgroundAgentBridge';
 import type {
   ModelExecutionPort,
@@ -240,6 +255,10 @@ import {
   saveReminders,
   sortReminders,
 } from './modules/schedules/scheduleService';
+import {
+  initSchedulerService,
+  stopSchedulerService,
+} from './modules/scheduler/schedulerService';
 import {
   getCurrentVoiceEnergy,
   getVoicePlaybackState,
@@ -356,6 +375,17 @@ export default function App() {
     const activePlan = getActiveTaskPlan();
     return activePlan ? recovered.find((r) => r.planId === activePlan.id) ?? null : null;
   });
+  const activeExecutionRunRef = useRef<ExecutionRunSnapshot | null>(activeExecutionRun);
+  const [activeOrchestratedTask, setActiveOrchestratedTask] =
+    useState<OrchestratedTaskSnapshot | null>(() => {
+      const tasks = listOrchestratedTasks();
+      return (
+        tasks.find(
+          (t) => t.status === 'running' || t.status === 'awaiting_approval' || t.status === 'paused'
+        ) ?? null
+      );
+    });
+  const overlayHudWasRunningRef = useRef(false);
 
   // Phase 5.3: Hybrid Local/Cloud Model Routing state
   const [localGemmaStatus, setLocalGemmaStatus] = useState<LocalGemmaStatus>(() =>
@@ -369,13 +399,14 @@ export default function App() {
   } | null>(null);
 
   useEffect(() => {
-    recoverInterruptedAutonomousTasks();
+    initSchedulerService();
+    recoverStage8PersistentTasks();
     const unsubLifecycle = registerBackgroundLifecycleHandlers({
       onBeforeSuspend: () => {
-        suspendActiveTasksForBackground();
+        void suspendStage8TasksForBackground();
       },
       onForegroundResume: () => {
-        recoverInterruptedAutonomousTasks();
+        recoverStage8PersistentTasks();
       },
     });
     const unsubNativeTimeline = attachNativeEventTimelineObserver();
@@ -405,15 +436,18 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     const unsubNativeLockLifecycle = subscribeNativeEvents((eventType, data) => {
-      if (
-        eventType === 'app_lifecycle' &&
-        (data.state === 'paused' || data.state === 'background')
-      ) {
-        lockIfRequiredOnResume();
+      if (eventType === 'app_lifecycle') {
+        if (data.state === 'paused' || data.state === 'background') {
+          lockIfRequiredOnResume();
+          void suspendStage8TasksForBackground();
+        } else if (data.state === 'resumed' || data.state === 'foreground') {
+          recoverStage8PersistentTasks();
+        }
       }
     });
 
     return () => {
+      stopSchedulerService();
       unsubLifecycle();
       unsubNativeTimeline();
       unsubBackendAuth();
@@ -425,6 +459,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    activeExecutionRunRef.current = activeExecutionRun;
+  }, [activeExecutionRun]);
+
+  useEffect(() => {
     return subscribeExecutionRuns((runs) => {
       setActiveExecutionRun((prev) => {
         const planId = activeTaskPlan?.id ?? prev?.planId;
@@ -433,6 +471,98 @@ export default function App() {
       });
     });
   }, [activeTaskPlan?.id]);
+
+  useEffect(() => {
+    return subscribeOrchestratedTasks((tasks) => {
+      const active =
+        tasks.find(
+          (t) => t.status === 'running' || t.status === 'awaiting_approval' || t.status === 'paused'
+        ) ?? null;
+      setActiveOrchestratedTask(active);
+    });
+  }, []);
+
+  // Broadcast live Screen Agent, Orchestrated Task, and Planner Execution state to Android Floating HUD
+  useEffect(() => {
+    if (!isNativeOverlayRunning()) {
+      overlayHudWasRunningRef.current = false;
+      return;
+    }
+
+    if (agentState.isActive) {
+      const latestLog = agentState.logs[agentState.logs.length - 1];
+      const actionLabel = latestLog
+        ? `${latestLog.action}${latestLog.target ? `: ${latestLog.target}` : ''}`
+        : agentState.status === 'paused'
+          ? 'Paused'
+          : 'Executing screen step';
+      overlayHudWasRunningRef.current = true;
+      updateNativeOverlayAgentState(
+        agentState.goal || 'Screen Agent',
+        actionLabel,
+        agentState.currentStep,
+        agentState.maxSteps || 25,
+        true
+      );
+      return;
+    }
+
+    if (
+      activeOrchestratedTask &&
+      (activeOrchestratedTask.status === 'running' ||
+        activeOrchestratedTask.status === 'awaiting_approval' ||
+        activeOrchestratedTask.status === 'paused')
+    ) {
+      const completed =
+        activeOrchestratedTask.verifiedCount +
+        activeOrchestratedTask.unconfirmedCount +
+        activeOrchestratedTask.failedCount;
+      const actionLabel =
+        activeOrchestratedTask.status === 'awaiting_approval'
+          ? `Approval: ${activeOrchestratedTask.pendingApprovalLabel ?? 'Pending step'}`
+          : activeOrchestratedTask.status === 'paused'
+            ? 'Paused'
+            : activeOrchestratedTask.summary || 'Executing goal';
+      overlayHudWasRunningRef.current = true;
+      updateNativeOverlayAgentState(
+        activeOrchestratedTask.requestText || 'NEXUS Orchestrator',
+        actionLabel,
+        completed,
+        Math.max(1, activeOrchestratedTask.totalSteps),
+        true
+      );
+      return;
+    }
+
+    if (
+      activeExecutionRun &&
+      (activeExecutionRun.status === 'running' ||
+        activeExecutionRun.status === 'awaiting_approval' ||
+        activeExecutionRun.status === 'paused')
+    ) {
+      const activeStepId =
+        activeExecutionRun.pendingApprovalStepId ?? activeExecutionRun.currentStepIds[0];
+      const activeStep = activeStepId ? activeExecutionRun.stepStates[activeStepId] : undefined;
+      const actionLabel =
+        activeExecutionRun.status === 'awaiting_approval'
+          ? `Approval: ${activeStep?.objective ?? 'Confirm step'}`
+          : activeStep?.objective ?? activeExecutionRun.status;
+      overlayHudWasRunningRef.current = true;
+      updateNativeOverlayAgentState(
+        activeExecutionRun.planObjective || 'Task Plan',
+        actionLabel,
+        activeExecutionRun.completedCount,
+        Math.max(1, activeExecutionRun.totalSteps),
+        true
+      );
+      return;
+    }
+
+    if (overlayHudWasRunningRef.current) {
+      overlayHudWasRunningRef.current = false;
+      updateNativeOverlayAgentState('NEXUS Ready', 'Standing by', 0, 25, false);
+    }
+  }, [agentState, activeOrchestratedTask, activeExecutionRun]);
 
   // Real Activity Stats
   const [activityStats, setActivityStats] = useState<ActivityStatsSnapshot>(() =>
@@ -868,6 +998,39 @@ export default function App() {
         const breach = raw as unknown as SentryBreachEventData;
         setSentryBreach(breach);
         appendLog('warn', 'Sentry', `Unauthorized movement detected (Δ${breach.delta?.toFixed?.(2) ?? ''}).`);
+      } else if (eventType === 'agent_emergency_stop') {
+        stopActiveAgent('Stopped from Android Floating HUD.');
+        const currentRun = activeExecutionRunRef.current;
+        if (
+          currentRun &&
+          (currentRun.status === 'running' ||
+            currentRun.status === 'awaiting_approval' ||
+            currentRun.status === 'paused')
+        ) {
+          cancelExecution(currentRun.runId);
+        }
+        for (const task of listOrchestratedTasks()) {
+          if (
+            task.status === 'running' ||
+            task.status === 'awaiting_approval' ||
+            task.status === 'paused'
+          ) {
+            cancelOrchestratedTask(task.taskId);
+          }
+        }
+        overlayHudWasRunningRef.current = false;
+        if (isNativeOverlayRunning()) {
+          updateNativeOverlayAgentState('NEXUS Ready', 'Emergency stop completed', 0, 25, false);
+        }
+        setCoreState('idle');
+        recordTimelineEvent({
+          category: 'agent',
+          status: 'failure',
+          title: 'Emergency STOP triggered',
+          summary: 'Active execution halted from Android floating overlay HUD.',
+          source: 'OverlayHUD',
+        });
+        appendLog('warn', 'OverlayHUD', 'Emergency STOP pressed: active agent and running tasks halted.');
       } else if (eventType === 'screen_monitor_tick') {
         const cfg = liveMonitorConfigRef.current;
         if (!cfg.enabled) return;
@@ -1223,6 +1386,9 @@ export default function App() {
     repeat: RepeatRule,
     note = ''
   ) => {
+    if (isNativeAndroidApk() && !hasNativeRuntimePermission('notifications')) {
+      requestNativeRuntimePermission('notifications');
+    }
     const item = createReminder({ title, dueAt, repeat, note });
     setReminders((prev) => sortReminders([item, ...prev]));
     scheduleNativeAlarm(item.id, item.title, item.note, item.dueAt);
@@ -1528,8 +1694,73 @@ export default function App() {
         speakConfirmation(summary);
       };
 
-      // Offline-first local skills (always work without backend server)
-      if (lower.includes('flashlight') || lower.includes('torch')) {
+      if (lower.startsWith('agent:')) {
+        handleRunAutonomousGoal(cmd.slice(6).trim());
+        return;
+      }
+
+      const isPrivateConversation = Boolean(
+        activeSession.isPrivate || settings.privateConversationMode
+      );
+      const plannerContext = getDefaultPlannerContext({
+        serverOnline: serverHealth.status === 'online',
+      });
+      const shareMemoryAllowed = settings.shareMemoryWithAI && !isPrivateConversation;
+      const routedTurn = routeUserTurn({
+        text: cmd,
+        source: inputSource,
+        plannerContext,
+        memories,
+        shareMemoryWithAI: shareMemoryAllowed,
+        currentLanguageMode: settings.voiceLanguageMode ?? 'auto',
+      });
+
+      if (routedTurn.route === 'blocked_infeasible') {
+        const blockMsg = routedTurn.blockedReason || 'Request cannot be executed safely or feasibly.';
+        setCoreState('error');
+        recordActivityEvent('failure');
+        recordTimelineEvent({
+          category: 'agent',
+          status: 'failure',
+          title: 'Goal blocked (infeasible / policy)',
+          summary: blockMsg,
+          source: 'NexusOrchestrator',
+          durationMs: Date.now() - cmdStart,
+        });
+        appendLog('warn', 'NMAI-Orchestrator', blockMsg);
+        await finishLocalTool(blockMsg, false, 'nmai.blocked');
+        return;
+      }
+
+      if (routedTurn.route === 'needs_clarification') {
+        const clarMsg =
+          routedTurn.clarificationQuestions?.join(' ') ||
+          'Please clarify the missing details before executing this task.';
+        setCoreState('idle');
+        await recordTranscriptEvent({
+          role: 'assistant',
+          kind: 'chat',
+          text: clarMsg,
+          status: 'complete',
+          source: 'ai',
+        });
+        setLastAssistantReply(clarMsg);
+        speakConfirmation(clarMsg);
+        return;
+      }
+
+      const actionSubTasks =
+        routedTurn.composedPlan?.subTasks.filter(
+          (s) => s.requiredTool !== 'verify.outcome' && s.requiredTool !== 'memory.search'
+        ) ?? [];
+      const isExplicitPlanOnly =
+        /\b(create\s+(?:a|an)\s+(?:action\s+)?plan|make\s+a\s+plan|plan\s+out|step[- ]by[- ]step\s+plan|multi[- ]step|task\s+graph)\b|^plan\s+/i.test(
+          cmd
+        );
+      const allowSingleShortcut = actionSubTasks.length <= 1 && !isExplicitPlanOnly;
+
+      // Offline-first single-intent hardware & media shortcuts
+      if (allowSingleShortcut && (lower.includes('flashlight') || lower.includes('torch'))) {
         const action = lower.includes('off')
           ? 'torch_off'
           : lower.includes('on')
@@ -1549,33 +1780,33 @@ export default function App() {
         return;
       }
 
-      if (lower.includes('volume up') || lower.includes('louder')) {
+      if (allowSingleShortcut && (lower.includes('volume up') || lower.includes('louder'))) {
         const res = executeHardwareSkill('volume_up');
         await finishLocalTool(res.message, res.success, 'volume_up');
         return;
       }
-      if (lower.includes('volume down') || lower.includes('quieter')) {
+      if (allowSingleShortcut && (lower.includes('volume down') || lower.includes('quieter'))) {
         const res = executeHardwareSkill('volume_down');
         await finishLocalTool(res.message, res.success, 'volume_down');
         return;
       }
-      if (lower.includes('mute')) {
+      if (allowSingleShortcut && lower.includes('mute')) {
         const res = executeHardwareSkill('mute');
         await finishLocalTool(res.message, res.success, 'mute');
         return;
       }
-      if (lower.includes('wifi') || lower.includes('wi-fi')) {
+      if (allowSingleShortcut && (lower.includes('wifi') || lower.includes('wi-fi'))) {
         const res = executeHardwareSkill('wifi');
         await finishLocalTool(res.message, res.success, 'wifi');
         return;
       }
-      if (lower.includes('bluetooth')) {
+      if (allowSingleShortcut && lower.includes('bluetooth')) {
         const res = executeHardwareSkill('bluetooth');
         await finishLocalTool(res.message, res.success, 'bluetooth');
         return;
       }
 
-      if (lower.includes('roblox')) {
+      if (allowSingleShortcut && lower.includes('roblox')) {
         const query = cmd.replace(/^.*?(?:roblox(?:\s+and\s+play|\s+play)?)\s*/i, '').trim();
         const res = await executeRobloxSkill(query || 'Blox Fruits');
         appendLog(res.success ? 'info' : 'warn', 'Roblox', res.message);
@@ -1583,7 +1814,7 @@ export default function App() {
         return;
       }
 
-      if (lower.includes('youtube') && (lower.includes('play') || lower.includes('search'))) {
+      if (allowSingleShortcut && lower.includes('youtube') && (lower.includes('play') || lower.includes('search'))) {
         const query = cmd
           .replace(/\b(?:play|search|open|on youtube|youtube|for)\b/gi, '')
           .trim();
@@ -1593,26 +1824,23 @@ export default function App() {
         return;
       }
 
-      if (lower.includes('spotify')) {
+      if (allowSingleShortcut && lower.includes('spotify')) {
         const q = cmd.replace(/\b(?:play|search|open|on spotify|spotify)\b/gi, '').trim();
         const res = executeSpotifySkill(q || cmd);
         await finishLocalTool(res.message, res.success, 'app.spotify');
         return;
       }
 
-      const mapsMatch = lower.match(/(?:navigate|directions|route)\s+(?:to\s+)?(.+)/i);
+      const mapsMatch = allowSingleShortcut
+        ? lower.match(/(?:navigate|directions|route)\s+(?:to\s+)?(.+)/i)
+        : null;
       if (mapsMatch) {
         const res = executeMapsSkill(mapsMatch[1].trim());
         await finishLocalTool(res.message, res.success, 'app.maps');
         return;
       }
 
-      if (lower.startsWith('agent:')) {
-        handleRunAutonomousGoal(cmd.slice(6).trim());
-        return;
-      }
-
-      const openMatch = lower.match(/^(?:open|launch)\s+([a-z0-9\s]+)$/i);
+      const openMatch = allowSingleShortcut ? lower.match(/^(?:open|launch)\s+([a-z0-9\s]+)$/i) : null;
       if (openMatch) {
         const appName = openMatch[1].trim();
         const ok = launchNativeAppByName(appName);
@@ -1630,9 +1858,122 @@ export default function App() {
         return;
       }
 
+      if (routedTurn.route === 'goal_plan') {
+        if (isExplicitPlanOnly && routedTurn.taskPlan) {
+          const existing = loadTaskPlans().filter((p) => p.id !== routedTurn.taskPlan!.id);
+          saveTaskPlans([routedTurn.taskPlan, ...existing]);
+          setActiveTaskPlanId(routedTurn.taskPlan.id);
+          setActiveTaskPlan(routedTurn.taskPlan);
+          const planMsg = `Generated ${routedTurn.taskPlan.steps.length}-step plan (${routedTurn.matchedVerifiedSkillIds.length} verified skill${routedTurn.matchedVerifiedSkillIds.length === 1 ? '' : 's'}, plan-only): ${routedTurn.taskPlan.summary}`;
+          setCoreState('idle');
+          await recordTranscriptEvent({
+            role: 'assistant',
+            kind: 'chat',
+            text: planMsg,
+            status: 'complete',
+            source: 'ai',
+          });
+          setLastAssistantReply(planMsg);
+          speakConfirmation(planMsg);
+          appendLog('info', 'NMAI-Orchestrator', planMsg);
+          return;
+        }
+
+        if (routedTurn.taskPlan) {
+          setActiveTaskPlan(routedTurn.taskPlan);
+        }
+        setCoreState('executing');
+        const cloudModel: GeminiModelId = isLocalGemmaModelId(settings.selectedModel)
+          ? 'gemini-3.5-flash-lite'
+          : settings.selectedModel;
+        try {
+          const { task } = await executeUnifiedGoal({
+            requestText: cmd,
+            source: inputSource,
+            plannerContext,
+            memories,
+            shareMemoryWithAI: shareMemoryAllowed,
+            model: cloudModel,
+            approvalHandler: (subTask, decision) =>
+              new Promise<boolean>((resolve) => {
+                setPendingSafetyAction({
+                  id: `nmai-approve-${subTask.id}`,
+                  type: 'device-action',
+                  title: `Approve Step: ${subTask.label}`,
+                  description:
+                    decision.reason ||
+                    'This orchestrated step modifies device state or invokes a protected capability.',
+                  target: `${subTask.requiredTool} (${subTask.canonicalActionId ?? 'action'})`,
+                  onConfirm: () => resolve(true),
+                  onCancel: () => resolve(false),
+                });
+              }),
+          });
+          const ok = task.status === 'completed_verified';
+          setCoreState(
+            ok
+              ? 'success'
+              : task.status === 'cancelled'
+                ? 'idle'
+                : task.status === 'completed_with_unconfirmed'
+                  ? 'thinking'
+                  : 'error'
+          );
+          recordActivityEvent(ok ? 'success' : 'failure');
+          await recordTranscriptEvent({
+            role: 'system',
+            kind: 'tool',
+            text: `[NMAI:${task.status}] ${task.summary} (${task.verifiedCount}/${task.totalSteps} verified, ${task.unconfirmedCount} unconfirmed)`,
+            status: ok ? 'complete' : task.status === 'cancelled' ? 'cancelled' : 'error',
+            source: 'tool',
+          });
+          recordTimelineEvent({
+            category: 'agent',
+            status: ok ? 'success' : task.status === 'cancelled' ? 'cancelled' : 'failure',
+            title: `Unified Goal (${task.status})`,
+            summary: task.summary,
+            source: 'NexusOrchestrator',
+            durationMs: Date.now() - cmdStart,
+            metadata: {
+              taskId: task.taskId,
+              verifiedCount: task.verifiedCount,
+              unconfirmedCount: task.unconfirmedCount,
+              failedCount: task.failedCount,
+            },
+          });
+          setLastAssistantReply(task.summary);
+          appendLog(ok ? 'info' : 'warn', 'NMAI-Orchestrator', task.summary);
+          speakOrchestratedOutcome(task, {
+            enabled: settings.autoSpeakResponses,
+            locale: resolveResponseVoiceLocale(
+              settings.voiceLanguageMode ?? 'auto',
+              task.summary
+            ),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Orchestrated execution failed.';
+          setCoreState('error');
+          recordActivityEvent('failure');
+          await finishLocalTool(msg, false, 'nmai.execute');
+        }
+        return;
+      }
+
       const activeCloudModel: GeminiModelId = isLocalGemmaModelId(settings.selectedModel)
         ? 'gemini-3.5-flash-lite'
         : settings.selectedModel;
+
+      // Stage 9 structured context & memory intelligence package (respects privacy & shareMemoryWithAI)
+      const stage9Context =
+        routedTurn.contextPackage ??
+        buildTaskContextIntelligence({
+          query: cmd,
+          memories,
+          shareMemoryWithAI: shareMemoryAllowed,
+          plannerContext,
+          conversationId: activeSession.id,
+          limit: 6,
+        });
 
       // Phase 5.3: Evaluate intelligent local/cloud route BEFORE sending any data.
       const historyTextLength = convMessagesRef.current
@@ -1649,17 +1990,12 @@ export default function App() {
           : lastProviderRaw === 'gemini'
             ? 'gemini'
             : null;
-      const isPrivateConversation = Boolean(
-        activeSession.isPrivate || settings.privateConversationMode
-      );
       const cloudConfigured = serverStatus?.geminiKeyConfigured !== false;
 
       const routingDecision = evaluateHybridRoute({
         message: cmd,
         historyTextLength,
-        extraContextTokens: settings.shareMemoryWithAI
-          ? Math.ceil(memoryContext.join(' ').length / 4)
-          : 0,
+        extraContextTokens: shareMemoryAllowed ? stage9Context.stats.estimatedTokens : 0,
         mode: settings.routingMode,
         preferredModel: settings.selectedModel,
         lastSessionProvider,
@@ -1667,7 +2003,7 @@ export default function App() {
           local: localGemmaStatus,
           internetOnline: isOnline,
           cloudConfigured,
-          cloudReachable: serverHealth.status !== 'offline',
+          cloudReachable: serverHealth.status !== 'online' ? false : true,
         },
         privacy: {
           isPrivateConversation,
@@ -1880,7 +2216,7 @@ export default function App() {
         let orchMatchCount = 0;
 
         if (executeLocally) {
-          // Phase 5.2 / 5.3: Strictly on-device offline inference — zero cloud calls, zero silent fallback.
+          // Phase 5.2 / 5.3: Strictly on-device offline inference with Stage 9 context intelligence.
           const recentHistory = convMessagesRef.current
             .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
             .slice(-6)
@@ -1888,11 +2224,13 @@ export default function App() {
               role: (m.role === 'assistant' ? 'nexus' : 'user') as 'user' | 'nexus',
               text: m.text,
             }));
-          const includeLocalMemories = settings.shareMemoryWithAI && !isPrivateConversation;
+          const includeLocalMemories = shareMemoryAllowed;
+          const localHints =
+            stage9Context.promptLines.length > 0 ? stage9Context.promptLines : memoryContext;
           const localRes = await streamLocalGemmaChat({
             message: cmd,
             recentHistory,
-            memoryContext: includeLocalMemories ? memoryContext : undefined,
+            memoryContext: includeLocalMemories ? localHints : undefined,
             personaContext: buildProfileContextString(nexusProfile),
             assistantName: settings.assistantName,
             personalityTone: settings.personalityTone,
@@ -1908,9 +2246,16 @@ export default function App() {
           routingMode = routingDecision.mode;
           nextInteractionId = localRes.interactionId || nextInteractionId;
           reply = localRes.fullText.trim() || accumulatedText.trim() || 'Done.';
-          orchMatchCount = includeLocalMemories ? memoryContext.length : 0;
+          orchMatchCount = includeLocalMemories
+            ? stage9Context.persistentMemories.length || localHints.length
+            : 0;
         } else {
           const allowCloudMemories = !routingDecision.stripMemoriesForCloud;
+          const scopedCloudMemories = allowCloudMemories
+            ? stage9Context.persistentMemories.length > 0
+              ? stage9Context.persistentMemories.map((s) => s.entry)
+              : memories
+            : [];
           const orchResult = await intelligenceCore.orchestrate({
             userInput: cmd,
             conversationId: activeSession.id,
@@ -1923,13 +2268,14 @@ export default function App() {
             previousInteractionId: routingDecision.stripHistoryForCloud
               ? undefined
               : activeSession.interactionId,
-            memories: allowCloudMemories ? memories : [],
+            memories: scopedCloudMemories,
             shareMemoryWithAI: allowCloudMemories,
             selectedModel: routed.model,
             routingPreferences: routingPrefs,
-            plannerContext: getDefaultPlannerContext({
-              serverOnline: serverHealth.status === 'online',
-            }),
+            plannerContext: {
+              ...plannerContext,
+              memoryHints: allowCloudMemories ? stage9Context.promptLines : [],
+            },
             allowExecution: false,
             clientRequestId: opts?.clientRequestId,
             signal: controller.signal,
@@ -1950,7 +2296,9 @@ export default function App() {
           orchWorkflow = orchResult.decision.workflow;
           orchVerificationStatus = orchResult.state.verification.status;
           orchConfidence = orchResult.state.verification.confidence;
-          orchMatchCount = orchResult.state.retrievalSummary.matchCount;
+          orchMatchCount =
+            orchResult.state.retrievalSummary.matchCount ||
+            stage9Context.persistentMemories.length;
 
           reply = orchResult.finalText.trim() || accumulatedText.trim() || 'Done.';
         }
@@ -2139,6 +2487,7 @@ export default function App() {
       settings.allowCloudHistoryUpload,
       settings.assistantName,
       settings.autoLearnMemories,
+      settings.autoSpeakResponses,
       settings.customInstructions,
       settings.personalityTone,
       settings.privateConversationMode,
@@ -2147,7 +2496,9 @@ export default function App() {
       settings.routingMode,
       settings.selectedModel,
       settings.shareMemoryWithAI,
+      settings.speechLanguage,
       settings.thinkingLevel,
+      settings.voiceLanguageMode,
       speakConfirmation,
     ]
   );
@@ -2521,35 +2872,24 @@ export default function App() {
       setIsPlanningTask(true);
       setCoreState('thinking');
       try {
-        const planModelPort: ModelExecutionPort = {
-          async runChat() {
-            return { interactionId: '', fullText: '' };
-          },
-        };
-        const orchResult = await intelligenceCore.orchestrate({
-          userInput: cleaned,
-          conversationId: convSessionRef.current?.id ?? 'planner',
-          messages: convMessagesRef.current,
+        const plannerContext = getDefaultPlannerContext({
+          serverOnline: serverHealth.status === 'online',
+        });
+        const integrated = buildIntegratedTaskPlan({
+          request: cleaned,
+          plannerContext,
           memories,
           shareMemoryWithAI: settings.shareMemoryWithAI,
-          selectedModel: isLocalGemmaModelId(settings.selectedModel)
-            ? 'gemini-3.5-flash-lite'
-            : settings.selectedModel,
-          plannerContext: getDefaultPlannerContext({
-            serverOnline: serverHealth.status === 'online',
-          }),
-          allowExecution: false,
-          workflowOverride: 'multi-step-plan',
-          modelPort: planModelPort,
         });
-        if (orchResult.plan) {
-          setActiveTaskPlan(orchResult.plan);
-          appendLog(
-            orchResult.plan.validation.valid ? 'info' : 'warn',
-            'IntelligenceCore',
-            `Generated ${orchResult.plan.steps.length}-step plan (${orchResult.plan.priority}, ${orchResult.plan.validation.status}, plan-only).`
-          );
-        }
+        const existingPlans = loadTaskPlans().filter((p) => p.id !== integrated.taskPlan.id);
+        saveTaskPlans([integrated.taskPlan, ...existingPlans]);
+        setActiveTaskPlanId(integrated.taskPlan.id);
+        setActiveTaskPlan(integrated.taskPlan);
+        appendLog(
+          integrated.taskPlan.validation.valid ? 'info' : 'warn',
+          'NMAI-Orchestrator',
+          `Generated ${integrated.taskPlan.steps.length}-step integrated plan (${integrated.matchedVerifiedSkillIds.length} verified skill${integrated.matchedVerifiedSkillIds.length === 1 ? '' : 's'}, ${integrated.taskPlan.validation.status}, plan-only).`
+        );
         setCoreState('idle');
       } catch (err) {
         setCoreState('error');
@@ -2562,7 +2902,7 @@ export default function App() {
         setIsPlanningTask(false);
       }
     },
-    [appendLog, isPlanningTask, memories, serverHealth.status, settings.selectedModel, settings.shareMemoryWithAI]
+    [appendLog, isPlanningTask, memories, serverHealth.status, settings.shareMemoryWithAI]
   );
 
   const handleApplyRevisedPlan = useCallback(
@@ -2587,32 +2927,66 @@ export default function App() {
       const prior = getLatestRunForPlan(plan.id);
       setCoreState('executing');
       try {
-        const execHints = settings.shareMemoryWithAI
-          ? retrieveMemoriesForTask(memories, { query: plan.summary, limit: 6 }).promptLines
-          : [];
+        const plannerContext = getDefaultPlannerContext({
+          serverOnline: serverHealth.status === 'online',
+        });
+        const contextPkg = buildTaskContextIntelligence({
+          query: plan.summary,
+          memories,
+          shareMemoryWithAI: settings.shareMemoryWithAI,
+          plannerContext,
+          conversationId: convSessionRef.current?.id,
+          limit: 6,
+        });
         const result = await startPlanExecution(plan, {
           model: isLocalGemmaModelId(settings.selectedModel)
             ? 'gemini-3.5-flash-lite'
             : settings.selectedModel,
           memories,
           context: {
-            serverOnline: serverHealth.status === 'online',
-            memoryHints: execHints,
+            ...plannerContext,
+            memoryHints: contextPkg.promptLines,
           },
           alreadyCompletedSignatures:
             prior?.status === 'interrupted' ? prior.completedSignatures : undefined,
         });
+        const stepRecords = Object.values(result.stepStates);
+        const unconfirmedCount = stepRecords.filter(
+          (r) =>
+            r.verificationStatus === 'dispatched' ||
+            r.verificationStatus === 'executed' ||
+            r.verificationStatus === 'unconfirmed'
+        ).length;
+        const verifiedCount = stepRecords.filter(
+          (r) =>
+            r.state === 'SUCCESS' &&
+            r.verified === true &&
+            (!r.verificationStatus || r.verificationStatus === 'verified')
+        ).length;
+        const outcomeSuffix =
+          unconfirmedCount > 0
+            ? `${verifiedCount}/${result.totalSteps} verified, ${unconfirmedCount} unconfirmed`
+            : `${verifiedCount}/${result.totalSteps} verified`;
+        const reliability = getStage10ReliabilitySummary();
         setWorkingMemoryItem({
           key: `last-execution-${plan.id.slice(-6)}`,
-          value: `Plan "${plan.summary.slice(0, 80)}" finished ${result.status} (${result.completedCount}/${result.totalSteps} verified steps).`,
+          value: `Plan "${plan.summary.slice(0, 80)}" finished ${result.status} (${outcomeSuffix}).`,
           source: 'planner',
         });
         setActiveExecutionRun(result);
-        setCoreState(result.status === 'completed' ? 'success' : result.status === 'cancelled' ? 'idle' : 'error');
+        setCoreState(
+          result.status === 'completed' && unconfirmedCount === 0
+            ? 'success'
+            : result.status === 'cancelled'
+              ? 'idle'
+              : unconfirmedCount > 0
+                ? 'thinking'
+                : 'error'
+        );
         appendLog(
-          result.status === 'completed' ? 'info' : 'warn',
+          result.status === 'completed' && unconfirmedCount === 0 ? 'info' : 'warn',
           'ExecutionEngine',
-          `Execution finished: ${result.status} (${result.completedCount}/${result.totalSteps} verified).`
+          `Execution finished: ${result.status} (${outcomeSuffix}) · active orchestrated controls=${reliability.activeOrchestratedControls}.`
         );
       } catch (err) {
         setCoreState('error');
@@ -3290,6 +3664,7 @@ export default function App() {
               status: 'rejected',
               executedBy: 'user',
             });
+            act.onCancel?.();
           }
         }}
       />

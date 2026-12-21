@@ -222,8 +222,14 @@ async function main() {
       maxRetries: 0,
       stepTimeoutMs: 25,
       toolHandlers: {
-        'ai.chat': async () => {
-          await delay(200);
+        'ai.chat': async ({ signal }) => {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 200);
+            signal.addEventListener('abort', () => {
+              clearTimeout(t);
+              resolve();
+            }, { once: true });
+          });
           return { ok: true, verified: true, outputSummary: 'Too late' };
         },
       },

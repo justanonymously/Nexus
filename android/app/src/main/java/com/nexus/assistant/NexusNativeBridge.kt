@@ -151,9 +151,10 @@ class NexusNativeBridge(
     private var proximityNearTime = 0L
     private var lastWaveTime = 0L
 
-    // Power & Battery Telemetry receivers
+    // Power, Battery & Overlay Emergency Stop receivers
     private var powerReceiver: BroadcastReceiver? = null
     private var batteryChangedReceiver: BroadcastReceiver? = null
+    private var emergencyStopReceiver: BroadcastReceiver? = null
     private var lastBatteryEmitMs: Long = 0L
     private var lastBatteryPct: Int = -1
     private var lastBatteryCharging: Boolean? = null
@@ -275,6 +276,7 @@ class NexusNativeBridge(
         initTorch()
         initTts()
         setupPowerReceiver()
+        setupEmergencyStopReceiver()
         setupConnectivityCallback()
         lastPermissionMap = buildCurrentPermissionMap()
         NexusAccessibilityService.screenMonitorListener = { payload ->
@@ -452,6 +454,34 @@ class NexusNativeBridge(
         }
     }
 
+    private fun setupEmergencyStopReceiver() {
+        if (emergencyStopReceiver != null) return
+        val filter = IntentFilter(NexusOverlayService.ACTION_EMERGENCY_STOP)
+        emergencyStopReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != NexusOverlayService.ACTION_EMERGENCY_STOP) return
+                NexusOverlayService.pushAgentState("Stopped", "Emergency stop triggered", 0, 25, false)
+                eventEmitter?.invoke(
+                    "agent_emergency_stop",
+                    JSONObject()
+                        .put("source", "floating_overlay")
+                        .put("timestamp", System.currentTimeMillis())
+                        .toString()
+                )
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                emergencyStopReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (_: Exception) {
+            emergencyStopReceiver = null
+        }
+    }
+
     private fun setupConnectivityCallback() {
         if (connectivityCallback != null) return
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
@@ -569,6 +599,10 @@ class NexusNativeBridge(
             if (batteryChangedReceiver != null) {
                 context.unregisterReceiver(batteryChangedReceiver)
                 batteryChangedReceiver = null
+            }
+            if (emergencyStopReceiver != null) {
+                context.unregisterReceiver(emergencyStopReceiver)
+                emergencyStopReceiver = null
             }
         } catch (_: Exception) {
             // Ignore receiver unregister error
@@ -1437,10 +1471,25 @@ class NexusNativeBridge(
                     context.startService(intent)
                 }
             } else {
-                intent.action = NexusOverlayService.ACTION_STOP
-                context.stopService(Intent(context, NexusOverlayService::class.java))
+                context.stopService(intent)
             }
             true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun updateOverlayAgentState(
+        task: String,
+        action: String,
+        step: Int,
+        maxSteps: Int,
+        running: Boolean
+    ): Boolean {
+        return try {
+            NexusOverlayService.pushAgentState(task, action, step, maxSteps.coerceAtLeast(1), running)
+            NexusOverlayService.isServiceRunning
         } catch (_: Exception) {
             false
         }
@@ -1591,12 +1640,17 @@ class NexusNativeBridge(
                     val dateIdx = c.getColumnIndex("date")
                     val readIdx = c.getColumnIndex("read")
                     while (c.moveToNext()) {
+                        val rawTitle = if (addressIdx >= 0) (c.getString(addressIdx) ?: "Unknown") else "Unknown"
+                        val rawBody = if (bodyIdx >= 0) (c.getString(bodyIdx) ?: "") else ""
+                        val (safeTitle, titleRedacted) = NexusNotificationListenerService.redactSensitiveText(rawTitle)
+                        val (safeBody, bodyRedacted) = NexusNotificationListenerService.redactSensitiveText(rawBody)
                         arr.put(JSONObject().apply {
                             put("id", if (idIdx >= 0) (c.getString(idIdx) ?: "") else "")
-                            put("title", if (addressIdx >= 0) (c.getString(addressIdx) ?: "Unknown") else "Unknown")
-                            put("text", if (bodyIdx >= 0) (c.getString(bodyIdx) ?: "") else "")
+                            put("title", safeTitle.ifBlank { "Unknown" })
+                            put("text", safeBody)
                             put("timestamp", if (dateIdx >= 0) c.getLong(dateIdx) else 0L)
                             put("isRead", if (readIdx >= 0) c.getInt(readIdx) == 1 else false)
+                            put("sensitiveRedacted", titleRedacted || bodyRedacted)
                             put("package", "sms_inbox")
                         })
                     }
@@ -2845,7 +2899,7 @@ class NexusNativeBridge(
             }
             JSONObject().apply {
                 put("bridgeVersion", 3)
-                put("phase", "5.1")
+                put("phase", "Stages 1-10")
                 put("asyncCommandsSupported", true)
                 put("packageId", context.packageName)
                 put("sdkInt", Build.VERSION.SDK_INT)
@@ -2867,6 +2921,7 @@ class NexusNativeBridge(
                     "screen_monitor_tick",
                     "air_gesture",
                     "sentry_breach",
+                    "agent_emergency_stop",
                     "voice_state",
                     "voice_partial",
                     "voice_final",

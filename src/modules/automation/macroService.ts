@@ -12,6 +12,10 @@ import {
   type NativeCommandName,
 } from '../native/nativeCommandLayer';
 import type { VerificationEvidence } from '../nmai/verificationEngine';
+import { resolveUnifiedAction } from '../nmai/unifiedActionRegistry';
+import { recordExecutionFeedback } from '../nmai/adaptiveReliabilityEngine';
+import type { SelectorReference } from '../nmai/executionFeedbackTypes';
+import type { NmaiErrorCode } from '../nmai/errorRecovery';
 
 export interface SavedMacro {
   id: string;
@@ -276,12 +280,32 @@ export async function replayMacro(
       continue;
     }
 
+    const stepStartMs = Date.now();
+    const requestId = `macro-${macro.id}-s${i + 1}-${stepStartMs}`;
+    let selectorRef: SelectorReference | undefined;
+    if (command === 'accessibility.click_at' && step.x != null && step.y != null) {
+      selectorRef = {
+        selectorKey: `coords_${Math.round(step.x / 20) * 20}_${Math.round(step.y / 20) * 20}`,
+        strategy: 'coordinates',
+      };
+    } else if (command === 'accessibility.click_id' && step.viewId) {
+      selectorRef = { selectorKey: step.viewId, strategy: 'view_id' };
+    } else if (command === 'accessibility.click_text' && step.text) {
+      selectorRef = { selectorKey: step.text, strategy: 'text' };
+    } else if (command === 'accessibility.type_text') {
+      // Never retain raw typed text in Stage 5 feedback selector metadata
+      selectorRef = { selectorKey: 'focused_input', strategy: 'unknown' };
+    }
+
+    const canonicalActionId = resolveUnifiedAction(command)?.canonicalActionId ?? command;
+
     try {
       const resp = await dispatchNativeCommand({
         command,
         params,
         approved: options?.approved ?? true,
         signal: options?.signal,
+        requestId,
       });
 
       const stepOk = resp.ok && resp.verified;
@@ -300,6 +324,26 @@ export async function replayMacro(
         errorCode: resp.errorCode,
         errorMessage: resp.errorMessage ?? resp.verificationReason,
       });
+
+      try {
+        recordExecutionFeedback({
+          requestId,
+          canonicalActionId,
+          rawCommand: command,
+          sourceKind: 'macro',
+          macroId: macro.id,
+          stepId: `step-${i + 1}`,
+          verificationStatus: resp.verificationStatus ?? (stepOk ? 'verified' : 'failed'),
+          cancelled: options?.signal?.aborted || resp.errorCode === 'CANCELLED',
+          errorCode: resp.errorCode as NmaiErrorCode | undefined,
+          recoveryAttempts: 1,
+          evidence: resp.verificationEvidence ?? null,
+          selectorRef,
+          durationMs: Date.now() - stepStartMs,
+        });
+      } catch {
+        // Never disrupt macro replay on feedback storage failure
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       stepResults.push({
@@ -310,6 +354,23 @@ export async function replayMacro(
         verified: false,
         errorMessage: msg,
       });
+      try {
+        recordExecutionFeedback({
+          requestId,
+          canonicalActionId,
+          rawCommand: command,
+          sourceKind: 'macro',
+          macroId: macro.id,
+          stepId: `step-${i + 1}`,
+          verificationStatus: 'failed',
+          errorCode: 'EXECUTION_FAILED',
+          recoveryAttempts: 1,
+          selectorRef,
+          durationMs: Date.now() - stepStartMs,
+        });
+      } catch {
+        // Never disrupt macro replay on feedback storage failure
+      }
     }
 
     await sleep(400);

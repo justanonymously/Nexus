@@ -32,10 +32,12 @@ import {
 import {
   getNativeProtectedScreenContext,
   getNativeVisionCapabilities,
+  hasNativeRuntimePermission,
   isNativeAndroid,
   isNativeTorchOn,
   pickNativeDocument,
   pickNativeImage,
+  requestNativeRuntimePermission,
   setNativeTorch,
   subscribeNativeEvents,
   type NativeVisionCapabilityReport,
@@ -275,6 +277,17 @@ export const VisionView: React.FC<VisionViewProps> = ({
   const startCamera = async (mode: 'environment' | 'user' = facingMode) => {
     setCameraError(null);
     stopCamera();
+
+    if (isApk && !hasNativeRuntimePermission('camera')) {
+      const alreadyGranted = requestNativeRuntimePermission('camera');
+      if (!alreadyGranted) {
+        const msg =
+          'Camera permission requested. Allow access in the Android prompt and tap Open Camera again.';
+        setCameraError(msg);
+        onLogEvent('info', 'Vision', msg);
+        return;
+      }
+    }
 
     if (!navigator.mediaDevices?.getUserMedia) {
       const msg = 'Camera capture is unavailable in this browser. Use Photo Picker instead.';

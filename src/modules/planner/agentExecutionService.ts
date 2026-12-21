@@ -29,6 +29,8 @@ import {
   acquireNativeExecutionLock,
   resolvePlannerToolToCanonicalAction,
 } from '../nmai/unifiedActionRegistry';
+import { recordExecutionFeedback } from '../nmai/adaptiveReliabilityEngine';
+import type { NmaiErrorCode } from '../nmai/errorRecovery';
 import type {
   ExecutionLogEntry,
   ExecutionRunSnapshot,
@@ -599,6 +601,14 @@ export async function startPlanExecution(
         }
 
         try {
+          if (ctrl.cancelled) {
+            return {
+              ok: false,
+              verificationStatus: 'failed',
+              legacyErrorCode: 'CANCELLED',
+              errorMessage: 'Step cancelled.',
+            };
+          }
           const result = await runWithTimeout(
             executor,
             {
@@ -650,6 +660,24 @@ export async function startPlanExecution(
       rec.state = 'CANCELLED';
       rec.verified = false;
       appendRunLog(snapshot, 'warn', 'Step cancelled.', stepId);
+      try {
+        recordExecutionFeedback({
+          requestId: `${runId}-${stepId}`,
+          canonicalActionId: canonicalActionId || step.requiredTool,
+          rawCommand: step.requiredTool,
+          sourceKind: 'agent',
+          workflowId: plan.id,
+          stepId,
+          verificationStatus: recoveryResult.verificationStatus,
+          cancelled: true,
+          errorCode: recoveryResult.error?.errorCode ?? 'CANCELLED',
+          errorCategory: recoveryResult.error?.category,
+          recoveryAttempts: rec.attempts,
+          durationMs: rec.durationMs,
+        });
+      } catch {
+        // Never disrupt agent execution on feedback persistence failure
+      }
       notify();
       return;
     }
@@ -675,6 +703,28 @@ export async function startPlanExecution(
         durationMs: rec.durationMs,
         metadata: { runId, stepId, attempts: rec.attempts, verified: true },
       });
+      try {
+        const strategies = recoveryResult.retryInfo.history
+          .map((h) => h.strategy)
+          .filter((s) => s && s !== 'none');
+        const recoveredErrorCode =
+          recoveryResult.retryInfo.history.find((h) => h.errorCode)?.errorCode ?? undefined;
+        recordExecutionFeedback({
+          requestId: `${runId}-${stepId}`,
+          canonicalActionId: canonicalActionId || step.requiredTool,
+          rawCommand: step.requiredTool,
+          sourceKind: 'agent',
+          workflowId: plan.id,
+          stepId,
+          verificationStatus: 'verified',
+          errorCode: recoveredErrorCode,
+          recoveryAttempts: rec.attempts,
+          recoveryStrategies: strategies,
+          durationMs: rec.durationMs,
+        });
+      } catch {
+        // Never disrupt agent execution on feedback persistence failure
+      }
       notify();
       return;
     }
@@ -702,6 +752,27 @@ export async function startPlanExecution(
       errorMessage: rec.errorMessage,
       metadata: { runId, stepId, attempts: rec.attempts, errorCode: rec.errorCode },
     });
+    try {
+      const strategies = recoveryResult.retryInfo.history
+        .map((h) => h.strategy)
+        .filter((s) => s && s !== 'none');
+      recordExecutionFeedback({
+        requestId: `${runId}-${stepId}`,
+        canonicalActionId: canonicalActionId || step.requiredTool,
+        rawCommand: step.requiredTool,
+        sourceKind: 'agent',
+        workflowId: plan.id,
+        stepId,
+        verificationStatus: recoveryResult.verificationStatus,
+        errorCode: (recoveryResult.error?.errorCode ?? undefined) as NmaiErrorCode | undefined,
+        errorCategory: recoveryResult.error?.category,
+        recoveryAttempts: rec.attempts,
+        recoveryStrategies: strategies,
+        durationMs: rec.durationMs,
+      });
+    } catch {
+      // Never disrupt agent execution on feedback persistence failure
+    }
     notify();
     return;
   };

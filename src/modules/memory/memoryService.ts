@@ -133,19 +133,54 @@ function openMemoryDb(): Promise<IDBDatabase> {
   });
 }
 
+const CORRUPTION_QUARANTINE_KEY = 'nexus_memory_quarantine_v1';
+let lastCorruptionReport: { detectedAt: string; reason: string; byteLength: number } | null = null;
+
+export function getLastMemoryCorruptionReport(): {
+  detectedAt: string;
+  reason: string;
+  byteLength: number;
+} | null {
+  return lastCorruptionReport ? { ...lastCorruptionReport } : null;
+}
+
 function readLocalFallbackEnvelope(): {
   entries: MemoryEntry[];
   migrated: boolean;
   fromVersion: number;
 } {
   if (!hasLocalStorage()) return { entries: [], migrated: false, fromVersion: MEMORY_SCHEMA_VERSION };
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(FALLBACK_KEY);
+    raw = window.localStorage.getItem(FALLBACK_KEY);
     if (!raw) return { entries: [], migrated: false, fromVersion: MEMORY_SCHEMA_VERSION };
     const parsed = JSON.parse(raw) as unknown;
     const res = migrateMemoryPayload(parsed);
+    if (res.droppedCount > 0) {
+      lastCorruptionReport = {
+        detectedAt: new Date().toISOString(),
+        reason: `Dropped ${res.droppedCount} malformed or blocked entry(s) during vault migration.`,
+        byteLength: raw.length,
+      };
+    }
     return { entries: res.entries, migrated: res.migrated, fromVersion: res.fromVersion };
-  } catch {
+  } catch (err) {
+    if (raw) {
+      const safePreview = filterSensitiveMemoryContent(raw.slice(0, 200)).text;
+      lastCorruptionReport = {
+        detectedAt: new Date().toISOString(),
+        reason: err instanceof Error ? `Corrupt JSON: ${err.message}` : 'Corrupted memory vault JSON.',
+        byteLength: raw.length,
+      };
+      try {
+        window.localStorage.setItem(
+          CORRUPTION_QUARANTINE_KEY,
+          JSON.stringify({ ...lastCorruptionReport, preview: safePreview })
+        );
+      } catch {
+        // Ignore quota errors
+      }
+    }
     return { entries: [], migrated: false, fromVersion: MEMORY_SCHEMA_VERSION };
   }
 }

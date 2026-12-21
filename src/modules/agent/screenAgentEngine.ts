@@ -17,6 +17,55 @@ import {
 import { getApiAuthHeaders, handleBackendUnauthorized } from '../../core/apiAuth';
 import { recordActivityEvent } from '../../core/activityStore';
 import type { GeminiModelId, MacroRecordedStep, ScreenNodeInfo } from '../../core/types';
+import { recordExecutionFeedback } from '../nmai/adaptiveReliabilityEngine';
+import type { SelectorReference } from '../nmai/executionFeedbackTypes';
+
+function mapAgentActionToCanonicalId(action: AgentActionType): string {
+  switch (action) {
+    case 'launch_app':
+      return 'apps.launch.name';
+    case 'open_url':
+      return 'apps.deeplink.open';
+    case 'tap':
+      return 'accessibility.element.click_text';
+    case 'type':
+      return 'accessibility.text.type';
+    case 'scroll':
+    case 'swipe':
+      return 'accessibility.screen.scroll';
+    case 'back':
+    case 'home':
+    case 'recents':
+    case 'screenshot':
+      return 'accessibility.global_action.perform';
+    case 'clear_recents':
+      return 'apps.clear_recents';
+    case 'wait_for_text':
+    case 'read_screen':
+      return 'accessibility.screen.dump';
+    default:
+      return `agent.${action}`;
+  }
+}
+
+function buildAgentSelectorRef(plan: AgentStepPlan): SelectorReference | undefined {
+  if (plan.coordinates && plan.coordinates.x > 0 && plan.coordinates.y > 0) {
+    return {
+      selectorKey: `coords_${Math.round(plan.coordinates.x / 20) * 20}_${Math.round(plan.coordinates.y / 20) * 20}`,
+      strategy: 'coordinates',
+    };
+  }
+  if (plan.action === 'tap' && plan.target) {
+    return { selectorKey: plan.target.slice(0, 64), strategy: 'text' };
+  }
+  if (plan.action === 'type') {
+    return { selectorKey: 'focused_input', strategy: 'unknown' };
+  }
+  if (plan.action === 'launch_app' && (plan.target || plan.text)) {
+    return { selectorKey: (plan.target || plan.text || '').slice(0, 64), strategy: 'package' };
+  }
+  return undefined;
+}
 
 export type AgentActionType =
   | 'launch_app'
@@ -248,6 +297,7 @@ export async function runScreenAgentLoop(options: {
     finalResult: undefined,
   }));
 
+  const runId = `sagent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const historySummaries: string[] = [];
 
   try {
@@ -322,9 +372,12 @@ export async function runScreenAgentLoop(options: {
       }
 
       // ACT: Execute the plan with retry-once capability
+      const stepStartMs = Date.now();
+      let attempts = 1;
       let success = await executeSingleAction(plan);
       if (!success) {
         // Retry once on failure
+        attempts = 2;
         logItem.status = 'retrying';
         updateState((prev) => ({
           ...prev,
@@ -339,6 +392,32 @@ export async function runScreenAgentLoop(options: {
         ...prev,
         logs: prev.logs.map((l) => (l.id === logItem.id ? logItem : l)),
       }));
+
+      try {
+        const canonicalActionId =
+          plan.action === 'tap' && plan.coordinates && plan.coordinates.x > 0
+            ? 'accessibility.element.click_at'
+            : mapAgentActionToCanonicalId(plan.action);
+        recordExecutionFeedback({
+          requestId: `${runId}-step-${step}`,
+          canonicalActionId,
+          rawCommand: `agent.${plan.action}`,
+          sourceKind: 'agent',
+          workflowId: runId,
+          stepId: `step-${step}`,
+          appPackage: activePackage !== 'unknown' ? activePackage : undefined,
+          // Screen-agent actions dispatch Accessibility calls without Stage 2 predicate confirmation,
+          // so executed steps are recorded as 'executed' (Stage 5 marks unconfirmed, never fake verified).
+          verificationStatus: success ? 'executed' : 'failed',
+          cancelled: signal.aborted,
+          errorCode: success ? undefined : 'EXECUTION_FAILED',
+          recoveryAttempts: attempts,
+          selectorRef: buildAgentSelectorRef(plan),
+          durationMs: Date.now() - stepStartMs,
+        });
+      } catch {
+        // Never interrupt active screen agent loop on feedback storage errors
+      }
 
       historySummaries.push(
         `Step ${step} [${activePackage}]: ${plan.action} (${plan.target || plan.text || ''}) -> ${success ? 'OK' : 'FAILED'}. Reason: ${plan.reason}`

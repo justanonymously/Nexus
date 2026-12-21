@@ -9,6 +9,7 @@
 
 import type { GeminiModelId, MemoryEntry } from '../../core/types';
 import type { ModelExecutionPort } from '../intelligence/intelligenceTypes';
+import type { VerificationOutcomeState } from '../nmai/verificationEngine';
 import type { ExecutionRunSnapshot } from '../planner/executionTypes';
 import type {
   PlannerContext,
@@ -106,6 +107,10 @@ export interface WorkflowNodeExecutionRecord {
   status: WorkflowNodeStatus;
   attempts: number;
   verified: boolean;
+  /** Stage 2 truthful verification state when reported by handler/executor. */
+  verificationStatus?: VerificationOutcomeState;
+  /** True when execution started/dispatched without verified readback (never auto-repeat). */
+  uncertainOutcome?: boolean;
   requiresApproval: boolean;
   approvedAt?: string;
   outputSummary?: string;
@@ -224,6 +229,15 @@ export interface PersistentAutonomousTask {
   sourceSkillId?: string;
   optimizationApplied?: string[];
   backgroundDeferred?: boolean;
+  /** Optional idempotency key to prevent duplicate execution of the same task. */
+  idempotencyKey?: string;
+  /** Node IDs whose prior execution outcome is uncertain and must not auto-repeat. */
+  uncertainNodeIds?: string[];
+  /** Task-level execution timeout cap enforced by Stage 8. */
+  maxTaskTimeoutMs?: number;
+  timedOut?: boolean;
+  unconfirmedCount?: number;
+  lastRecoveryAt?: string;
   errorSummary?: string;
   createdAt: string;
   updatedAt: string;
@@ -237,6 +251,12 @@ export interface EnqueueAutonomousTaskOptions {
   dependencies?: string[];
   workflow?: WorkflowDefinition;
   sourceSkillId?: string;
+  /** Optional idempotency key to prevent duplicate execution. */
+  idempotencyKey?: string;
+  /** Optional task-level timeout cap in ms (bounded by Stage 8 limits). */
+  maxTaskTimeoutMs?: number;
+  /** Node IDs the owner explicitly authorizes retrying despite prior uncertain outcome. */
+  allowRetryUncertainNodeIds?: string[];
   model?: GeminiModelId;
   memories?: MemoryEntry[];
   context?: Partial<PlannerContext>;
@@ -253,7 +273,14 @@ export interface EnqueueAutonomousTaskOptions {
         node: WorkflowNode;
         blackboard: SharedTaskBlackboard;
         signal: AbortSignal;
-      }) => Promise<{ ok: boolean; verified: boolean; outputSummary: string; retryable?: boolean; errorCode?: string }>
+      }) => Promise<{
+        ok: boolean;
+        verified: boolean;
+        verificationStatus?: VerificationOutcomeState;
+        outputSummary: string;
+        retryable?: boolean;
+        errorCode?: string;
+      }>
     >
   >;
 }

@@ -149,6 +149,13 @@ interface NexusNativeInterface {
   requestOverlayPermission?: () => boolean;
   isOverlayRunning?: () => boolean;
   setOverlayEnabled?: (enabled: boolean) => boolean;
+  updateOverlayAgentState?: (
+    task: string,
+    action: string,
+    step: number,
+    maxSteps: number,
+    running: boolean
+  ) => boolean;
   isAccessibilityEnabled?: () => boolean;
   openAccessibilitySettings?: () => boolean;
   performGlobalAction?: (action: string) => boolean;
@@ -809,6 +816,30 @@ export function setNativeOverlayEnabled(enabled: boolean): boolean {
   if (!bridge?.setOverlayEnabled) return false;
   try {
     return Boolean(bridge.setOverlayEnabled(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export function updateNativeOverlayAgentState(
+  task: string,
+  action: string,
+  step: number,
+  maxSteps: number,
+  running: boolean
+): boolean {
+  const bridge = getBridge();
+  if (!bridge?.updateOverlayAgentState) return false;
+  try {
+    return Boolean(
+      bridge.updateOverlayAgentState(
+        task,
+        action,
+        Math.max(0, Math.round(step)),
+        Math.max(1, Math.round(maxSteps)),
+        running
+      )
+    );
   } catch {
     return false;
   }

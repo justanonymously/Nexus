@@ -135,8 +135,21 @@ export const TaskPlanPanel: React.FC<TaskPlanPanelProps> = ({
     matchingRun?.status === 'awaiting_approval';
 
   const totalSteps = plan.steps.length;
+  const unconfirmedCount = matchingRun
+    ? Object.values(matchingRun.stepStates).filter(
+        (r) =>
+          r.verificationStatus === 'dispatched' ||
+          r.verificationStatus === 'executed' ||
+          r.verificationStatus === 'unconfirmed'
+      ).length
+    : 0;
   const completedCount = matchingRun
-    ? matchingRun.completedCount
+    ? Object.values(matchingRun.stepStates).filter(
+        (r) =>
+          r.state === 'SUCCESS' &&
+          r.verified === true &&
+          (!r.verificationStatus || r.verificationStatus === 'verified')
+      ).length
     : plan.steps.filter((s) => s.status === 'COMPLETED').length;
   const progressPct = matchingRun
     ? matchingRun.progressPct
@@ -238,6 +251,7 @@ export const TaskPlanPanel: React.FC<TaskPlanPanelProps> = ({
         <div className="flex items-center justify-between font-mono text-[9px] text-[#8995A3]">
           <span>
             Progress: {completedCount}/{totalSteps} verified
+            {unconfirmedCount > 0 ? ` · ${unconfirmedCount} unconfirmed` : ''}
             {matchingRun && matchingRun.failedCount > 0 ? ` · ${matchingRun.failedCount} failed` : ''}
             {matchingRun && matchingRun.skippedCount > 0 ? ` · ${matchingRun.skippedCount} skipped` : ''}
           </span>
@@ -426,6 +440,13 @@ export const TaskPlanPanel: React.FC<TaskPlanPanelProps> = ({
           {plan.steps.map((step) => {
             const rec = matchingRun?.stepStates[step.id];
             const displayState: ExecutionStepState | PlanStep['status'] = rec ? rec.state : step.status;
+            const isUnconfirmed =
+              rec?.verificationStatus === 'dispatched' ||
+              rec?.verificationStatus === 'executed' ||
+              rec?.verificationStatus === 'unconfirmed';
+            const isVerifiedStep =
+              rec?.verificationStatus === 'verified' ||
+              (rec?.state === 'SUCCESS' && rec.verified === true && !isUnconfirmed);
             return (
               <div
                 key={step.id}
@@ -442,6 +463,11 @@ export const TaskPlanPanel: React.FC<TaskPlanPanelProps> = ({
                         </span>
                       )}
                       <span className="text-slate-400">{step.requiredTool}</span>
+                      {isUnconfirmed && rec?.verificationStatus && (
+                        <span className="rounded border border-amber-400/40 bg-amber-500/15 px-1 text-amber-200">
+                          {rec.verificationStatus}
+                        </span>
+                      )}
                       {rec && rec.attempts > 1 && (
                         <span className="rounded border border-amber-400/35 bg-amber-500/10 px-1 text-amber-200">
                           try {rec.attempts}/{rec.maxAttempts}
@@ -455,7 +481,17 @@ export const TaskPlanPanel: React.FC<TaskPlanPanelProps> = ({
                     </div>
                     <p className="mt-0.5 text-[11px] font-medium text-slate-100">{step.objective}</p>
                     {rec?.outputSummary && (
-                      <p className="mt-0.5 text-[9px] text-emerald-200/90">{rec.outputSummary}</p>
+                      <p
+                        className={`mt-0.5 text-[9px] ${
+                          isVerifiedStep
+                            ? 'text-emerald-200/90'
+                            : isUnconfirmed
+                              ? 'text-amber-200/90'
+                              : 'text-slate-300'
+                        }`}
+                      >
+                        {rec.outputSummary}
+                      </p>
                     )}
                     {rec?.errorMessage && (
                       <p className="mt-0.5 text-[9px] text-rose-300">{rec.errorMessage}</p>
@@ -477,10 +513,19 @@ export const TaskPlanPanel: React.FC<TaskPlanPanelProps> = ({
                       <p className="mt-0.5 text-[9px] text-[#FFD294]">Note: {step.note}</p>
                     )}
                   </div>
-                  <span className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[8px] font-bold ${stepStateClass(displayState)}`}>
-                    {displayState === 'SUCCESS' && <CheckCircle2 className="mr-0.5 inline h-2.5 w-2.5" />}
+                  <span
+                    className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[8px] font-bold ${
+                      isUnconfirmed
+                        ? 'border-amber-400/45 bg-amber-500/15 text-amber-200'
+                        : stepStateClass(displayState)
+                    }`}
+                  >
+                    {displayState === 'SUCCESS' && isVerifiedStep && (
+                      <CheckCircle2 className="mr-0.5 inline h-2.5 w-2.5" />
+                    )}
+                    {isUnconfirmed && <AlertTriangle className="mr-0.5 inline h-2.5 w-2.5" />}
                     {displayState === 'RUNNING' && <Loader2 className="mr-0.5 inline h-2.5 w-2.5 animate-spin" />}
-                    {displayState}
+                    {isUnconfirmed && rec?.verificationStatus ? rec.verificationStatus.toUpperCase() : displayState}
                   </span>
                 </div>
               </div>

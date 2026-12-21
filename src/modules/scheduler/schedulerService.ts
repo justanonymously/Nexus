@@ -12,6 +12,7 @@ import {
   type NativeCommandName,
 } from '../native/nativeCommandLayer.ts';
 import { executeWithControlledRecovery } from '../nmai/errorRecovery.ts';
+import { recordExecutionFeedback } from '../nmai/adaptiveReliabilityEngine.ts';
 import { recordAuditLog } from '../safety/safetyGuardrails';
 
 const TASKS_STORAGE_KEY = 'nexus_scheduled_tasks_v1';
@@ -42,11 +43,12 @@ export function loadScheduledTasks(): ScheduledTask[] {
 
 export function saveScheduledTasks(tasks: ScheduledTask[]): void {
   activeTasks = tasks.slice(0, MAX_SAVED_TASKS);
-  if (!hasStorage()) return;
-  try {
-    window.localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(activeTasks));
-  } catch {
-    // Ignore storage quota errors
+  if (hasStorage()) {
+    try {
+      window.localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(activeTasks));
+    } catch {
+      // Ignore storage quota errors
+    }
   }
   notifyListeners();
 }
@@ -101,6 +103,14 @@ export function initSchedulerService(): void {
   startTicker();
 }
 
+export function stopSchedulerService(): void {
+  if (tickerInterval) {
+    clearInterval(tickerInterval);
+    tickerInterval = null;
+  }
+  initialized = false;
+}
+
 function startTicker(): void {
   if (tickerInterval) return;
   tickerInterval = setInterval(() => {
@@ -111,9 +121,13 @@ function startTicker(): void {
   }
 }
 
-function tickScheduler(): void {
+export function tickScheduler(): void {
+  // Always sync from storage in case tasks were updated externally
+  activeTasks = loadScheduledTasks();
   const now = Date.now();
   let updated = false;
+  const dueTaskIds: string[] = [];
+
   const nextTasks = activeTasks.map((task) => {
     if (task.status !== 'scheduled' && task.status !== 'countdown' && task.status !== 'waiting') {
       return task;
@@ -124,9 +138,9 @@ function tickScheduler(): void {
     const remainingSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
 
     if (remainingSeconds <= 0) {
-      // Time to execute! Trigger async execution
+      // Mark executing and queue execution AFTER state is persisted to avoid status read race
       updated = true;
-      executeDueTask(task.id);
+      dueTaskIds.push(task.id);
       return {
         ...task,
         status: 'executing' as SchedulerTaskState,
@@ -149,6 +163,10 @@ function tickScheduler(): void {
 
   if (updated) {
     saveScheduledTasks(nextTasks);
+  }
+
+  for (const taskId of dueTaskIds) {
+    void executeDueTask(taskId);
   }
 }
 
@@ -234,11 +252,12 @@ async function executeDueTask(taskId: string): Promise<void> {
 
   const reqId = `exec-${task.id}`;
   const startedMs = Date.now();
+  const canonicalActionId = task.canonicalActionId ?? task.nativeCommand;
 
   try {
     const recoveryResult = await executeWithControlledRecovery({
       safety: {
-        actionId: task.canonicalActionId ?? task.nativeCommand,
+        actionId: canonicalActionId,
         retryable: true,
         destructive: false,
         requiresApproval: task.approved,
@@ -270,8 +289,11 @@ async function executeDueTask(taskId: string): Promise<void> {
     const finalStatus: SchedulerTaskState = isVerified
       ? 'verified'
       : recoveryResult.ok
-      ? 'executed'
-      : 'failed';
+        ? recoveryResult.verificationStatus === 'unconfirmed'
+          ? 'unconfirmed'
+          : 'executed'
+        : 'failed';
+    const durationMs = Date.now() - startedMs;
 
     const updated = finishedTasks.map((t) => {
       if (t.id === taskId) {
@@ -283,7 +305,7 @@ async function executeDueTask(taskId: string): Promise<void> {
             verified: isVerified,
             verificationStatus: recoveryResult.verificationStatus,
             verificationEvidence: recoveryResult.value?.verificationEvidence,
-            durationMs: Date.now() - startedMs,
+            durationMs,
             error: recoveryResult.error,
             note: recoveryResult.value?.verificationReason ?? recoveryResult.value?.errorMessage ?? (isVerified ? 'Task verified successfully.' : 'Task executed.'),
           },
@@ -295,6 +317,26 @@ async function executeDueTask(taskId: string): Promise<void> {
 
     saveScheduledTasks(updated);
 
+    try {
+      recordExecutionFeedback({
+        requestId: reqId,
+        canonicalActionId,
+        rawCommand: task.rawPrompt,
+        sourceKind: 'scheduler',
+        stepId: task.id,
+        verificationStatus: recoveryResult.verificationStatus,
+        errorCode: recoveryResult.error?.errorCode,
+        recoveryAttempts: recoveryResult.retryInfo.attempts,
+        recoveryStrategies: recoveryResult.retryInfo.history
+          .map((h) => h.strategy)
+          .filter((s) => s !== 'none'),
+        evidence: recoveryResult.value?.verificationEvidence ?? undefined,
+        durationMs,
+      });
+    } catch {
+      // Non-fatal feedback error
+    }
+
     recordAuditLog({
       actionType: 'task-executed',
       title: `Executed Scheduled Task: ${task.actionTitle}`,
@@ -304,6 +346,7 @@ async function executeDueTask(taskId: string): Promise<void> {
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
+    const durationMs = Date.now() - startedMs;
     const finishedTasks = loadScheduledTasks();
     const updated = finishedTasks.map((t) => {
       if (t.id === taskId) {
@@ -314,7 +357,7 @@ async function executeDueTask(taskId: string): Promise<void> {
             ok: false,
             verified: false,
             verificationStatus: 'failed' as const,
-            durationMs: Date.now() - startedMs,
+            durationMs,
             note: `Execution exception: ${msg}`,
           },
           updatedAt: new Date().toISOString(),
@@ -323,5 +366,21 @@ async function executeDueTask(taskId: string): Promise<void> {
       return t;
     });
     saveScheduledTasks(updated);
+
+    try {
+      recordExecutionFeedback({
+        requestId: reqId,
+        canonicalActionId,
+        rawCommand: task.rawPrompt,
+        sourceKind: 'scheduler',
+        stepId: task.id,
+        verificationStatus: 'failed',
+        errorCode: 'EXECUTION_FAILED',
+        recoveryAttempts: 1,
+        durationMs,
+      });
+    } catch {
+      // Non-fatal feedback error
+    }
   }
 }

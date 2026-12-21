@@ -1424,6 +1424,9 @@ export async function acquireNativeExecutionLock(
 
   try {
     await Promise.race([prev, timeoutPromise]);
+  } catch (err) {
+    release();
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
   }

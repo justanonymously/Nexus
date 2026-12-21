@@ -31,14 +31,42 @@ jobs:
       - name: Run all unit test suites
         run: |
           set -euo pipefail
+          TSX_BIN="./node_modules/.bin/tsx"
+          if [ ! -x "$TSX_BIN" ]; then
+            echo "ERROR: Local tsx binary not found at $TSX_BIN"
+            exit 1
+          fi
+          TOTAL_START=$(date +%s)
+          FAILED_SUITE=""
+          COUNT=0
           for f in tests/*.test.ts; do
-            echo "=== Running $f ==="
+            COUNT=$((COUNT + 1))
+            echo "=== [$COUNT] Running $f ==="
             START_TIME=$(date +%s)
-            npx tsx "$f"
+            set +e
+            timeout 60 "$TSX_BIN" "$f"
+            STATUS=$?
+            set -e
             END_TIME=$(date +%s)
             DURATION=$((END_TIME - START_TIME))
+            if [ "$STATUS" -eq 124 ]; then
+              echo "::error file=$f::Test suite timed out after 60s ($f)"
+              FAILED_SUITE="$f (timeout after 60s)"
+              break
+            elif [ "$STATUS" -ne 0 ]; then
+              echo "::error file=$f::Test suite failed with exit code $STATUS after ${DURATION}s ($f)"
+              FAILED_SUITE="$f (exit $STATUS after ${DURATION}s)"
+              break
+            fi
             echo "=== Passed $f in ${DURATION}s ==="
           done
+          TOTAL_END=$(date +%s)
+          TOTAL_DURATION=$((TOTAL_END - TOTAL_START))
+          if [ -n "$FAILED_SUITE" ]; then
+            echo "UNIT TESTS FAILED: $FAILED_SUITE (total elapsed ${TOTAL_DURATION}s)"
+            exit 1
+          fi
+          echo "=== All $COUNT unit test suites passed in ${TOTAL_DURATION}s ==="
 
       - name: Build web bundle
         env:
@@ -117,24 +145,9 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Build Android Release APK
-        working-directory: android
-        env:
-          NEXUS_KEYSTORE_PASSWORD: ${{ secrets.NEXUS_KEYSTORE_PASSWORD }}
-          NEXUS_KEY_ALIAS: ${{ secrets.NEXUS_KEY_ALIAS }}
-          NEXUS_KEY_PASSWORD: ${{ secrets.NEXUS_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon --stacktrace
-
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: NEXUS-Android-Debug-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-      - name: Upload Release APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: NEXUS-Android-Release-APK
-          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

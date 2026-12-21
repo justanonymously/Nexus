@@ -13,6 +13,7 @@
  */
 
 import type { GeminiModelId, MemoryEntry } from '../../core/types';
+import type { VerificationOutcomeState } from '../nmai/verificationEngine';
 import { getDefaultPlannerContext } from '../planner/taskPlannerService';
 import type { PlannerContext, TaskToolId } from '../planner/taskPlannerTypes';
 import { evaluateToolAvailability, getToolDescriptor, isRegisteredTool } from '../planner/toolCatalog';
@@ -35,6 +36,10 @@ export interface WorkflowRunOptions {
   context?: Partial<PlannerContext>;
   preApprovedNodeIds?: string[];
   completedNodeIds?: string[];
+  /** Prior node IDs whose execution outcome is uncertain (never auto-repeated). */
+  priorUncertainNodeIds?: string[];
+  /** Node IDs explicitly approved by owner for retry despite prior uncertainty. */
+  allowRetryUncertainNodeIds?: string[];
   signal: AbortSignal;
   waitIfPaused: () => Promise<void>;
   isPaused: () => boolean;
@@ -49,7 +54,14 @@ export interface WorkflowRunOptions {
         node: WorkflowNode;
         blackboard: SharedTaskBlackboard;
         signal: AbortSignal;
-      }) => Promise<{ ok: boolean; verified: boolean; outputSummary: string; retryable?: boolean; errorCode?: string }>
+      }) => Promise<{
+        ok: boolean;
+        verified: boolean;
+        verificationStatus?: VerificationOutcomeState;
+        outputSummary: string;
+        retryable?: boolean;
+        errorCode?: string;
+      }>
     >
   >;
 }
@@ -58,6 +70,7 @@ export interface WorkflowRunOutcome {
   status: 'completed' | 'failed' | 'cancelled';
   nodeRecords: Record<string, WorkflowNodeExecutionRecord>;
   completedNodeIds: string[];
+  unconfirmedNodeIds: string[];
   checkpoints: WorkflowCheckpoint[];
   verificationPassed: boolean;
   verificationConfidence: number;
@@ -88,11 +101,16 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
   const plannerContext = getDefaultPlannerContext(options.context);
   const preApproved = new Set(options.preApprovedNodeIds ?? []);
   const priorDone = new Set(options.completedNodeIds ?? []);
+  const allowRetryUncertain = new Set(options.allowRetryUncertainNodeIds ?? []);
+  const priorUncertain = new Set(
+    (options.priorUncertainNodeIds ?? []).filter((id) => !allowRetryUncertain.has(id))
+  );
   const checkpoints: WorkflowCheckpoint[] = [];
 
   const nodeRecords: Record<string, WorkflowNodeExecutionRecord> = {};
   for (const node of workflow.nodes) {
     const alreadyDone = priorDone.has(node.id);
+    const blockedUncertain = !alreadyDone && priorUncertain.has(node.id);
     const toolReqApproval =
       node.requiredTool && isRegisteredTool(node.requiredTool)
         ? getToolDescriptor(node.requiredTool).requiresUserApproval
@@ -105,11 +123,21 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
       kind: node.kind,
       assignedRole: node.assignedRole,
       requiredTool: node.requiredTool,
-      status: alreadyDone ? 'SUCCESS' : 'PENDING',
+      status: alreadyDone ? 'SUCCESS' : blockedUncertain ? 'SKIPPED' : 'PENDING',
       attempts: 0,
       verified: alreadyDone,
+      verificationStatus: alreadyDone ? 'verified' : blockedUncertain ? 'unconfirmed' : undefined,
+      uncertainOutcome: blockedUncertain ? true : undefined,
       requiresApproval: Boolean(node.requiresApproval || toolReqApproval || sensitive),
-      outputSummary: alreadyDone ? 'Restored from checkpoint.' : undefined,
+      errorCode: blockedUncertain ? 'UNCERTAIN_PRIOR_OUTCOME' : undefined,
+      errorMessage: blockedUncertain
+        ? 'Blocked automatic retry: previous execution outcome is uncertain and requires owner confirmation.'
+        : undefined,
+      outputSummary: alreadyDone
+        ? 'Restored from checkpoint.'
+        : blockedUncertain
+          ? 'Skipped to avoid repeating an uncertain prior action.'
+          : undefined,
     };
   }
 
@@ -279,7 +307,15 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
       }
 
       rec.attempts = attempt;
-      let result: { ok: boolean; verified: boolean; outputSummary: string; retryable?: boolean; errorCode?: string; errorMessage?: string };
+      let result: {
+        ok: boolean;
+        verified: boolean;
+        verificationStatus?: VerificationOutcomeState;
+        outputSummary: string;
+        retryable?: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+      };
       try {
         if (customHandler) {
           let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -351,10 +387,34 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
         return;
       }
 
+      const reportedStatus = result.verificationStatus;
+      const isUncertainResult =
+        reportedStatus === 'dispatched' ||
+        reportedStatus === 'executed' ||
+        reportedStatus === 'unconfirmed';
+
+      if (isUncertainResult) {
+        // NEVER treat dispatched/executed/unconfirmed as verified success, and NEVER auto-repeat!
+        rec.status = 'FAILED';
+        rec.verified = false;
+        rec.verificationStatus = reportedStatus;
+        rec.uncertainOutcome = true;
+        rec.outputSummary = result.outputSummary;
+        rec.errorCode = result.errorCode ?? 'UNCONFIRMED_OUTCOME';
+        rec.errorMessage = `Outcome is ${reportedStatus} (not verified); halted without auto-retry.`;
+        rec.finishedAt = nowIso();
+        rec.durationMs = Date.now() - startedMs;
+        blackboard.issues.push(`${node.id}: ${rec.errorMessage}`);
+        options.onProgress({ ...nodeRecords });
+        return;
+      }
+
       const check = validateToolExecutionResult(result);
       if (check.valid) {
         rec.status = 'SUCCESS';
         rec.verified = true;
+        rec.verificationStatus = 'verified';
+        rec.uncertainOutcome = false;
         rec.outputSummary = result.outputSummary;
         rec.errorCode = undefined;
         rec.errorMessage = undefined;
@@ -370,6 +430,7 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
       const canRetry =
         (!retryPolicy.retryableOnly || Boolean(result.retryable)) &&
         attempt < maxAttempts &&
+        result.errorCode !== 'TIMEOUT' &&
         !signal.aborted;
       if (canRetry) {
         await sleepAbortable(retryPolicy.baseDelayMs * attempt, signal);
@@ -378,6 +439,8 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
 
       rec.status = 'FAILED';
       rec.verified = false;
+      rec.verificationStatus = result.errorCode === 'TIMEOUT' ? 'unconfirmed' : 'failed';
+      rec.uncertainOutcome = result.errorCode === 'TIMEOUT';
       rec.outputSummary = result.outputSummary;
       rec.errorCode = result.errorCode ?? 'NODE_FAILED';
       rec.errorMessage = check.reason || result.errorMessage || 'Node failed verification.';
@@ -414,6 +477,9 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
         status: 'cancelled',
         nodeRecords,
         completedNodeIds: Object.values(nodeRecords).filter((r) => r.status === 'SUCCESS').map((r) => r.nodeId),
+        unconfirmedNodeIds: Object.values(nodeRecords)
+          .filter((r) => r.uncertainOutcome || r.verificationStatus === 'dispatched' || r.verificationStatus === 'executed' || r.verificationStatus === 'unconfirmed')
+          .map((r) => r.nodeId),
         checkpoints,
         verificationPassed: false,
         verificationConfidence: 0,
@@ -480,6 +546,15 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
 
   const allRecords = Object.values(nodeRecords);
   const completedIds = allRecords.filter((r) => r.status === 'SUCCESS').map((r) => r.nodeId);
+  const unconfirmedNodeIds = allRecords
+    .filter(
+      (r) =>
+        r.uncertainOutcome ||
+        r.verificationStatus === 'dispatched' ||
+        r.verificationStatus === 'executed' ||
+        r.verificationStatus === 'unconfirmed'
+    )
+    .map((r) => r.nodeId);
   const failedNonRescued = allRecords.filter((r) => {
     if (r.status !== 'FAILED') return false;
     const recId = nodeMap.get(r.nodeId)?.recoveryNodeId;
@@ -489,6 +564,7 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
   const verificationNodes = allRecords.filter((r) => r.kind === 'verification');
   const verificationPassed =
     failedNonRescued.length === 0 &&
+    unconfirmedNodeIds.length === 0 &&
     completedIds.length > 0 &&
     (verificationNodes.length === 0 || verificationNodes.every((v) => v.status === 'SUCCESS' && v.verified));
 
@@ -496,15 +572,18 @@ export async function runWorkflowGraph(options: WorkflowRunOptions): Promise<Wor
   const confidence = Number(Math.min(0.96, completedIds.length / denom).toFixed(2));
 
   return {
-    status: failedNonRescued.length > 0 ? 'failed' : 'completed',
+    status: failedNonRescued.length > 0 || unconfirmedNodeIds.length > 0 ? 'failed' : 'completed',
     nodeRecords,
     completedNodeIds: completedIds,
+    unconfirmedNodeIds,
     checkpoints,
     verificationPassed,
     verificationConfidence: verificationPassed ? Math.max(0.85, confidence) : Math.min(0.45, confidence),
     errorSummary:
       failedNonRescued.length > 0
         ? failedNonRescued.map((f) => `${f.nodeId}: ${f.errorMessage ?? 'failed'}`).join('; ')
-        : undefined,
+        : unconfirmedNodeIds.length > 0
+          ? `Unconfirmed prior outcome on node(s): ${unconfirmedNodeIds.join(', ')}.`
+          : undefined,
   };
 }
