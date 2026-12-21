@@ -242,6 +242,10 @@ test('AbortSignal invokes cancelInference and streamLocalGemmaChat throws AbortE
 });
 
 test('validateHttpsDownloadUrl enforces HTTPS and rejects credentials', () => {
+  assert.equal(
+    LOCAL_GEMMA_DEFAULT_DOWNLOAD_URL,
+    'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/c6a1202a829ddd234650c1adaebfa7215c935c8b/gemma-4-E2B-it.litertlm'
+  );
   assert.equal(validateHttpsDownloadUrl('').valid, true);
   assert.equal(validateHttpsDownloadUrl(LOCAL_GEMMA_DEFAULT_DOWNLOAD_URL).valid, true);
   assert.equal(validateHttpsDownloadUrl('http://huggingface.co/model.litertlm').valid, false);
@@ -331,6 +335,20 @@ test('streamLocalGemmaChat never invokes fetch or cloud fallback on failure', as
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('official checksum matches updated SHA-256 and custom checksum marks status as unverified', () => {
+  assert.equal(
+    LOCAL_GEMMA_EXPECTED_SHA256,
+    '3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415'
+  );
+  const verifiedStatus = makeStatus({ sha256: LOCAL_GEMMA_EXPECTED_SHA256, checksumVerified: true, checksumStatus: 'verified_official' });
+  assert.equal(verifiedStatus.checksumVerified, true);
+  assert.equal(verifiedStatus.checksumStatus, 'verified_official');
+
+  const customStatus = makeStatus({ sha256: 'deadbeef00000000000000000000000000000000000000000000000000000000', checksumVerified: false, checksumStatus: 'custom_unverified' });
+  assert.equal(customStatus.checksumVerified, false);
+  assert.equal(customStatus.checksumStatus, 'custom_unverified');
 });
 
 test('loadSettings preserves gemma-4-e2b-it as selectedModel', () => {

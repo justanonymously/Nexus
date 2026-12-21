@@ -30,9 +30,9 @@ export const LOCAL_GEMMA_MODEL_ID: LocalGemmaModelId = 'gemma-4-e2b-it';
 export const LOCAL_GEMMA_MODEL_FILE_NAME = 'gemma-4-E2B-it.litertlm';
 export const LOCAL_GEMMA_EXPECTED_SIZE_BYTES = 2_588_147_712;
 export const LOCAL_GEMMA_EXPECTED_SHA256 =
-  '181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c';
+  '3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415';
 export const LOCAL_GEMMA_DEFAULT_DOWNLOAD_URL =
-  'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm';
+  'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/c6a1202a829ddd234650c1adaebfa7215c935c8b/gemma-4-E2B-it.litertlm';
 export const LOCAL_GEMMA_CONTEXT_WINDOW_TOKENS = 4096;
 export const LOCAL_GEMMA_RUNTIME_VERSION = '0.21.0';
 
