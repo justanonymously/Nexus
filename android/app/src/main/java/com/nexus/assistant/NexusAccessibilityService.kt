@@ -3,17 +3,21 @@ package com.nexus.assistant
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
+import kotlin.math.roundToInt
 
 class NexusAccessibilityService : AccessibilityService() {
 
@@ -1010,14 +1014,16 @@ class NexusAccessibilityService : AccessibilityService() {
                             var bitmap: Bitmap? = null
                             var scaled: Bitmap? = null
                             try {
-                                hardwareBuffer = screenshot.hardwareBuffer
+                                val hw = screenshot.hardwareBuffer
+                                hardwareBuffer = hw
                                 val colorSpace = screenshot.colorSpace
-                                bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
-                                if (bitmap == null) {
+                                val wrapped = Bitmap.wrapHardwareBuffer(hw, colorSpace)
+                                bitmap = wrapped
+                                if (wrapped == null) {
                                     onResult(JSONObject().put("ok", false).put("errorCode", "SCREENSHOT_FAILED").put("nativeErrorCode", "WRAP_NULL"))
                                     return
                                 }
-                                val swBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                val swBitmap = wrapped.copy(Bitmap.Config.ARGB_8888, false)
                                 if (swBitmap == null) {
                                     onResult(JSONObject().put("ok", false).put("errorCode", "SCREENSHOT_FAILED").put("nativeErrorCode", "COPY_NULL"))
                                     return
@@ -1032,19 +1038,20 @@ class NexusAccessibilityService : AccessibilityService() {
                                     origH
                                 }
 
-                                scaled = if (origW != targetW || origH != targetH) {
+                                val finalBitmap = if (origW != targetW || origH != targetH) {
                                     Bitmap.createScaledBitmap(swBitmap, targetW, targetH, true)
                                 } else {
                                     swBitmap
                                 }
+                                scaled = finalBitmap
 
-                                if (scaled !== swBitmap && swBitmap !== bitmap) {
+                                if (finalBitmap !== swBitmap) {
                                     swBitmap.recycle()
                                 }
 
                                 val stream = ByteArrayOutputStream()
                                 val q = quality.coerceIn(40, 85)
-                                scaled.compress(Bitmap.CompressFormat.JPEG, q, stream)
+                                finalBitmap.compress(Bitmap.CompressFormat.JPEG, q, stream)
                                 val bytes = stream.toByteArray()
                                 val base64Str = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
@@ -1054,8 +1061,8 @@ class NexusAccessibilityService : AccessibilityService() {
                                 val resObj = JSONObject().apply {
                                     put("ok", true)
                                     put("mimeType", "image/jpeg")
-                                    put("width", scaled.width)
-                                    put("height", scaled.height)
+                                    put("width", finalBitmap.width)
+                                    put("height", finalBitmap.height)
                                     put("packageName", pkgName)
                                     put("base64", base64Str)
                                     put("timestamp", System.currentTimeMillis())
