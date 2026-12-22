@@ -989,6 +989,65 @@ class NexusNativeBridge(
     }
 
     @JavascriptInterface
+    fun accessibilityLongPressAt(x: Float, y: Float, durationMs: Long): Boolean {
+        return NexusAccessibilityService.longPressAt(x, y, durationMs)
+    }
+
+    @JavascriptInterface
+    fun accessibilityClickViewId(viewId: String): Boolean {
+        return NexusAccessibilityService.clickElementById(viewId)
+    }
+
+    @JavascriptInterface
+    fun isCurrentScreenSensitive(): Boolean {
+        return NexusAccessibilityService.isCurrentScreenSensitive()
+    }
+
+    @JavascriptInterface
+    fun captureScreenSnapshotAsync(requestId: String, maxWidth: Int, quality: Int): Boolean {
+        val reqId = requestId.trim()
+        val running = NexusAccessibilityService.isRunning()
+        if (!running) return false
+
+        NexusAccessibilityService.captureScreenshotBase64(maxWidth, quality) { resultObj ->
+            resultObj.put("requestId", reqId)
+            eventEmitter?.invoke("screen_screenshot_result", resultObj.toString())
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun openPlayStoreApp(queryOrPackage: String): Boolean {
+        val q = queryOrPackage.trim()
+        if (q.isEmpty()) return false
+        val isPackage = q.matches(Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$"))
+        val uriStr = if (isPackage) {
+            val encodedPkg = URLEncoder.encode(q, "UTF-8")
+            "market://details?id=$encodedPkg"
+        } else {
+            val encodedQuery = URLEncoder.encode(q, "UTF-8")
+            "market://search?q=$encodedQuery&c=apps"
+        }
+        val fallbackUrl = if (isPackage) {
+            val encodedPkg = URLEncoder.encode(q, "UTF-8")
+            "https://play.google.com/store/apps/details?id=$encodedPkg"
+        } else {
+            val encodedQuery = URLEncoder.encode(q, "UTF-8")
+            "https://play.google.com/store/search?q=$encodedQuery&c=apps"
+        }
+
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            openUrl(fallbackUrl)
+        }
+    }
+
+    @JavascriptInterface
     fun searchWeb(query: String): Boolean {
         val q = query.trim()
         if (q.isEmpty()) return false

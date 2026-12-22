@@ -225,6 +225,14 @@ class NexusAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    private fun dispatchLongPress(x: Float, y: Float, durationMs: Long = 650L): Boolean {
+        val clamped = durationMs.coerceIn(400L, 2000L)
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, clamped)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
     private fun collectAllNodes(preferForeign: Boolean = true): List<AccessibilityNodeInfo> {
         val root = getBestActiveRoot(preferForeign) ?: return emptyList()
         val list = mutableListOf<AccessibilityNodeInfo>()
@@ -250,12 +258,16 @@ class NexusAccessibilityService : AccessibilityService() {
         outObj.put("screenHeight", dm.heightPixels)
         outObj.put("packageName", pkgName)
 
+        val sensitive = isSensitivePackage(pkgName)
+        var hasPasswordNode = false
+
         val nodesArr = JSONArray()
         val hashParts = mutableListOf(pkgName)
-        if (root != null) {
+        if (root != null && !sensitive) {
             val allNodes = collectAllNodes(preferForeign = true)
             var idx = 0
             for (node in allNodes) {
+                if (node.isPassword) hasPasswordNode = true
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 val isPwd = node.isPassword
@@ -299,8 +311,16 @@ class NexusAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        outObj.put("screenHash", hashParts.joinToString("|"))
-        outObj.put("nodes", nodesArr)
+
+        val isSensitive = sensitive || hasPasswordNode
+        outObj.put("sensitiveScreen", isSensitive)
+        if (isSensitive) {
+            outObj.put("blockedReason", "SENSITIVE_APP_BLOCKED")
+            outObj.put("nodes", JSONArray())
+        } else {
+            outObj.put("screenHash", hashParts.joinToString("|"))
+            outObj.put("nodes", nodesArr)
+        }
         return outObj.toString()
     }
 
@@ -930,6 +950,150 @@ class NexusAccessibilityService : AccessibilityService() {
             // Honest boolean return: true only when text readback actually verified.
             val service = instance ?: return false
             return service.findAndTypeTextDetailed(text, submit).optBoolean("verified", false)
+        }
+
+        fun isSensitivePackage(packageName: String): Boolean {
+            val pkg = packageName.trim().lowercase()
+            if (pkg.isEmpty()) return false
+            val sensitiveKeywords = listOf(
+                "paisa", "phonepe", "paytm", "npci", "upiapp", "dreamplug",
+                "freecharge", "mobikwik", "sbi", "icici", "hdfc", "axis",
+                "kotak", "paypal", "bitwarden", "onepassword", "keepass",
+                "authenticator2", "authy", "bank", "wallet", "finance", "pay"
+            )
+            return sensitiveKeywords.any { pkg.contains(it) }
+        }
+
+        fun isCurrentScreenSensitive(): Boolean {
+            val service = instance ?: return false
+            val root = service.getBestActiveRoot(preferForeign = true)
+            val pkg = root?.packageName?.toString().orEmpty()
+            if (isSensitivePackage(pkg)) return true
+            return try {
+                service.collectAllNodes().any { it.isPassword }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun longPressAt(x: Float, y: Float, durationMs: Long = 650L): Boolean {
+            val service = instance ?: return false
+            return service.dispatchLongPress(x, y, durationMs)
+        }
+
+        fun captureScreenshotBase64(
+            maxWidth: Int = 720,
+            quality: Int = 65,
+            onResult: (JSONObject) -> Unit
+        ) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                onResult(JSONObject().put("ok", false).put("errorCode", "UNSUPPORTED_API"))
+                return
+            }
+            if (isCurrentScreenSensitive()) {
+                onResult(JSONObject().put("ok", false).put("errorCode", "SENSITIVE_SCREEN_BLOCKED"))
+                return
+            }
+            val service = instance
+            if (service == null) {
+                onResult(JSONObject().put("ok", false).put("errorCode", "SERVICE_OFF"))
+                return
+            }
+
+            try {
+                service.takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    service.mainExecutor,
+                    object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                            var hardwareBuffer: android.hardware.HardwareBuffer? = null
+                            var bitmap: Bitmap? = null
+                            var scaled: Bitmap? = null
+                            try {
+                                hardwareBuffer = screenshot.hardwareBuffer
+                                val colorSpace = screenshot.colorSpace
+                                bitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
+                                if (bitmap == null) {
+                                    onResult(JSONObject().put("ok", false).put("errorCode", "SCREENSHOT_FAILED").put("nativeErrorCode", "WRAP_NULL"))
+                                    return
+                                }
+                                val swBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                if (swBitmap == null) {
+                                    onResult(JSONObject().put("ok", false).put("errorCode", "SCREENSHOT_FAILED").put("nativeErrorCode", "COPY_NULL"))
+                                    return
+                                }
+
+                                val origW = swBitmap.width
+                                val origH = swBitmap.height
+                                val targetW = maxWidth.coerceIn(320, 1280)
+                                val targetH = if (origW > targetW) {
+                                    ((targetW.toFloat() / origW.toFloat()) * origH).roundToInt()
+                                } else {
+                                    origH
+                                }
+
+                                scaled = if (origW != targetW || origH != targetH) {
+                                    Bitmap.createScaledBitmap(swBitmap, targetW, targetH, true)
+                                } else {
+                                    swBitmap
+                                }
+
+                                if (scaled !== swBitmap && swBitmap !== bitmap) {
+                                    swBitmap.recycle()
+                                }
+
+                                val stream = ByteArrayOutputStream()
+                                val q = quality.coerceIn(40, 85)
+                                scaled.compress(Bitmap.CompressFormat.JPEG, q, stream)
+                                val bytes = stream.toByteArray()
+                                val base64Str = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+                                val root = service.getBestActiveRoot(preferForeign = true)
+                                val pkgName = root?.packageName?.toString().orEmpty()
+
+                                val resObj = JSONObject().apply {
+                                    put("ok", true)
+                                    put("mimeType", "image/jpeg")
+                                    put("width", scaled.width)
+                                    put("height", scaled.height)
+                                    put("packageName", pkgName)
+                                    put("base64", base64Str)
+                                    put("timestamp", System.currentTimeMillis())
+                                }
+                                onResult(resObj)
+                            } catch (e: Throwable) {
+                                onResult(JSONObject().put("ok", false).put("errorCode", "SCREENSHOT_FAILED").put("nativeErrorCode", e.message ?: "UNKNOWN"))
+                            } finally {
+                                try {
+                                    hardwareBuffer?.close()
+                                } catch (_: Exception) {}
+                                try {
+                                    bitmap?.recycle()
+                                } catch (_: Exception) {}
+                                try {
+                                    scaled?.recycle()
+                                } catch (_: Exception) {}
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            onResult(
+                                JSONObject()
+                                    .put("ok", false)
+                                    .put("errorCode", "SCREENSHOT_FAILED")
+                                    .put("nativeErrorCode", errorCode)
+                            )
+                        }
+                    }
+                )
+            } catch (e: Throwable) {
+                onResult(
+                    JSONObject()
+                        .put("ok", false)
+                        .put("errorCode", "SCREENSHOT_FAILED")
+                        .put("nativeErrorCode", e.message ?: "EXCEPTION")
+                )
+            }
         }
 
         fun scheduleYouTubeAutoPlay() {
