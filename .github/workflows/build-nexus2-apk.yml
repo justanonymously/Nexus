@@ -1,0 +1,82 @@
+name: Build NEXUS 2 Android APK (Phase 1)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'nexus2-android/**'
+      - '.github/workflows/build-nexus2-apk.yml'
+  workflow_dispatch:
+
+jobs:
+  test-and-build-nexus2:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        id: setup-java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configure Android SDK (API 37) and licenses
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK root not found at $SDK_ROOT"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_ROOT" > nexus2-android/local.properties
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
+          fi
+
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37" "build-tools;36.0.0" || true
+          fi
+
+      - name: Setup Gradle 9.5.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.1'
+
+      - name: Run unit tests & build Debug APK
+        working-directory: nexus2-android
+        env:
+          JAVA_HOME: ${{ steps.setup-java.outputs.path }}
+        run: |
+          export PATH="$JAVA_HOME/bin:$PATH"
+          gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace \
+            -Dorg.gradle.java.home="$JAVA_HOME" \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME
+
+      - name: Upload NEXUS 2 Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXUS2-Android-Debug-APK
+          path: nexus2-android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXUS2-Unit-Test-Report
+          path: nexus2-android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore

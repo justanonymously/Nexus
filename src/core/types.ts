@@ -31,6 +31,8 @@ export type AccentPresetId = 'cyan-arc' | 'electric-blue' | 'ice-cobalt' | 'gray
 export type AnimationIntensity = 'low' | 'balanced' | 'high';
 export type ThemeMode = 'dark' | 'amoled' | 'light' | 'system';
 export type OrbShapePreset = 'sphere' | 'ring' | 'hex' | 'pulse';
+export type CoreAppearanceId = 'default' | 'reactive-3d';
+export type CoreRenderQuality = 'auto' | 'low' | 'balanced' | 'high';
 export type CustomizationPresetId = 'jarvis' | 'minimal' | 'cyberpunk' | 'amoled' | 'professional' | 'custom';
 export type PersonalityTone = 'jarvis' | 'analytical' | 'concise' | 'warm' | 'witty';
 export type ResponseVerbosity = 'short' | 'balanced' | 'detailed';
@@ -72,6 +74,8 @@ export interface NexusSettings {
   borderOpacity: number; // 0.04 to 0.35
   glowIntensity: number; // 0 to 1.6
   orbShape: OrbShapePreset;
+  coreAppearance?: CoreAppearanceId;
+  coreQuality?: CoreRenderQuality;
   orbSizeScale: number; // 0.75 to 1.25
   orbSpeedScale: number; // 0.4 to 1.8
   reducedMotion: boolean;

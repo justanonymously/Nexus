@@ -1,0 +1,311 @@
+{
+  "entities": {
+    "DevProjectMeta": {
+      "title": "DevProjectMeta",
+      "description": "User-scoped NEXUS Developer Mode project metadata, update-continuity version tracking, and cloud sync state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this record.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "appVersion": {
+          "type": "string",
+          "description": "Current NEXUS application version string.",
+          "maxLength": 64
+        },
+        "schemaVersion": {
+          "type": "number",
+          "description": "Developer continuity data schema version."
+        },
+        "currentStage": {
+          "type": "string",
+          "description": "Active NEXUS development stage label.",
+          "maxLength": 120
+        },
+        "stableRevisionId": {
+          "type": "string",
+          "description": "Last verified stable revision identifier.",
+          "maxLength": 128
+        },
+        "latestRevisionId": {
+          "type": "string",
+          "description": "Most recent local or cloud revision identifier.",
+          "maxLength": 128
+        },
+        "buildStatus": {
+          "type": "string",
+          "enum": ["passing", "failing", "blocked", "unknown"],
+          "description": "Latest recorded build status."
+        },
+        "developerModeEnabled": {
+          "type": "boolean",
+          "description": "Whether Developer Mode is explicitly enabled."
+        },
+        "autoSyncOnCheckpoint": {
+          "type": "boolean",
+          "description": "Automatically sync cloud backup on checkpoint creation."
+        },
+        "autoBackupBeforeChanges": {
+          "type": "boolean",
+          "description": "Automatically capture checkpoint before significant changes."
+        },
+        "lastBackupAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastSyncAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "checksum": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "architectureSummary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "appVersion",
+        "schemaVersion",
+        "currentStage",
+        "stableRevisionId",
+        "latestRevisionId",
+        "buildStatus",
+        "developerModeEnabled",
+        "autoSyncOnCheckpoint",
+        "autoBackupBeforeChanges",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DevTask": {
+      "title": "DevTask",
+      "description": "Persistent development instruction, architecture analysis plan, approval state, and verification record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "track": {
+          "type": "string",
+          "enum": ["memory", "personality", "workflow", "source-code", "apk-build", "core", "security", "docs"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["planned", "awaiting_approval", "approved", "executing", "completed", "failed", "rejected", "blocked"]
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "restricted"]
+        },
+        "scopeEstimate": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "affectedFiles": {
+          "type": "array",
+          "description": "Bounded list of affected repository file paths."
+        },
+        "verificationSteps": {
+          "type": "array",
+          "description": "Bounded list of verification steps."
+        },
+        "risks": {
+          "type": "array",
+          "description": "Bounded list of identified risks."
+        },
+        "revisionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "approvedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "errorNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "prompt",
+        "track",
+        "status",
+        "riskLevel",
+        "summary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DevCheckpoint": {
+      "title": "DevCheckpoint",
+      "description": "Recoverable project and preference checkpoint for cloud continuity and post-update restoration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "reason": {
+          "type": "string",
+          "enum": ["manual", "pre-change", "pre-update", "post-build", "milestone", "rollback-safety"]
+        },
+        "appVersion": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "schemaVersion": {
+          "type": "number"
+        },
+        "revisionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "checksum": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "buildStatus": {
+          "type": "string",
+          "enum": ["passing", "failing", "blocked", "unknown"]
+        },
+        "testsSummary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "modifiedFiles": {
+          "type": "array",
+          "description": "Bounded list of modified file paths."
+        },
+        "preferencesSnapshot": {
+          "type": "object",
+          "description": "Compatible user preferences including Core appearance and theme settings."
+        },
+        "devConfigSnapshot": {
+          "type": "object",
+          "description": "Developer Mode configuration flags."
+        },
+        "progressSummary": {
+          "type": "object",
+          "description": "Compact counts and pending task IDs for update reconstruction."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "reason",
+        "appVersion",
+        "schemaVersion",
+        "revisionId",
+        "checksum",
+        "buildStatus",
+        "createdAt"
+      ]
+    },
+    "DevAuditLog": {
+      "title": "DevAuditLog",
+      "description": "Append-only security and action audit record for Developer Mode operations.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["info", "warn", "critical"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "targetRef": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "object"
+        }
+      },
+      "required": ["ownerId", "action", "severity", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/devProfile/{profileId}": {
+      "schema": { "$ref": "#/entities/DevProjectMeta" },
+      "description": "Private user-owned Developer Mode project metadata and sync state."
+    },
+    "/users/{userId}/devTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/DevTask" },
+      "description": "Private user-owned development prompt and plan history."
+    },
+    "/users/{userId}/devCheckpoints/{checkpointId}": {
+      "schema": { "$ref": "#/entities/DevCheckpoint" },
+      "description": "Private user-owned cloud backup checkpoints for restart and post-update restoration."
+    },
+    "/users/{userId}/devAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/DevAuditLog" },
+      "description": "Private append-only audit log for Developer Mode actions."
+    }
+  }
+}

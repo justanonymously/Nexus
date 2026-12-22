@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Shield,
   ShieldAlert,
+  Terminal,
   Trash2,
   Wifi,
   WifiOff,
@@ -54,6 +55,7 @@ import type {
   VoiceProfilePreset,
 } from '../core/types';
 import { LocalGemmaPanel } from './LocalGemmaPanel';
+import { CoreSelector } from './core/CoreSelector';
 import {
   clearAuditLogs,
   hasStoredAppLockPin,
@@ -93,6 +95,7 @@ interface SettingsViewProps {
   onNavigateToConsole: () => void;
   onOpenStudio?: () => void;
   onOpenControlHub?: () => void;
+  onOpenDeveloperMode?: () => void;
   onRefreshServer?: () => void;
   onRefreshPermissions?: () => void;
 }
@@ -134,6 +137,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onNavigateToConsole,
   onOpenStudio,
   onOpenControlHub,
+  onOpenDeveloperMode,
   onRefreshServer,
   onRefreshPermissions,
 }) => {
@@ -355,8 +359,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* NEXUS 2.0 LAUNCHERS */}
-      {(onOpenStudio || onOpenControlHub) && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      {(onOpenStudio || onOpenControlHub || onOpenDeveloperMode) && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {onOpenStudio && (
             <button
               type="button"
@@ -383,6 +387,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <Cpu className="h-5 w-5 shrink-0 text-[#FF9F1C]" />
             </button>
           )}
+          {onOpenDeveloperMode && (
+            <button
+              type="button"
+              onClick={onOpenDeveloperMode}
+              className="nexus-panel-interactive flex items-center justify-between gap-3 rounded-[24px] p-4 text-left"
+            >
+              <div>
+                <p className="font-display text-sm font-bold text-white">Developer Mode</p>
+                <p className="text-[11px] text-[#8995A3]">Cloud continuity, checkpoints & planning</p>
+              </div>
+              <Terminal className="h-5 w-5 shrink-0 text-[#19E6D4]" />
+            </button>
+          )}
         </div>
       )}
 
@@ -391,6 +408,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="flex items-center gap-2.5">
           <Palette className="h-4 w-4 text-[#19E6D4]" />
           <h3 className="font-display text-sm font-bold text-white">Appearance</h3>
+        </div>
+
+        {/* Customisation -> AI Core Appearance */}
+        <div className="border-b border-white/10 pb-4">
+          <CoreSelector
+            selected={settings.coreAppearance}
+            quality={settings.coreQuality}
+            reducedMotion={settings.reducedMotion}
+            onSelect={(id) => onUpdateSettings({ coreAppearance: id })}
+            onSelectQuality={(q) => onUpdateSettings({ coreQuality: q })}
+            onRestoreDefault={() =>
+              onUpdateSettings({ coreAppearance: 'default', coreQuality: 'auto' })
+            }
+          />
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

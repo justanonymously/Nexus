@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NEXUS 2</string>
+    <string name="emergency_stop_channel_name">NEXUS 2 Emergency Stop</string>
+    <string name="emergency_stop_channel_desc">Persistent emergency stop control for active NEXUS 2 operations</string>
+    <string name="overlay_channel_name">NEXUS 2 Floating HUD</string>
+    <string name="overlay_channel_desc">Keeps the floating emergency STOP button active above other apps</string>
+    <string name="voice_channel_name">NEXUS 2 Voice Session</string>
+    <string name="voice_channel_desc">Visible indicator while user-started voice listening is active</string>
+    <string name="reminders_channel_name">NEXUS 2 Reminders &amp; Alerts</string>
+    <string name="reminders_channel_desc">Local reminders, routines, and security watchdog alerts</string>
+    <string name="notification_listener_label">NEXUS 2 Notification Guard</string>
+    <string name="accessibility_service_description">Allows NEXUS 2 to read visible screen elements, perform user-approved taps/swipes/typing, and capture API 30+ screenshots. Automatically blocks NEXUS 2 own windows, password fields, banking, UPI, and authenticator apps.</string>
+</resources>

@@ -25,6 +25,7 @@ export interface ModelRoutingBarProps {
   lastDecision: HybridRoutingDecision | null;
   onChangeMode: (mode: HybridRoutingMode) => void;
   onTogglePrivate: () => void;
+  onToggleCloudHistory?: () => void;
   onOpenSettings?: () => void;
 }
 
@@ -93,6 +94,7 @@ export const ModelRoutingBar: React.FC<ModelRoutingBarProps> = ({
   lastDecision,
   onChangeMode,
   onTogglePrivate,
+  onToggleCloudHistory,
   onOpenSettings,
 }) => {
   const localBadge = getLocalStatusLabel(localStatus);
@@ -222,12 +224,41 @@ export const ModelRoutingBar: React.FC<ModelRoutingBarProps> = ({
         </p>
 
         <div className="flex shrink-0 items-center gap-2 text-[10px] text-slate-400">
-          {!allowCloudHistoryUpload && (
-            <span className="inline-flex items-center gap-1 text-emerald-300/90">
-              <ShieldCheck className="h-3 w-3" />
-              History local-only
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={onToggleCloudHistory}
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition cursor-pointer ${
+              privateConversation
+                ? 'border border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
+                : allowCloudHistoryUpload
+                  ? 'border border-teal-400/30 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20'
+                  : 'border border-amber-400/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+            }`}
+            title={
+              privateConversation
+                ? 'Private mode active: prompt history stays local-only.'
+                : allowCloudHistoryUpload
+                  ? 'Context memory active: sends up to 16 recent conversation turns to Cloud Gemini for conversational continuity. Click to disable.'
+                  : 'Stateless mode active: each turn is evaluated in isolation. Tap to enable context memory (remember previous turns).'
+            }
+          >
+            {privateConversation ? (
+              <>
+                <ShieldCheck className="h-3 w-3" />
+                <span>Private · Local only</span>
+              </>
+            ) : allowCloudHistoryUpload ? (
+              <>
+                <Sparkles className="h-3 w-3" />
+                <span>Continuing chat (last 16 turns)</span>
+              </>
+            ) : (
+              <>
+                <ShieldAlert className="h-3 w-3" />
+                <span>Stateless · Tap to remember previous turns</span>
+              </>
+            )}
+          </button>
           {!shareMemoryWithAI && (
             <span className="inline-flex items-center gap-1 text-slate-300">
               <ShieldCheck className="h-3 w-3" />

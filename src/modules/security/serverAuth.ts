@@ -84,7 +84,9 @@ export function isAllowedCorsOrigin(
   }
 
   if (isLocalDevOrigin(normalizedOrigin)) {
-    return true;
+    if (!options?.isProduction || process.env.ALLOW_LOCALHOST_CORS === 'true') {
+      return true;
+    }
   }
 
   if (!options?.isProduction && normalizedOrigin === 'capacitor://localhost') {

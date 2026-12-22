@@ -202,10 +202,12 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<AssistantState>(state);
+  const orbShapeRef = useRef<NonNullable<NexusSettings['orbShape']>>(orbShape);
   const voicePropRef = useRef<number>(voiceLevel);
   const speedScaleRef = useRef<number>(speedScale);
   const redrawRef = useRef<(() => void) | null>(null);
   stateRef.current = state;
+  orbShapeRef.current = orbShape;
   voicePropRef.current = voiceLevel;
   speedScaleRef.current = speedScale;
 
@@ -346,8 +348,49 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
             ? 0.25
             : 0.56 + curVoice * 0.35;
 
+      const activeShape = orbShapeRef.current;
+
+      // Extra ambient pulse rings rendered on canvas for 'pulse' mode synced with dots
+      const pulsePhaseBase = simTime * 0.42;
+      if (activeShape === 'pulse') {
+        for (let k = 0; k < 3; k++) {
+          const wavePhase = (pulsePhaseBase + k / 3) % 1;
+          const waveR = R * (0.24 + wavePhase * 1.12);
+          const waveAlpha = (1 - wavePhase) * (0.34 + curVoice * 0.3);
+          ctx.beginPath();
+          ctx.arc(cx, cy, waveR, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(${k % 2 === 0 ? rMain : rSec}, ${k % 2 === 0 ? gMain : gSec}, ${k % 2 === 0 ? bMain : bSec}, ${Math.max(0.02, waveAlpha).toFixed(3)})`;
+          ctx.lineWidth = Math.max(1, (2.2 - wavePhase * 1.4) * scaleNorm);
+          ctx.stroke();
+        }
+      }
+
+      // Faint guiding hex wireframe inside canvas for crisp dot alignment in 'hex' mode
+      const hexRot = simTime * 0.16;
+      if (activeShape === 'hex') {
+        const hexRadii = [R * 1.1, R * 0.72, R * 0.38];
+        for (let s = 0; s < hexRadii.length; s++) {
+          const hr = hexRadii[s];
+          const rotOffset = s === 1 ? -hexRot : hexRot;
+          ctx.beginPath();
+          for (let v = 0; v < 6; v++) {
+            const a = -Math.PI / 2 + (v / 6) * Math.PI * 2 + rotOffset;
+            const hx = cx + Math.cos(a) * hr;
+            const hy = cy + Math.sin(a) * hr;
+            if (v === 0) ctx.moveTo(hx, hy);
+            else ctx.lineTo(hx, hy);
+          }
+          ctx.closePath();
+          ctx.strokeStyle = `rgba(${s % 2 === 0 ? rMain : rSec}, ${s % 2 === 0 ? gMain : gSec}, ${s % 2 === 0 ? bMain : bSec}, ${(0.18 + curVoice * 0.14).toFixed(3)})`;
+          ctx.lineWidth = Math.max(0.8, (1.4 - s * 0.25) * scaleNorm);
+          ctx.stroke();
+        }
+      }
+
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
+
+      const totalCount = particles.length || 1;
 
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
@@ -366,33 +409,111 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
               0.12
             : 0;
 
-        const rLocal =
-          R *
-          (p.radiusScale +
-            organicWave * waveAmp +
-            speechSpike +
-            (p.isCorona ? curVoice * 0.09 : 0));
+        let px = 0;
+        let py = 0;
+        let pz = 0;
+        let z2 = 0;
+        let shapeAlphaBoost = 1;
+        let shapeUseSec = p.isCorona || organicWave > 0.32;
 
-        const x1 = p.nx * cosY - p.nz * sinY;
-        const z1 = p.nx * sinY + p.nz * cosY;
-        const y2 = p.ny * cosX - z1 * sinX;
-        const z2 = p.ny * sinX + z1 * cosX;
+        if (activeShape === 'ring') {
+          // Crisp XY-plane circular torus ring wrapping cleanly around the hollow center aperture
+          const u = (i / totalCount) * Math.PI * 2;
+          const layer = i % 3;
+          const spin = simTime * (layer === 1 ? -0.58 : 0.42);
+          const angle = u + spin;
+          const radialSpread = ((p.seed * 0.6180339887) % 1) - 0.5;
+          const ringBase = layer === 0 ? 0.98 : layer === 1 ? 0.76 : 1.15;
+          const thickness = layer === 1 ? 0.1 : 0.14;
+          const ripple = Math.sin(angle * 8 + phaseB * 1.4) * (0.03 + curVoice * 0.07);
+          const rRing = R * (ringBase + radialSpread * thickness + ripple);
+          px = Math.cos(angle) * rRing;
+          py = Math.sin(angle) * rRing;
+          pz = Math.sin(angle * 3 - simTime * 1.2 + p.seed) * R * 0.14;
+          z2 = Math.max(-1, Math.min(1, pz / Math.max(1, R)));
+          shapeAlphaBoost = layer === 1 ? 1.12 : 1.02;
+          shapeUseSec = layer === 1 || Math.abs(Math.sin(angle * 4)) > 0.86;
+        } else if (activeShape === 'hex') {
+          // Snap dots precisely onto 3 nested rotating regular hexagon shells matching the SVG hex frame
+          const shell = i % 3; // 0 = outer, 1 = mid, 2 = inner
+          const edgeFloat = ((i / totalCount) * 6 + p.seed * 0.015) % 6;
+          const edgeIdx = Math.floor(edgeFloat);
+          const tEdge = edgeFloat - edgeIdx;
+          const rotOffset = shell === 1 ? -hexRot : hexRot;
+          const a0 = -Math.PI / 2 + (edgeIdx / 6) * Math.PI * 2 + rotOffset;
+          const a1 = -Math.PI / 2 + (((edgeIdx + 1) % 6) / 6) * Math.PI * 2 + rotOffset;
+          const shellR = shell === 0 ? 1.1 : shell === 1 ? 0.72 : 0.38;
+          const jitter = (((p.seed * 1.37) % 1) - 0.5) * (shell === 0 ? 0.065 : 0.05);
+          const ex = Math.cos(a0) * (1 - tEdge) + Math.cos(a1) * tEdge;
+          const ey = Math.sin(a0) * (1 - tEdge) + Math.sin(a1) * tEdge;
+          const pulseScale = 1 + Math.sin(phaseA + edgeIdx * 1.047) * (0.02 + curVoice * 0.06);
+          const rHex = R * (shellR + jitter) * pulseScale;
+          px = ex * rHex;
+          py = ey * rHex;
+          pz = Math.cos(edgeFloat * Math.PI + simTime + shell) * R * 0.1;
+          z2 = Math.max(-1, Math.min(1, pz / Math.max(1, R)));
+          shapeAlphaBoost = shell === 0 ? 1.18 : shell === 1 ? 0.96 : 0.88;
+          shapeUseSec = shell === 1 || Math.min(tEdge, 1 - tEdge) < 0.07;
+        } else if (activeShape === 'pulse') {
+          // 3 distinct concentric expanding sonar rings + radial heartbeat spikes
+          const ringIdx = i % 4;
+          const u = (i / totalCount) * Math.PI * 2;
+          if (ringIdx === 3) {
+            // Compact breathing energy core dot cluster at center
+            const coreR = R * (0.06 + (p.seed % 1) * 0.18) * (1 + Math.sin(phaseC * 2.1) * 0.12 + curVoice * 0.3);
+            const ca = u + simTime * 0.9;
+            px = Math.cos(ca) * coreR;
+            py = Math.sin(ca) * coreR;
+            pz = Math.sin(ca * 2 + phaseA) * R * 0.08;
+            z2 = 0.6;
+            shapeAlphaBoost = 1.25;
+            shapeUseSec = false;
+          } else {
+            const wavePhase = (pulsePhaseBase + ringIdx / 3) % 1;
+            const eqSpike =
+              Math.sin(u * 12 + phaseC * 1.6) * (0.03 + curVoice * 0.11) +
+              (((p.seed * 0.91) % 1) - 0.5) * 0.04;
+            const rWave = R * (0.24 + wavePhase * 1.12 + eqSpike);
+            const spinA = u + (ringIdx % 2 === 0 ? simTime * 0.2 : -simTime * 0.28);
+            px = Math.cos(spinA) * rWave;
+            py = Math.sin(spinA) * rWave;
+            pz = (1 - wavePhase) * R * 0.12;
+            z2 = 0.2 + (1 - wavePhase) * 0.5;
+            // Fade dots cleanly in sync with expanding sonar wave ring
+            shapeAlphaBoost = Math.max(0.18, (1 - wavePhase) * 1.45);
+            shapeUseSec = ringIdx === 1;
+          }
+        } else {
+          // Default 'sphere' mode — exact original 3D particle orb
+          const rLocal =
+            R *
+            (p.radiusScale +
+              organicWave * waveAmp +
+              speechSpike +
+              (p.isCorona ? curVoice * 0.09 : 0));
 
-        const px = x1 * rLocal;
-        const py = y2 * rLocal;
-        const pz = z2 * rLocal;
+          const x1 = p.nx * cosY - p.nz * sinY;
+          const z1 = p.nx * sinY + p.nz * cosY;
+          const y2 = p.ny * cosX - z1 * sinX;
+          z2 = p.ny * sinX + z1 * cosX;
+
+          px = x1 * rLocal;
+          py = y2 * rLocal;
+          pz = z2 * rLocal;
+        }
 
         const persp = fov / (fov - pz);
         const sx = cx + px * persp;
         const sy = cy + py * persp;
 
         const frontFactor = (z2 + 1) * 0.5;
-        const rimFactor = Math.pow(1 - Math.abs(z2), 1.65);
+        const rimFactor = Math.pow(Math.max(0, 1 - Math.abs(z2)), 1.65);
         const ridgeCrest = Math.max(0, organicWave + 0.25);
 
         let alpha =
           (0.11 + frontFactor * 0.35 + rimFactor * 0.62 + ridgeCrest * 0.24) *
-          (p.isCorona ? 0.62 + curVoice * 0.35 : 0.94);
+          (p.isCorona ? 0.62 + curVoice * 0.35 : 0.94) *
+          shapeAlphaBoost;
         if (curVoice > 0.04) alpha *= 0.88 + curVoice * 0.36;
         alpha = Math.min(0.98, Math.max(0.06, alpha));
 
@@ -403,10 +524,9 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
           (0.75 + rimFactor * 0.36 + curVoice * 0.28);
 
         const shimmer = Math.min(1, accentWeight * (0.35 + rimFactor * 0.65 + ridgeCrest * 0.45));
-        const useSec = p.isCorona || organicWave > 0.32;
-        const tR = useSec ? rSec : rMain;
-        const tG = useSec ? gSec : gMain;
-        const tB = useSec ? bSec : bMain;
+        const tR = shapeUseSec ? rSec : rMain;
+        const tG = shapeUseSec ? gSec : gMain;
+        const tB = shapeUseSec ? bSec : bMain;
 
         const cr = Math.round(240 + (tR - 240) * shimmer);
         const cg = Math.round(246 + (tG - 246) * shimmer);
@@ -439,7 +559,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
     };
   }, [density]);
 
-  // Ensure reduced-motion mode still updates canvas colors immediately when state changes
+  // Ensure reduced-motion mode still updates canvas immediately when state or orbShape changes
   useEffect(() => {
     const reduced =
       document.documentElement.classList.contains('reduced-motion') ||
@@ -447,7 +567,7 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
     if (reduced && redrawRef.current) {
       redrawRef.current();
     }
-  }, [state]);
+  }, [state, orbShape]);
 
   return (
     <section
@@ -482,77 +602,261 @@ export const NexusCoreOrb: React.FC<NexusCoreOrbProps> = ({
           className="relative flex aspect-square w-full max-w-[272px] items-center justify-center transition-transform duration-150 sm:max-w-[296px]"
           style={{ transform: `scale(${ringScale})` }}
         >
-          {/* SVG Animated Telemetry Rings */}
+          {/* SVG Animated Telemetry Frame (adapts to orbShape: sphere | ring | hex | pulse) */}
           <svg
             className="nexus-orb-rings pointer-events-none absolute inset-0 h-full w-full"
             viewBox="0 0 320 320"
             aria-hidden="true"
           >
-            {/* Outer subtle static ring */}
-            <circle
-              cx="160"
-              cy="160"
-              r="152"
-              fill="none"
-              stroke="rgba(255,255,255,0.06)"
-              strokeWidth="1"
-            />
-            {/* Slow rotating dashed Teal ring */}
-            <circle
-              cx="160"
-              cy="160"
-              r="142"
-              fill="none"
-              stroke={meta.ringColor}
-              strokeWidth="2"
-              strokeOpacity="0.65"
-              strokeDasharray="48 16 12 16"
-              strokeLinecap="round"
-              className="origin-center animate-[spin_22s_linear_infinite]"
-            />
-            {/* Counter-rotating Orange accent arc ring */}
-            <circle
-              cx="160"
-              cy="160"
-              r="130"
-              fill="none"
-              stroke={meta.accentRingColor}
-              strokeWidth="1.5"
-              strokeOpacity="0.5"
-              strokeDasharray="24 44 64 52"
-              strokeLinecap="round"
-              className="origin-center animate-[spin_16s_linear_infinite_reverse]"
-            />
-            {/* Inner subtle tick ring */}
-            <circle
-              cx="160"
-              cy="160"
-              r="118"
-              fill="none"
-              stroke={meta.ringColor}
-              strokeWidth="1"
-              strokeOpacity={isActivePulse ? '0.55' : '0.22'}
-              strokeDasharray="2 8"
-            />
+            {orbShape === 'hex' && (
+              <>
+                <polygon
+                  points="160,12 288,86 288,234 160,308 32,234 32,86"
+                  fill="none"
+                  stroke="rgba(255,255,255,0.09)"
+                  strokeWidth="1.5"
+                />
+                <polygon
+                  points="160,24 278,92 278,228 160,296 42,228 42,92"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="2.5"
+                  strokeOpacity="0.85"
+                  strokeLinejoin="round"
+                  strokeDasharray="64 14 28 14"
+                  className="origin-center animate-[spin_28s_linear_infinite]"
+                />
+                <polygon
+                  points="160,44 260,102 260,218 160,276 60,218 60,102"
+                  fill="none"
+                  stroke={meta.accentRingColor}
+                  strokeWidth="1.75"
+                  strokeOpacity="0.65"
+                  strokeLinejoin="round"
+                  className="origin-center animate-[spin_20s_linear_infinite_reverse]"
+                />
+                {[
+                  [160, 24],
+                  [278, 92],
+                  [278, 228],
+                  [160, 296],
+                  [42, 228],
+                  [42, 92],
+                ].map(([vx, vy], idx) => (
+                  <circle
+                    key={idx}
+                    cx={vx}
+                    cy={vy}
+                    r="3.5"
+                    fill={idx % 2 === 0 ? meta.ringColor : meta.accentRingColor}
+                    fillOpacity="0.9"
+                  />
+                ))}
+              </>
+            )}
+
+            {orbShape === 'ring' && (
+              <>
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="148"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="7"
+                  strokeOpacity="0.22"
+                />
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="148"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="5"
+                  strokeOpacity="0.9"
+                  strokeDasharray="110 38 64 38"
+                  strokeLinecap="round"
+                  className="origin-center animate-[spin_14s_linear_infinite]"
+                />
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="134"
+                  fill="none"
+                  stroke={meta.accentRingColor}
+                  strokeWidth="2.5"
+                  strokeOpacity="0.72"
+                  strokeDasharray="64 28 24 28"
+                  strokeLinecap="round"
+                  className="origin-center animate-[spin_18s_linear_infinite_reverse]"
+                />
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="64"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="1.5"
+                  strokeOpacity="0.4"
+                  strokeDasharray="6 6"
+                />
+              </>
+            )}
+
+            {orbShape === 'pulse' && (
+              <>
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="150"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="2"
+                  strokeOpacity="0.45"
+                  className="origin-center animate-ping"
+                  style={{ animationDuration: `${Math.max(1.2, 2.8 / (speedScale || 1))}s` }}
+                />
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="134"
+                  fill="none"
+                  stroke={meta.accentRingColor}
+                  strokeWidth="2"
+                  strokeOpacity="0.65"
+                  strokeDasharray="6 10"
+                  className="origin-center animate-[spin_12s_linear_infinite]"
+                />
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="118"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="3"
+                  strokeOpacity="0.75"
+                  className="origin-center animate-pulse"
+                />
+                {/* Radial waveform ticks */}
+                {Array.from({ length: 24 }).map((_, i) => {
+                  const a = (i / 24) * Math.PI * 2;
+                  const len = i % 3 === 0 ? 18 : 9;
+                  const r0 = 138;
+                  const r1 = r0 + len;
+                  return (
+                    <line
+                      key={i}
+                      x1={160 + Math.cos(a) * r0}
+                      y1={160 + Math.sin(a) * r0}
+                      x2={160 + Math.cos(a) * r1}
+                      y2={160 + Math.sin(a) * r1}
+                      stroke={i % 2 === 0 ? meta.ringColor : meta.accentRingColor}
+                      strokeWidth={i % 3 === 0 ? '2.5' : '1.5'}
+                      strokeLinecap="round"
+                      strokeOpacity="0.75"
+                    />
+                  );
+                })}
+              </>
+            )}
+
+            {orbShape === 'sphere' && (
+              <>
+                {/* Outer subtle static ring */}
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="152"
+                  fill="none"
+                  stroke="rgba(255,255,255,0.06)"
+                  strokeWidth="1"
+                />
+                {/* Slow rotating dashed Teal ring */}
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="142"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="2"
+                  strokeOpacity="0.65"
+                  strokeDasharray="48 16 12 16"
+                  strokeLinecap="round"
+                  className="origin-center animate-[spin_22s_linear_infinite]"
+                />
+                {/* Counter-rotating Orange accent arc ring */}
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="130"
+                  fill="none"
+                  stroke={meta.accentRingColor}
+                  strokeWidth="1.5"
+                  strokeOpacity="0.5"
+                  strokeDasharray="24 44 64 52"
+                  strokeLinecap="round"
+                  className="origin-center animate-[spin_16s_linear_infinite_reverse]"
+                />
+                {/* Inner subtle tick ring */}
+                <circle
+                  cx="160"
+                  cy="160"
+                  r="118"
+                  fill="none"
+                  stroke={meta.ringColor}
+                  strokeWidth="1"
+                  strokeOpacity={isActivePulse ? '0.55' : '0.22'}
+                  strokeDasharray="2 8"
+                />
+              </>
+            )}
           </svg>
 
           {/* Subtle pulse glow ring behind canvas */}
           <div
-            className={`pointer-events-none absolute inset-9 rounded-full transition-opacity duration-500 ${
-              isActivePulse ? 'animate-pulse opacity-100' : 'opacity-50'
+            className={`pointer-events-none absolute inset-9 transition-all duration-500 ${
+              orbShape === 'hex' ? 'rounded-none' : 'rounded-full'
+            } ${
+              isActivePulse || orbShape === 'pulse' ? 'animate-pulse opacity-100' : 'opacity-50'
             }`}
             style={{
               boxShadow: `inset 0 0 42px ${meta.ringColor}26, 0 0 36px ${meta.ringColor}1A`,
+              clipPath:
+                orbShape === 'hex'
+                  ? 'polygon(50% 0%, 96% 25%, 96% 75%, 50% 100%, 4% 75%, 4% 25%)'
+                  : undefined,
             }}
           />
 
-          <div className="relative flex h-[74%] w-[74%] items-center justify-center rounded-full border border-white/[0.08] bg-[#0B0F14]/80 shadow-[inset_0_0_32px_rgba(0,0,0,0.85)]">
+          <div
+            className={`relative flex h-[74%] w-[74%] items-center justify-center border bg-[#0B0F14]/80 shadow-[inset_0_0_32px_rgba(0,0,0,0.85)] transition-all duration-300 ${
+              orbShape === 'hex'
+                ? 'rounded-none border-[#19E6D4]/30'
+                : orbShape === 'ring'
+                  ? 'rounded-full border-2 border-[#19E6D4]/45'
+                  : orbShape === 'pulse'
+                    ? 'rounded-full border-2 border-[#FF9F1C]/40'
+                    : 'rounded-full border-white/[0.08]'
+            }`}
+            style={{
+              clipPath:
+                orbShape === 'hex'
+                  ? 'polygon(50% 0%, 96% 25%, 96% 75%, 50% 100%, 4% 75%, 4% 25%)'
+                  : undefined,
+            }}
+          >
             <canvas
               ref={canvasRef}
-              className="h-full w-full rounded-full"
+              className={`h-full w-full ${orbShape === 'hex' ? '' : 'rounded-full'}`}
               role="img"
-              aria-label={`NEXUS AI Core in ${meta.label} state`}
+              aria-label={`NEXUS AI Core in ${meta.label} state (${orbShape} shape)`}
             />
+            {orbShape === 'ring' && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute h-[34%] w-[34%] rounded-full border border-white/15 bg-[#070B12]/90 shadow-[inset_0_0_16px_rgba(0,0,0,0.95)]"
+              />
+            )}
           </div>
         </div>
       </div>

@@ -17,7 +17,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { NexusCoreOrb } from './NexusCoreOrb';
+import { CoreRenderer } from './core/CoreRenderer';
 import type {
   AssistantState,
   DeviceTelemetry,
@@ -365,7 +365,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
             (widget.size === 'compact' ? 0.85 : widget.size === 'large' ? 1.04 : 0.94);
           return (
             <div key={widget.id} style={{ transform: `scale(${scaleFactor})`, transformOrigin: 'center top' }}>
-              <NexusCoreOrb
+              <CoreRenderer
+                appearance={settings.coreAppearance}
+                quality={settings.coreQuality}
                 state={coreState}
                 density={settings.coreDensity}
                 orbShape={settings.orbShape}
@@ -377,6 +379,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 batteryLevel={telemetry.batteryLevel}
                 batteryCharging={telemetry.batteryCharging}
                 isOnline={serverStatus === 'online'}
+                reducedMotion={settings.reducedMotion}
                 onCycleState={onSetCoreState}
               />
             </div>
@@ -515,6 +518,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           lastDecision={lastRoutingDecision}
           onChangeMode={onChangeRoutingMode}
           onTogglePrivate={onTogglePrivateConversation}
+          onToggleCloudHistory={() => onUpdateSettings?.({ allowCloudHistoryUpload: !settings.allowCloudHistoryUpload })}
           onOpenSettings={() => onNavigate('settings')}
         />
       )}

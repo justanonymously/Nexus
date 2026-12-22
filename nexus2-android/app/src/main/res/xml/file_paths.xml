@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="snapshots" path="sentry_snapshots/" />
+    <cache-path name="captures" path="vision_captures/" />
+    <files-path name="exports" path="exports/" />
+</paths>

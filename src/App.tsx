@@ -22,6 +22,10 @@ import { CodeBlackOverlay } from './components/CodeBlackOverlay';
 import { ControlHubView } from './components/ControlHubView';
 import { CustomizationStudio } from './components/CustomizationStudio';
 import { DeveloperConsole } from './components/DeveloperConsole';
+import { DeveloperModeView } from './components/DeveloperModeView';
+import { DEFAULT_APP_VERSION } from './modules/developer/developerProgressStore';
+import { checkAndReconcileAfterUpdate } from './modules/developer/updateContinuityManager';
+import type { UpdateRestorationReport } from './modules/developer/developerTypes';
 import { HeaderBar } from './components/HeaderBar';
 import { HomeView } from './components/HomeView';
 import { MacrosView } from './components/MacrosView';
@@ -283,7 +287,15 @@ import {
   type VoiceSessionSnapshot,
 } from './modules/voice/voiceSessionManager';
 
-type SecondaryView = 'schedules' | 'vision' | 'appcontrol' | 'console' | 'studio' | 'hub' | null;
+type SecondaryView =
+  | 'schedules'
+  | 'vision'
+  | 'appcontrol'
+  | 'console'
+  | 'studio'
+  | 'hub'
+  | 'developer'
+  | null;
 
 const NAV_ITEMS: {
   id: 'home' | 'skills' | 'macros' | 'memory' | 'settings';
@@ -344,8 +356,29 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<'home' | 'skills' | 'macros' | 'memory' | 'settings'>('home');
   const [skillsInitialCategory, setSkillsInitialCategory] = useState<string>('entertainment');
   const [secondaryView, setSecondaryView] = useState<SecondaryView>(null);
+  const [updateRestorationReport, setUpdateRestorationReport] =
+    useState<UpdateRestorationReport | null>(null);
+  const didRunContinuityCheckRef = useRef(false);
   const [coreState, setCoreState] = useState<AssistantState>('idle');
   const [settings, setSettings] = useState<NexusSettings>(() => loadSettings());
+
+  useEffect(() => {
+    if (didRunContinuityCheckRef.current) return;
+    didRunContinuityCheckRef.current = true;
+    const { report, restoredSettingsPartial } = checkAndReconcileAfterUpdate(
+      DEFAULT_APP_VERSION,
+      settings
+    );
+    setUpdateRestorationReport(report);
+    if (Object.keys(restoredSettingsPartial).length > 0) {
+      setSettings((prev) => {
+        const merged = { ...prev, ...restoredSettingsPartial };
+        saveSettings(merged);
+        applyThemeVariables(merged);
+        return merged;
+      });
+    }
+  }, [settings]);
   const [savedBackgrounds, setSavedBackgrounds] = useState<SavedBackgroundPhoto[]>([]);
 
   // App Lock on open & resume
@@ -702,10 +735,49 @@ export default function App() {
           `Recovered ${restored.recoveredCount} interrupted message(s) after restart.`
         );
       }
+      const lastProv = [...restored.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && typeof m.metadata?.provider === 'string')
+        ?.metadata?.provider;
+      if (lastProv === 'local-gemma' || lastProv === 'gemini') {
+        setLastRoutingDecision((prev) =>
+          prev
+            ? prev
+            : evaluateHybridRoute({
+                message: 'Hello NEXUS',
+                mode: settings.routingMode,
+                preferredModel: settings.selectedModel,
+                lastSessionProvider: lastProv,
+                availability: {
+                  local: localGemmaStatus,
+                  internetOnline: isOnline,
+                  cloudConfigured: serverStatus?.geminiKeyConfigured !== false,
+                },
+                privacy: {
+                  isPrivateConversation: Boolean(restored.session?.isPrivate || settings.privateConversationMode),
+                  shareMemoryWithAI: settings.shareMemoryWithAI,
+                  allowCloudHistoryUpload: settings.allowCloudHistoryUpload,
+                  requireCloudConsentOnFallback: settings.requireCloudConsentOnFallback,
+                },
+              })
+        );
+      }
     } catch {
       // Ignore unexpected storage error
     }
-  }, [appendLog, refreshConversationSessions]);
+  }, [
+    appendLog,
+    isOnline,
+    localGemmaStatus,
+    refreshConversationSessions,
+    serverStatus?.geminiKeyConfigured,
+    settings.allowCloudHistoryUpload,
+    settings.privateConversationMode,
+    settings.requireCloudConsentOnFallback,
+    settings.routingMode,
+    settings.selectedModel,
+    settings.shareMemoryWithAI,
+  ]);
 
   useEffect(() => {
     void restoreActiveConversation();
@@ -2217,9 +2289,18 @@ export default function App() {
 
         if (executeLocally) {
           // Phase 5.2 / 5.3: Strictly on-device offline inference with Stage 9 context intelligence.
-          const recentHistory = convMessagesRef.current
-            .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
-            .slice(-6)
+          // Deduplicate current cmd from tail of history if already added to session transcript
+          const allTurns = convMessagesRef.current.filter(
+            (m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0
+          );
+          const priorTurns =
+            allTurns.length > 0 &&
+            allTurns[allTurns.length - 1].role === 'user' &&
+            allTurns[allTurns.length - 1].text.trim() === cmd.trim()
+              ? allTurns.slice(0, -1)
+              : allTurns;
+          const recentHistory = priorTurns
+            .slice(-10)
             .map((m) => ({
               role: (m.role === 'assistant' ? 'nexus' : 'user') as 'user' | 'nexus',
               text: m.text,
@@ -3408,6 +3489,16 @@ export default function App() {
               />
             )}
 
+            {secondaryView === 'developer' && (
+              <DeveloperModeView
+                settings={settings}
+                onUpdateSettings={handleUpdateSettings}
+                onClose={() => setSecondaryView(null)}
+                onLogEvent={appendLog}
+                initialRestorationReport={updateRestorationReport}
+              />
+            )}
+
             {!secondaryView && activeNav === 'home' && (
               <HomeView
                 coreState={coreState}
@@ -3591,6 +3682,7 @@ export default function App() {
                 onNavigateToConsole={() => setSecondaryView('console')}
                 onOpenStudio={() => setSecondaryView('studio')}
                 onOpenControlHub={() => setSecondaryView('hub')}
+                onOpenDeveloperMode={() => setSecondaryView('developer')}
                 onRefreshServer={() => {
                   void serverHealth.retryNow();
                   void refreshProbes();

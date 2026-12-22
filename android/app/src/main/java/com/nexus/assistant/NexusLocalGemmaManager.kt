@@ -113,6 +113,9 @@ class NexusLocalGemmaManager(
     private var downloadJob: Job? = null
 
     @Volatile
+    private var loadJob: Job? = null
+
+    @Volatile
     private var inferenceJob: Job? = null
 
     init {
@@ -705,6 +708,7 @@ class NexusLocalGemmaManager(
         if (cleanId != MODEL_ID) {
             return JSONObject().put("ok", false).put("message", "Unknown modelId: $cleanId").toString()
         }
+        loadJob?.cancel()
         downloadJob?.cancel()
         cancelInferenceInternal(activeRequestId)
         synchronized(engineLock) {
@@ -764,7 +768,8 @@ class NexusLocalGemmaManager(
         }
         emitState()
 
-        scope.launch {
+        loadJob?.cancel()
+        loadJob = scope.launch {
             synchronized(engineLock) {
                 try {
                     unloadModelInternal()
@@ -807,6 +812,11 @@ class NexusLocalGemmaManager(
                         resolvedBackend = "cpu"
                     }
 
+                    if (!coroutineContext.isActive || shuttingDown.get()) {
+                        try { initializedEngine?.close() } catch (_: Throwable) {}
+                        return@launch
+                    }
+
                     engine = initializedEngine
                     loadedModelId = MODEL_ID
                     activeBackendName = resolvedBackend
@@ -818,6 +828,10 @@ class NexusLocalGemmaManager(
                     }
                     emitState()
                 } catch (e: Throwable) {
+                    if (e is CancellationException) {
+                        unloadModelInternal()
+                        return@launch
+                    }
                     unloadModelInternal()
                     val msg = e.message ?: "Failed to initialize LiteRT-LM engine."
                     synchronized(stateLock) {
@@ -836,6 +850,7 @@ class NexusLocalGemmaManager(
     }
 
     fun unloadModel(): String {
+        loadJob?.cancel()
         cancelInferenceInternal(activeRequestId)
         synchronized(engineLock) {
             unloadModelInternal()
@@ -1096,6 +1111,7 @@ class NexusLocalGemmaManager(
 
     fun shutdown() {
         shuttingDown.set(true)
+        loadJob?.cancel()
         downloadJob?.cancel()
         cancelInferenceInternal(activeRequestId)
         synchronized(engineLock) {

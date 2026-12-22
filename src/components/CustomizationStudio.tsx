@@ -35,7 +35,8 @@ import type {
   ResponseVerbosity,
   ThemeMode,
 } from '../core/types';
-import { NexusCoreOrb } from './NexusCoreOrb';
+import { CoreRenderer } from './core/CoreRenderer';
+import { CoreSelector } from './core/CoreSelector';
 
 interface CustomizationStudioProps {
   settings: NexusSettings;
@@ -106,6 +107,8 @@ export const CustomizationStudio: React.FC<CustomizationStudioProps> = ({
         glowIntensity: draft.glowIntensity,
         panelOpacity: draft.panelOpacity,
         orbShape: draft.orbShape,
+        coreAppearance: draft.coreAppearance,
+        coreQuality: draft.coreQuality,
         orbSizeScale: draft.orbSizeScale,
         orbSpeedScale: draft.orbSpeedScale,
         coreDensity: draft.coreDensity,
@@ -316,18 +319,36 @@ export const CustomizationStudio: React.FC<CustomizationStudioProps> = ({
       {tab === 'orb' && (
         <div className="flex flex-col gap-4">
           <div style={{ transform: `scale(${draft.orbSizeScale})`, transformOrigin: 'center top' }}>
-            <NexusCoreOrb
+            <CoreRenderer
+              appearance={draft.coreAppearance}
+              quality={draft.coreQuality}
               state="idle"
               density={draft.coreDensity}
               orbShape={draft.orbShape}
               speedScale={draft.orbSpeedScale}
               primaryColor={draft.customPrimaryColor}
               amberColor={draft.customAmberColor}
+              assistantName={draft.assistantName}
+              reducedMotion={draft.reducedMotion}
               onCycleState={() => {}}
             />
           </div>
           <div className="nexus-panel flex flex-col gap-4 p-4">
-            <div>
+            <CoreSelector
+              selected={draft.coreAppearance}
+              quality={draft.coreQuality}
+              reducedMotion={draft.reducedMotion}
+              onSelect={(id) => updateDraft({ coreAppearance: id })}
+              onSelectQuality={(q) => updateDraft({ coreQuality: q })}
+              onRestoreDefault={() => {
+                updateDraft({
+                  coreAppearance: DEFAULT_SETTINGS.coreAppearance,
+                  coreQuality: DEFAULT_SETTINGS.coreQuality,
+                });
+                setStatusMsg('Restored Default Core appearance — press Apply to save.');
+              }}
+            />
+            <div className="border-t border-white/10 pt-3">
               <p className="mb-2 font-mono text-[10px] uppercase tracking-wider text-[#8995A3]">Orb Frame Shape</p>
               <div className="grid grid-cols-4 gap-2">
                 {(['sphere', 'ring', 'hex', 'pulse'] as OrbShapePreset[]).map((shape) => (

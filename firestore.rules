@@ -1,0 +1,250 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net — default deny everything unless explicitly matched
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedEmail() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalStringBounded(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isBoundedStringArray(data, field, maxItems) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= maxItems &&
+        (data[field].size() == 0 || (data[field][0] is string && data[field][0].size() <= 300))
+      );
+    }
+
+    // Validation Blueprint: DevProjectMeta
+    function isValidDevProjectMeta(data, userId) {
+      return data.ownerId == userId
+        && isStringBounded(data.appVersion, 1, 64)
+        && data.schemaVersion is number
+        && data.schemaVersion >= 1
+        && data.schemaVersion <= 100
+        && isStringBounded(data.currentStage, 1, 120)
+        && isStringBounded(data.stableRevisionId, 1, 128)
+        && isStringBounded(data.latestRevisionId, 1, 128)
+        && data.buildStatus in ['passing', 'failing', 'blocked', 'unknown']
+        && data.developerModeEnabled is bool
+        && data.autoSyncOnCheckpoint is bool
+        && data.autoBackupBeforeChanges is bool
+        && isOptionalStringBounded(data, 'lastBackupAt', 64)
+        && isOptionalStringBounded(data, 'lastSyncAt', 64)
+        && isOptionalStringBounded(data, 'checksum', 128)
+        && isOptionalStringBounded(data, 'architectureSummary', 4000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: DevTask
+    function isValidDevTask(data, userId) {
+      return data.ownerId == userId
+        && isStringBounded(data.title, 1, 200)
+        && isStringBounded(data.prompt, 1, 4000)
+        && data.track in ['memory', 'personality', 'workflow', 'source-code', 'apk-build', 'core', 'security', 'docs']
+        && data.status in ['planned', 'awaiting_approval', 'approved', 'executing', 'completed', 'failed', 'rejected', 'blocked']
+        && data.riskLevel in ['low', 'medium', 'high', 'restricted']
+        && isStringBounded(data.summary, 1, 4000)
+        && isOptionalStringBounded(data, 'scopeEstimate', 120)
+        && isOptionalStringBounded(data, 'revisionId', 128)
+        && isOptionalStringBounded(data, 'approvedBy', 128)
+        && isOptionalStringBounded(data, 'errorNote', 1000)
+        && isBoundedStringArray(data, 'affectedFiles', 40)
+        && isBoundedStringArray(data, 'verificationSteps', 25)
+        && isBoundedStringArray(data, 'risks', 25)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: DevCheckpoint
+    function isValidDevCheckpoint(data, userId) {
+      return data.ownerId == userId
+        && isStringBounded(data.label, 1, 160)
+        && data.reason in ['manual', 'pre-change', 'pre-update', 'post-build', 'milestone', 'rollback-safety']
+        && isStringBounded(data.appVersion, 1, 64)
+        && data.schemaVersion is number
+        && data.schemaVersion >= 1
+        && data.schemaVersion <= 100
+        && isStringBounded(data.revisionId, 1, 128)
+        && isStringBounded(data.checksum, 8, 128)
+        && data.buildStatus in ['passing', 'failing', 'blocked', 'unknown']
+        && isOptionalStringBounded(data, 'testsSummary', 500)
+        && isOptionalStringBounded(data, 'notes', 2000)
+        && isBoundedStringArray(data, 'modifiedFiles', 60)
+        && (!('preferencesSnapshot' in data) || (data.preferencesSnapshot is map && data.preferencesSnapshot.size() <= 40))
+        && (!('devConfigSnapshot' in data) || (data.devConfigSnapshot is map && data.devConfigSnapshot.size() <= 20))
+        && (!('progressSummary' in data) || (data.progressSummary is map && data.progressSummary.size() <= 20))
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: DevAuditLog (append-only)
+    function isValidDevAuditLog(data, userId) {
+      return data.ownerId == userId
+        && isStringBounded(data.action, 1, 120)
+        && data.severity in ['info', 'warn', 'critical']
+        && isStringBounded(data.summary, 1, 1000)
+        && isOptionalStringBounded(data, 'targetRef', 200)
+        && data.createdAt is timestamp;
+    }
+
+    // Private user-scoped Developer Mode metadata
+    match /users/{userId}/devProfile/{profileId} {
+      allow get: if isOwner(userId) && isValidId(profileId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isOwner(userId)
+        && isValidId(profileId)
+        && incoming().keys().hasAll([
+          'ownerId', 'appVersion', 'schemaVersion', 'currentStage',
+          'stableRevisionId', 'latestRevisionId', 'buildStatus',
+          'developerModeEnabled', 'autoSyncOnCheckpoint',
+          'autoBackupBeforeChanges', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'appVersion', 'schemaVersion', 'currentStage',
+          'stableRevisionId', 'latestRevisionId', 'buildStatus',
+          'developerModeEnabled', 'autoSyncOnCheckpoint',
+          'autoBackupBeforeChanges', 'lastBackupAt', 'lastSyncAt',
+          'checksum', 'architectureSummary', 'createdAt', 'updatedAt'
+        ])
+        && isValidDevProjectMeta(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(profileId)
+        && isValidDevProjectMeta(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'appVersion', 'schemaVersion', 'currentStage',
+          'stableRevisionId', 'latestRevisionId', 'buildStatus',
+          'developerModeEnabled', 'autoSyncOnCheckpoint',
+          'autoBackupBeforeChanges', 'lastBackupAt', 'lastSyncAt',
+          'checksum', 'architectureSummary', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // Private user-scoped Developer Mode task history
+    match /users/{userId}/devTasks/{taskId} {
+      allow get: if isOwner(userId) && isValidId(taskId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isOwner(userId)
+        && isValidId(taskId)
+        && incoming().keys().hasAll([
+          'ownerId', 'title', 'prompt', 'track', 'status',
+          'riskLevel', 'summary', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'title', 'prompt', 'track', 'status',
+          'riskLevel', 'scopeEstimate', 'summary', 'affectedFiles',
+          'verificationSteps', 'risks', 'revisionId', 'approvedBy',
+          'errorNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidDevTask(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(taskId)
+        && isValidDevTask(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: approve/reject/transition task status
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'approvedBy', 'revisionId', 'errorNote', 'updatedAt'
+          ])
+          // Action: refine plan details prior to completion
+          || (
+            !(existing().status in ['completed', 'rejected'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'summary', 'scopeEstimate', 'affectedFiles',
+              'verificationSteps', 'risks', 'revisionId', 'errorNote', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isOwner(userId) && isValidId(taskId);
+    }
+
+    // Private user-scoped cloud backup & recovery checkpoints (immutable once created)
+    match /users/{userId}/devCheckpoints/{checkpointId} {
+      allow get: if isOwner(userId) && isValidId(checkpointId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isOwner(userId)
+        && isValidId(checkpointId)
+        && incoming().keys().hasAll([
+          'ownerId', 'label', 'reason', 'appVersion', 'schemaVersion',
+          'revisionId', 'checksum', 'buildStatus', 'createdAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'label', 'reason', 'appVersion', 'schemaVersion',
+          'revisionId', 'checksum', 'buildStatus', 'testsSummary',
+          'modifiedFiles', 'preferencesSnapshot', 'devConfigSnapshot',
+          'progressSummary', 'notes', 'createdAt'
+        ])
+        && isValidDevCheckpoint(incoming(), userId)
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(checkpointId);
+    }
+
+    // Append-only audit logs for Developer Mode actions
+    match /users/{userId}/devAuditLogs/{logId} {
+      allow get: if isOwner(userId) && isValidId(logId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isOwner(userId)
+        && isValidId(logId)
+        && incoming().keys().hasAll(['ownerId', 'action', 'severity', 'summary', 'createdAt'])
+        && incoming().keys().hasOnly(['ownerId', 'action', 'severity', 'summary', 'targetRef', 'createdAt'])
+        && isValidDevAuditLog(incoming(), userId)
+        && incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}

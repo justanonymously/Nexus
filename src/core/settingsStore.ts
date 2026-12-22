@@ -85,6 +85,8 @@ export const DEFAULT_SETTINGS: NexusSettings = {
   borderOpacity: 0.11,
   glowIntensity: 1.0,
   orbShape: 'sphere',
+  coreAppearance: 'default',
+  coreQuality: 'auto',
   orbSizeScale: 1.0,
   orbSpeedScale: 1.0,
   reducedMotion: false,
@@ -286,12 +288,23 @@ export function loadSettings(): NexusSettings {
       parsed.routingMode === 'manual'
         ? parsed.routingMode
         : DEFAULT_SETTINGS.routingMode;
+    const validCoreAppearance =
+      parsed.coreAppearance === 'reactive-3d' ? 'reactive-3d' : 'default';
+    const validCoreQuality =
+      parsed.coreQuality === 'low' ||
+      parsed.coreQuality === 'balanced' ||
+      parsed.coreQuality === 'high' ||
+      parsed.coreQuality === 'auto'
+        ? parsed.coreQuality
+        : DEFAULT_SETTINGS.coreQuality;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       schemaVersion: 6,
       selectedModel: validModel,
       routingMode: validRoutingMode,
+      coreAppearance: validCoreAppearance,
+      coreQuality: validCoreQuality,
       privateConversationMode: Boolean(parsed.privateConversationMode ?? DEFAULT_SETTINGS.privateConversationMode),
       allowCloudHistoryUpload: Boolean(parsed.allowCloudHistoryUpload ?? DEFAULT_SETTINGS.allowCloudHistoryUpload),
       requireCloudConsentOnFallback:

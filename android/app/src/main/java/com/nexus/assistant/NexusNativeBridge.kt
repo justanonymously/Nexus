@@ -696,11 +696,21 @@ class NexusNativeBridge(
     @Suppress("DEPRECATION")
     private fun captureFrontCameraPhotoSilent(onCaptured: (String?, String?) -> Unit) {
         val delivered = AtomicBoolean(false)
+        var timeoutRunnable: Runnable? = null
         fun complete(b64: String?, path: String?) {
             if (delivered.compareAndSet(false, true)) {
+                timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                 onCaptured(b64, path)
             }
         }
+
+        val tRunnable = Runnable {
+            if (!delivered.get()) {
+                complete(null, null)
+            }
+        }
+        timeoutRunnable = tRunnable
+        mainHandler.postDelayed(tRunnable, 6000L)
 
         val hasCam = ContextCompat.checkSelfPermission(
             context,
@@ -1757,8 +1767,9 @@ class NexusNativeBridge(
         }
 
         val volts = if (voltageMv > 0) voltageMv / 1000.0 else 4.0
-        val amps = if (currentMa > 0) currentMa / 1000.0 else if (isCharging) 2.5 else 0.4
-        val wattage = ((volts * amps) * 10.0).roundToInt() / 10.0
+        val wattageUnknown = currentMa == 0
+        val amps = if (currentMa > 0) currentMa / 1000.0 else 0.0
+        val wattage = if (wattageUnknown) 0.0 else ((volts * amps) * 10.0).roundToInt() / 10.0
 
         return JSONObject().apply {
             put("isCharging", isCharging)
@@ -1768,6 +1779,7 @@ class NexusNativeBridge(
             put("currentMa", currentMa)
             put("chargeType", chargeType)
             put("wattage", wattage)
+            put("wattageUnknown", wattageUnknown)
             put("timestamp", System.currentTimeMillis())
         }
     }
@@ -2044,9 +2056,10 @@ class NexusNativeBridge(
                     }.toString()
                 }
                 "create", "write" -> {
-                    if (cleanName.isEmpty()) return errJson("INVALID_FILE", "File name cannot be empty.")
+                    if (cleanName.isEmpty() || cleanName == "." || cleanName == "..") return errJson("INVALID_FILE", "File name cannot be empty or relative navigation.")
                     val file = File(targetDir, cleanName)
-                    if (!file.canonicalPath.startsWith(targetDir.canonicalPath)) {
+                    val allowedPrefix = targetDir.canonicalPath + File.separator
+                    if (!file.canonicalPath.startsWith(allowedPrefix)) {
                         return errJson("INVALID_PATH", "Invalid target path.")
                     }
                     if (append && file.exists()) {
@@ -2063,9 +2076,10 @@ class NexusNativeBridge(
                     }.toString()
                 }
                 "read" -> {
-                    if (cleanName.isEmpty()) return errJson("INVALID_FILE", "File name cannot be empty.")
+                    if (cleanName.isEmpty() || cleanName == "." || cleanName == "..") return errJson("INVALID_FILE", "File name cannot be empty or relative navigation.")
                     val file = File(targetDir, cleanName)
-                    if (!file.canonicalPath.startsWith(targetDir.canonicalPath) || !file.exists()) {
+                    val allowedPrefix = targetDir.canonicalPath + File.separator
+                    if (!file.canonicalPath.startsWith(allowedPrefix) || !file.exists()) {
                         return errJson("NOT_FOUND", "File $cleanName not found in ${targetDir.name}.")
                     }
                     val text = file.readText()
@@ -2077,9 +2091,10 @@ class NexusNativeBridge(
                     }.toString()
                 }
                 "delete" -> {
-                    if (cleanName.isEmpty()) return errJson("INVALID_FILE", "File name cannot be empty.")
+                    if (cleanName.isEmpty() || cleanName == "." || cleanName == "..") return errJson("INVALID_FILE", "File name cannot be empty or relative navigation.")
                     val file = File(targetDir, cleanName)
-                    val deleted = file.canonicalPath.startsWith(targetDir.canonicalPath) &&
+                    val allowedPrefix = targetDir.canonicalPath + File.separator
+                    val deleted = file.canonicalPath.startsWith(allowedPrefix) &&
                         file.exists() && file.delete()
                     JSONObject().apply {
                         put("success", deleted)
